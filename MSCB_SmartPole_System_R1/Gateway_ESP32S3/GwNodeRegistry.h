@@ -199,6 +199,7 @@ public:
 
   // Query API
   RegisteredPole* findPoleById(uint16_t poleId);
+  RegisteredPole* findPoleByIdIncludingRevoked(uint16_t poleId);
   RegisteredPole* findPoleByMac(const uint8_t mac[6]);
   const RegisteredPole* getPoleByIndex(uint8_t index) const;
 

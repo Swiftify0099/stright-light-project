@@ -36,7 +36,11 @@ bool GwHeartbeatMonitor::begin() {
 #if defined(ARDUINO)
   prefs.begin("mscb_hb", false);
   heartbeatIntervalSec = prefs.getUShort("hb_int", 30);
-  offlineTimeoutSec = prefs.getUShort("off_to", 120);
+  offlineTimeoutSec    = prefs.getUShort("off_to", 120);
+  // FIX H1: alertCooldownSec was never persisted, so it always reset to 300s
+  // after a reboot regardless of admin configuration. Now persisted alongside
+  // the other timing parameters.
+  alertCooldownSec     = prefs.getUShort("alt_cd", 300);
   prefs.end();
 #endif
   lastCheckMs = millis();
@@ -61,6 +65,18 @@ void GwHeartbeatMonitor::setOfflineTimeoutSec(uint16_t timeoutSec) {
 #if defined(ARDUINO)
   prefs.begin("mscb_hb", false);
   prefs.putUShort("off_to", offlineTimeoutSec);
+  prefs.end();
+#endif
+}
+
+void GwHeartbeatMonitor::setAlertCooldownSec(uint16_t cooldownSec) {
+  if (cooldownSec < 30)   cooldownSec = 30;
+  if (cooldownSec > 3600) cooldownSec = 3600;
+  alertCooldownSec = cooldownSec;
+#if defined(ARDUINO)
+  // FIX H1: Persist so alert cooldown survives a gateway reboot.
+  prefs.begin("mscb_hb", false);
+  prefs.putUShort("alt_cd", alertCooldownSec);
   prefs.end();
 #endif
 }
@@ -169,13 +185,21 @@ void GwHeartbeatMonitor::checkHealth(uint32_t nowEpoch) {
     const RegisteredPole* pole = gwRegistry.getPoleByIndex(i);
     if (!pole) continue;
 
+    uint32_t resolvedLastSeen = pole->lastSeenTimestamp;
+    // Rebase uptime-domain timestamps into NTP Unix epoch space once synced
+    if (nowEpoch >= 1700000000UL && resolvedLastSeen < 1700000000UL) {
+      uint32_t upNowSec = (uint32_t)(millis() / 1000UL);
+      uint32_t ageSec = (upNowSec >= resolvedLastSeen) ? (upNowSec - resolvedLastSeen) : 0;
+      resolvedLastSeen = (nowEpoch > ageSec) ? (nowEpoch - ageSec) : nowEpoch;
+    }
+
     uint16_t pid = pole->poleId;
     int idx = findIndex(pid);
     if (idx < 0) {
       if (statusCount < GW_MAX_MANAGED_POLES) {
         idx = statusCount++;
         statuses[idx].poleId = pid;
-        statuses[idx].lastSeenEpoch = pole->lastSeenTimestamp;
+        statuses[idx].lastSeenEpoch = resolvedLastSeen;
         statuses[idx].currentState = POLE_STATE_ONLINE;
         statuses[idx].reportedState = POLE_STATE_ONLINE;
         statuses[idx].stateChangeTimestamp = nowEpoch;
@@ -183,6 +207,20 @@ void GwHeartbeatMonitor::checkHealth(uint32_t nowEpoch) {
         statuses[idx].hasPendingAlert = false;
       } else {
         continue;
+      }
+    }
+
+    if (nowEpoch >= 1700000000UL && statuses[idx].lastSeenEpoch < 1700000000UL) {
+      uint32_t upNowSec = (uint32_t)(millis() / 1000UL);
+      uint32_t ageSec = (upNowSec >= statuses[idx].lastSeenEpoch)
+                            ? (upNowSec - statuses[idx].lastSeenEpoch)
+                            : 0;
+      statuses[idx].lastSeenEpoch = (nowEpoch > ageSec) ? (nowEpoch - ageSec) : nowEpoch;
+      if (statuses[idx].stateChangeTimestamp < 1700000000UL) {
+        uint32_t scAge = (upNowSec >= statuses[idx].stateChangeTimestamp)
+                             ? (upNowSec - statuses[idx].stateChangeTimestamp)
+                             : 0;
+        statuses[idx].stateChangeTimestamp = (nowEpoch > scAge) ? (nowEpoch - scAge) : nowEpoch;
       }
     }
 

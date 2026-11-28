@@ -25,8 +25,8 @@ void setup() {
   bool allPass = true;
 
   // Test 1: Header Size and Packing Verification
-  Serial.print(F("Test 1: Header size verification (Expected: 16 bytes)... "));
-  if (sizeof(MeshPacketHeader) == 16) {
+  Serial.print(F("Test 1: Header size verification (Expected: 23 bytes)... "));
+  if (sizeof(MeshPacketHeader) == 23) {
     Serial.println(F("[PASS]"));
   } else {
     Serial.printf("[FAIL] Got %u bytes\n", (unsigned int)sizeof(MeshPacketHeader));

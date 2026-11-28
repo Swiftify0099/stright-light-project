@@ -6,6 +6,9 @@
 
 #include "PoleFeederManager.h"
 #include "PoleTimeManager.h"
+#if defined(ARDUINO)
+  #include <SPI.h>
+#endif
 #include <string.h>
 
 PoleFeederManager poleFeederMgr;
@@ -31,50 +34,49 @@ PoleFeederManager::PoleFeederManager() :
 {
 }
 
+#if defined(ARDUINO)
+/** Write a single MCP23S17 register inside an SPI Mode 0 transaction. */
+static void mcpWriteReg(uint8_t reg, uint8_t val) {
+  SPI.beginTransaction(SPISettings(4000000, MSBFIRST, SPI_MODE0));
+  poleSelectSpiDevice(POLE_SPI_DEV_MCP23S17);
+  SPI.transfer(0x40); // Opcode Write (A2=A1=A0=0)
+  SPI.transfer(reg);
+  SPI.transfer(val);
+  poleSelectSpiDevice(POLE_SPI_DEV_DESELECT);
+  SPI.endTransaction();
+}
+
+/** Read a single MCP23S17 register inside an SPI Mode 0 transaction. */
+static uint8_t mcpReadReg(uint8_t reg) {
+  SPI.beginTransaction(SPISettings(4000000, MSBFIRST, SPI_MODE0));
+  poleSelectSpiDevice(POLE_SPI_DEV_MCP23S17);
+  SPI.transfer(0x41); // Opcode Read (A2=A1=A0=0)
+  SPI.transfer(reg);
+  uint8_t val = SPI.transfer(0x00);
+  poleSelectSpiDevice(POLE_SPI_DEV_DESELECT);
+  SPI.endTransaction();
+  return val;
+}
+#endif
+
 bool PoleFeederManager::detectMcp23s17() {
 #if defined(ARDUINO)
   // Step 1: Write verification pattern 0x55 to GPPUA
-  poleSelectSpiDevice(POLE_SPI_DEV_MCP23S17);
-  SPI.transfer(0x40); // Opcode Write (A2=A1=A0=0)
-  SPI.transfer(MCP23S17_GPPUA);
-  SPI.transfer(0x55);
-  poleSelectSpiDevice(POLE_SPI_DEV_DESELECT);
+  mcpWriteReg(MCP23S17_GPPUA, 0x55);
 
   // Step 2: Read back to confirm physical presence on SPI bus
-  poleSelectSpiDevice(POLE_SPI_DEV_MCP23S17);
-  SPI.transfer(0x41); // Opcode Read
-  SPI.transfer(MCP23S17_GPPUA);
-  uint8_t readback = SPI.transfer(0x00);
-  poleSelectSpiDevice(POLE_SPI_DEV_DESELECT);
+  uint8_t readback = mcpReadReg(MCP23S17_GPPUA);
 
   if (readback == 0x55) {
     auxHardwareDetected = true;
 
     // Step 3: Configure Port A (MCB aux) and Port B (Contactor aux) as inputs
-    poleSelectSpiDevice(POLE_SPI_DEV_MCP23S17);
-    SPI.transfer(0x40);
-    SPI.transfer(MCP23S17_IODIRA);
-    SPI.transfer(0xFF); // All inputs
-    poleSelectSpiDevice(POLE_SPI_DEV_DESELECT);
-
-    poleSelectSpiDevice(POLE_SPI_DEV_MCP23S17);
-    SPI.transfer(0x40);
-    SPI.transfer(MCP23S17_IODIRB);
-    SPI.transfer(0xFF); // All inputs
-    poleSelectSpiDevice(POLE_SPI_DEV_DESELECT);
+    mcpWriteReg(MCP23S17_IODIRA, 0xFF);
+    mcpWriteReg(MCP23S17_IODIRB, 0xFF);
 
     // Step 4: Enable internal 100k pull-ups on all input pins
-    poleSelectSpiDevice(POLE_SPI_DEV_MCP23S17);
-    SPI.transfer(0x40);
-    SPI.transfer(MCP23S17_GPPUA);
-    SPI.transfer(0xFF);
-    poleSelectSpiDevice(POLE_SPI_DEV_DESELECT);
-
-    poleSelectSpiDevice(POLE_SPI_DEV_MCP23S17);
-    SPI.transfer(0x40);
-    SPI.transfer(MCP23S17_GPPUB);
-    SPI.transfer(0xFF);
-    poleSelectSpiDevice(POLE_SPI_DEV_DESELECT);
+    mcpWriteReg(MCP23S17_GPPUA, 0xFF);
+    mcpWriteReg(MCP23S17_GPPUB, 0xFF);
 
     Serial.println(F("[FEEDER_MGR] ✅ MCP23S17 I/O Expander verified on SPI bus (Pull-ups active)."));
     return true;
@@ -92,11 +94,7 @@ bool PoleFeederManager::begin() {
 uint8_t PoleFeederManager::readContactorAuxMask() {
   if (!auxHardwareDetected) return 0;
 #if defined(ARDUINO)
-  poleSelectSpiDevice(POLE_SPI_DEV_MCP23S17);
-  SPI.transfer(0x41);
-  SPI.transfer(MCP23S17_GPIOB);
-  uint8_t portb = SPI.transfer(0x00);
-  poleSelectSpiDevice(POLE_SPI_DEV_DESELECT);
+  uint8_t portb = mcpReadReg(MCP23S17_GPIOB);
   // Active-Low: 100k pull-up to 3.3V (Open = HIGH, Closed/Engaged = LOW)
   return ((~portb) & 0x3F);
 #else
@@ -107,11 +105,7 @@ uint8_t PoleFeederManager::readContactorAuxMask() {
 uint8_t PoleFeederManager::readMcbTripMask() {
   if (!auxHardwareDetected) return 0;
 #if defined(ARDUINO)
-  poleSelectSpiDevice(POLE_SPI_DEV_MCP23S17);
-  SPI.transfer(0x41);
-  SPI.transfer(MCP23S17_GPIOA);
-  uint8_t porta = SPI.transfer(0x00);
-  poleSelectSpiDevice(POLE_SPI_DEV_DESELECT);
+  uint8_t porta = mcpReadReg(MCP23S17_GPIOA);
   // Active-Low: Pulled HIGH normally; Contact to GND when tripped = LOW
   return ((~porta) & 0x3F);
 #else
@@ -160,6 +154,10 @@ FeederCommandAckState PoleFeederManager::executeFeederSwitch(uint8_t feederId1Ba
     if (!offOk) return FEEDER_ACK_HARDWARE_FAULT;
     // Check contactor auxiliary if present
     if (!auxHardwareDetected) return FEEDER_ACK_FEEDBACK_NOT_CONNECTED;
+    // FIX H3: Physical contactors require 20–80ms to open (arc quenching).
+    // Reading the auxiliary immediately after de-energizing will almost always
+    // return "closed" and report a false FEEDBACK_UNAVAILABLE. Wait 50ms first.
+    delay(50);
     uint8_t auxMask = readContactorAuxMask();
     bool auxClosed = (auxMask & (1 << chIdx)) != 0;
     return (!auxClosed) ? FEEDER_ACK_COMPLETED : FEEDER_ACK_FEEDBACK_UNAVAILABLE;
@@ -294,7 +292,14 @@ bool PoleFeederManager::processCommandPayload(const PktFeederCmdPayload &cmd) {
 void PoleFeederManager::executeGroupSwitch(uint8_t groupMask, uint8_t action) {
   pendingStaggerMask = groupMask & 0x3F;
   pendingStaggerAction = action;
-  lastStaggerStepMs = millis() - POLE_FEEDER_STAGGER_INTERVAL_MS; // Trigger first step immediately
+  // FIX C1: Saturate to zero to prevent uint32_t underflow when millis() is
+  // small (first 500ms of boot). Without this, lastStaggerStepMs would wrap to
+  // ~0xFFFFFFxx and the timer condition would never fire, silently skipping
+  // ALL feeder steps on cold boot.
+  uint32_t now = millis();
+  lastStaggerStepMs = (now >= POLE_FEEDER_STAGGER_INTERVAL_MS)
+                        ? (now - POLE_FEEDER_STAGGER_INTERVAL_MS)
+                        : 0U;
 }
 
 void PoleFeederManager::executeAllSwitch(uint8_t action) {

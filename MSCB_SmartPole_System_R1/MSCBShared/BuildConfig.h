@@ -18,7 +18,9 @@
 #define MSCB_FW_VERSION_MAJOR       1
 #define MSCB_FW_VERSION_MINOR       0
 #define MSCB_FW_VERSION_PATCH       0
-#define MSCB_FW_BUILD_DATE          "2026-11-22"
+// FIX M1: Use compiler-provided macros so the build date is never stale.
+// __DATE__ is e.g. "Nov 28 2026", __TIME__ is e.g. "14:22:00".
+#define MSCB_FW_BUILD_DATE          (__DATE__ " " __TIME__)
 #define MSCB_SYSTEM_NAME            "MSCB Smart Pole & Feeder Automation"
 #define MSCB_SYSTEM_CODENAME        "System_R1"
 
@@ -94,6 +96,20 @@
   #define MSCB_TARGET_IS_ESP32S3          0
   #define MSCB_TARGET_IS_CLASSIC_ESP32    0
   #define MSCB_CURRENT_TARGET_NAME        "Generic / Unknown Target"
+#endif
+
+// =====================================================================
+//  SAFE STRING COPY MACRO
+//  Wraps strncpy to always guarantee null-termination at [sizeof(dst)-1].
+//  Eliminates the class of bugs where strncpy truncates without terminating.
+//  Usage: SAFE_STRCPY(destCharArray, srcCString);
+// =====================================================================
+#ifndef SAFE_STRCPY
+#define SAFE_STRCPY(dst, src) \
+  do { \
+    strncpy((dst), (src), sizeof(dst)); \
+    (dst)[sizeof(dst) - 1] = '\0'; \
+  } while (0)
 #endif
 
 #endif // MSCB_BUILD_CONFIG_H

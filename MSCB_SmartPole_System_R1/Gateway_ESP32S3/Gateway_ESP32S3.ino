@@ -206,7 +206,10 @@ void loop() {
   // 5. Periodic Pole Heartbeat & Offline State Check (every 5 seconds)
   if (currentMs - s_lastHealthCheckMs >= 5000) {
     s_lastHealthCheckMs = currentMs;
-    gwHeartbeat.checkHealth(currentMs / 1000);
+    uint32_t checkEpoch = gwSchedule.isTimeSynced()
+                              ? gwSchedule.getEpoch()
+                              : (uint32_t)(currentMs / 1000UL);
+    gwHeartbeat.checkHealth(checkEpoch);
   }
 
   // 5. Periodic Heartbeat Status Flash (1 Hz non-blocking)

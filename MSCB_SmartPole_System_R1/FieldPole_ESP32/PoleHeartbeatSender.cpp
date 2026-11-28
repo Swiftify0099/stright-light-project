@@ -89,10 +89,10 @@ void PoleHeartbeatSender::handleHeartbeatAck(const PktHeartbeatAckPayload &ack) 
 
     if (ack.ackStatus == HB_ACK_REVOKED_LOCKED) {
       Serial.println(F("[REVOCATION] 🚨 Field Pole locked down permanently due to Gateway revocation in Heartbeat ACK."));
-      poleStorage.setRevokedLocked("GATEWAY_HB_ACK_REVOKED");
       poleActuators.emergencyShutdownAll("GATEWAY_REVOKED_HB_ACK");
       poleActuators.setRelaysLockedDisabled(true);
       poleRegClient.clearRegistration();
+      poleStorage.setRevokedLocked("GATEWAY_HB_ACK_REVOKED");
       poleRegClient.setRevokedLockedState();
       poleMesh.resetToUnassignedIdentity(poleRegClient.getMacAddress());
     } else if (ack.ackStatus == HB_ACK_RE_REGISTER_REQUIRED) {

@@ -74,7 +74,11 @@ void CommandSecurity::computeHmacSha256(
   mbedtls_md_free(&ctx);
 #endif
 #else
-  // Original compact keyed integrity tag for host simulation / unit test runner
+  // FIX M3 / NOTE: This is a TEST-ONLY keyed hash — NOT cryptographically equivalent
+  // to HMAC-SHA256. It produces deterministic tags only within a single test run.
+  // Real gateway/pole firmware uses mbedTLS (MSCB_USE_LEGACY_MBEDTLS) or PSA Crypto
+  // (MSCB_USE_PSA_CRYPTO) for production-strength HMAC-SHA256 authentication.
+  // DO NOT use this path as a reference for interoperability testing.
   uint32_t state[8] = {
     0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a,
     0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19
@@ -103,7 +107,12 @@ bool CommandSecurity::createCommand(
   }
 
   uint32_t seq = replayProtector.getNextMonotonicSeq();
-  if (seq == 0 && !replayProtector.isTransmitterStorageReady()) {
+  // FIX C3: Sequence 0 is a sentinel meaning "uninitialized" in many replay windows.
+  // Always reject it unconditionally — a valid monotonic sequence starts at 1.
+  if (seq == 0) {
+    return false;
+  }
+  if (!replayProtector.isTransmitterStorageReady()) {
     return false;
   }
 

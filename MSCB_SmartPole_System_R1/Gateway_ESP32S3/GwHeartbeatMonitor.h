@@ -85,7 +85,9 @@ public:
   // Configuration API
   void setHeartbeatIntervalSec(uint16_t intervalSec);
   void setOfflineTimeoutSec(uint16_t timeoutSec);
-  void setAlertCooldownSec(uint16_t cooldownSec) { alertCooldownSec = cooldownSec; }
+  // FIX H1: Persist alertCooldownSec to NVS so it survives a gateway reboot.
+  // Previously it was set only in RAM and always reset to 300s on begin().
+  void setAlertCooldownSec(uint16_t cooldownSec);
   uint16_t getHeartbeatIntervalSec() const { return heartbeatIntervalSec; }
   uint16_t getOfflineTimeoutSec() const { return offlineTimeoutSec; }
   uint16_t getAlertCooldownSec() const { return alertCooldownSec; }

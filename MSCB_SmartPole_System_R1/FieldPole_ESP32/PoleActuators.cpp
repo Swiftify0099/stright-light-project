@@ -113,14 +113,10 @@ bool PoleActuators::isGpio12Safe() const {
 }
 
 const char* PoleActuators::getSafetyProfileName() const {
-#if !defined(MSCB_RELAYS_LOCKED_DISABLED) || (MSCB_RELAYS_LOCKED_DISABLED != 0)
-    return "PRODUCTION_LOCKED_PERMANENT";
-#elif defined(MSCB_COMMISSIONING_LVDC_PROFILE) && (MSCB_COMMISSIONING_LVDC_PROFILE == 1) && \
-      defined(MSCB_BENCH_TEST_PROFILE_ENABLED) && (MSCB_BENCH_TEST_PROFILE_ENABLED == 1)
-    return "LVDC_COMMISSIONING_BENCH_ONLY";
-#else
-    return "FAIL_CLOSED_LOCKED";
-#endif
+  // FIX M2: Delegate to the single source of truth in BuildConfig.h instead of
+  // duplicating the conditional logic. This keeps the safety profile name
+  // in sync with the build flags without risk of divergence.
+  return MSCB_SAFETY_PROFILE_NAME;
 }
 
 void PoleActuators::init(bool useSafeVerifiedPins) {

@@ -83,6 +83,11 @@ enum PacketType : uint8_t {
   PKT_DIAG_PONG                = 0x31  // Response with RSSI and SNR
 };
 
+// FIX M5: Named constants for special feeder IDs (replace magic bytes 0x00/0xF0).
+// Use in PktFeederCmdPayload::feederId to target all feeders or a grouped subset.
+#define MSCB_FEEDER_ID_ALL          0x00U  // Target all 6 feeders (staggered execution)
+#define MSCB_FEEDER_ID_GROUP_MASK   0xF0U  // Target group via groupMask bitfield
+
 // =====================================================================
 //  FIXED BINARY PACKET HEADER (23 BYTES - R3.2.2)
 // =====================================================================

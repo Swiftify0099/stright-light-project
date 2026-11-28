@@ -29,11 +29,14 @@ void ReplayProtection::reset() {
 }
 
 uint32_t ReplayProtection::calculateCrc32(const uint8_t *data, size_t len) const {
-  uint32_t crc = 0xFFFFFFFF;
+  uint32_t crc = 0xFFFFFFFFU;
   for (size_t i = 0; i < len; i++) {
     crc ^= data[i];
     for (int j = 0; j < 8; j++) {
-      crc = (crc >> 1) ^ (0xEDB88320 & -(crc & 1));
+      // FIX M4: Negating an unsigned type is implementation-defined in ISO C++14.
+      // Use an explicit signed cast to produce defined two's-complement behaviour
+      // that the compiler will then optimise to the same branchless instruction.
+      crc = (crc >> 1) ^ (0xEDB88320U & (uint32_t)(-(int32_t)(crc & 1U)));
     }
   }
   return ~crc;

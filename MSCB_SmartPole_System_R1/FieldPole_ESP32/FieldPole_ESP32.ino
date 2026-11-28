@@ -310,22 +310,38 @@ void loop() {
               }
 
               Serial.printf("[REVOCATION] ⛔ Received authenticated REVOCATION from Gateway! Reason: %s\n", rev.reason);
-              poleStorage.setRevokedLocked(rev.reason);
+              uint16_t prevPoleId = poleStorage.getAssignedPoleId();
               poleActuators.emergencyShutdownAll("GATEWAY_REVOCATION");
               poleActuators.setRelaysLockedDisabled(true);
-              poleRegClient.clearRegistration();
-              poleRegClient.setRevokedLockedState();
 
-              // Send REVOKE_ACK
+              // Send REVOKE_ACK BEFORE clearing local routing/assigned ID identity
               PktRevokeAckPayload ack;
               memset(&ack, 0, sizeof(ack));
               memcpy(ack.macAddress, poleRegClient.getMacAddress(), 6);
-              ack.poleId = poleStorage.getAssignedPoleId();
+              ack.poleId = prevPoleId;
               strncpy(ack.txId, rev.txId, sizeof(ack.txId) - 1);
               ack.status = 0; // SUCCESS_LOCKED
               ack.timestamp = millis() / 1000;
               poleMesh.sendUplinkPacket(PKT_CMD_REVOKE_ACK, (const uint8_t*)&ack, sizeof(PktRevokeAckPayload), PRIO_COMMAND);
+
+              // Clear registration first, then persist permanent REVOKED_LOCKED state
+              poleRegClient.clearRegistration();
+              poleStorage.setRevokedLocked(rev.reason);
+              poleRegClient.setRevokedLockedState();
             }
+            break;
+          }
+          case PKT_DIAG_PING: {
+            uint8_t pongPayload[3];
+            pongPayload[0] = (uint8_t)(rssi & 0xFF);
+            pongPayload[1] = (uint8_t)((rssi >> 8) & 0xFF);
+            pongPayload[2] = (uint8_t)snr;
+            poleMesh.sendUplinkPacket(PKT_DIAG_PONG, pongPayload, sizeof(pongPayload), PRIO_NORMAL);
+            break;
+          }
+          case PKT_DIAG_PONG: {
+            Serial.printf("[DIAG] Received PONG from Gateway/Node 0x%04X (RSSI=%d dBm, SNR=%d dB)\n",
+                          inFrame.header.srcAddress, (int)rssi, (int)snr);
             break;
           }
           default:

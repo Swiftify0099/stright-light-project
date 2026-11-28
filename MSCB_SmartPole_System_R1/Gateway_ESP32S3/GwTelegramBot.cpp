@@ -2543,7 +2543,13 @@ void GwTelegramBot::handleCommand(int64_t chatId, const char* cmdText, int64_t f
         strncpy(draftLoc, p->draftLocation, sizeof(draftLoc) - 1);
       }
       if (gwRegistry.approvePending(mac, assignedId, draftName, draftLoc, adminStr)) {
-        bool txOk = gwMesh.sendRegisterResponse(mac, assignedId, MSCB_GATEWAY_NODE_ID, REG_RESP_APPROVED);
+        RegisteredPole* rp = gwRegistry.findPoleByMac(mac);
+        uint16_t parId = (rp && rp->primaryParent != 0 &&
+                          rp->primaryParent < MSCB_EPHEMERAL_JOIN_MIN &&
+                          rp->primaryParent != assignedId)
+                             ? rp->primaryParent
+                             : MSCB_GATEWAY_NODE_ID;
+        bool txOk = gwMesh.sendRegisterResponse(mac, assignedId, parId, REG_RESP_APPROVED);
         char buf[256];
         if (txOk) {
           snprintf(buf, sizeof(buf),
@@ -2577,8 +2583,17 @@ void GwTelegramBot::handleCommand(int64_t chatId, const char* cmdText, int64_t f
         char byteStr[3] = { hex[i*2], hex[i*2 + 1], '\0' };
         mac[i] = (uint8_t)strtoul(byteStr, NULL, 16);
       }
+      PendingRegistration *rejP = gwRegistry.getPendingByMac(mac);
+      uint32_t rejSess = rejP ? rejP->sessionToken : 0;
+      uint32_t rejNonce = rejP ? rejP->lastReqNonce : 0;
+      uint16_t rejHop = rejP ? rejP->firstHopAddress : 0;
       gwRegistry.rejectPending(mac);
-      gwMesh.sendRegisterResponse(mac, 0, 0, REG_RESP_REJECTED_UNAUTHORIZED);
+      if (rejSess != 0 && rejNonce != 0) {
+        gwMesh.queueRejectionResponse(mac, REG_RESP_REJECTED_UNAUTHORIZED,
+                                      rejSess, rejNonce, rejHop);
+      } else {
+        gwMesh.sendRegisterResponse(mac, 0, 0, REG_RESP_REJECTED_UNAUTHORIZED);
+      }
       sendMessage(chatId, "⛔ Registration rejected. Node removed from queue.");
       showRegistrationsMenu(chatId, 0);
     }
@@ -2839,7 +2854,13 @@ void GwTelegramBot::handleCallback(int64_t chatId, const char* callbackData, int
       strncpy(draftLoc, p->draftLocation, sizeof(draftLoc) - 1);
 
       if (gwRegistry.approvePending(mac, assignedId, draftName, draftLoc, adminStr)) {
-        bool txOk = gwMesh.sendRegisterResponse(mac, assignedId, MSCB_GATEWAY_NODE_ID, REG_RESP_APPROVED);
+        RegisteredPole* rp = gwRegistry.findPoleByMac(mac);
+        uint16_t parId = (rp && rp->primaryParent != 0 &&
+                          rp->primaryParent < MSCB_EPHEMERAL_JOIN_MIN &&
+                          rp->primaryParent != assignedId)
+                             ? rp->primaryParent
+                             : MSCB_GATEWAY_NODE_ID;
+        bool txOk = gwMesh.sendRegisterResponse(mac, assignedId, parId, REG_RESP_APPROVED);
         char buf[256];
         if (txOk) {
           snprintf(buf, sizeof(buf),
@@ -2907,7 +2928,13 @@ void GwTelegramBot::handleCallback(int64_t chatId, const char* callbackData, int
         strncpy(draftLoc, p->draftLocation, sizeof(draftLoc) - 1);
       }
       if (gwRegistry.approvePending(mac, assignedId, draftName, draftLoc, adminStr)) {
-        bool txOk = gwMesh.sendRegisterResponse(mac, assignedId, MSCB_GATEWAY_NODE_ID, REG_RESP_APPROVED);
+        RegisteredPole* rp = gwRegistry.findPoleByMac(mac);
+        uint16_t parId = (rp && rp->primaryParent != 0 &&
+                          rp->primaryParent < MSCB_EPHEMERAL_JOIN_MIN &&
+                          rp->primaryParent != assignedId)
+                             ? rp->primaryParent
+                             : MSCB_GATEWAY_NODE_ID;
+        bool txOk = gwMesh.sendRegisterResponse(mac, assignedId, parId, REG_RESP_APPROVED);
         char buf[256];
         if (txOk) {
           snprintf(buf, sizeof(buf), "✅ Approved! Assigned Logical ID: POLE-%04d (0x%04X)\nLoRa approval dispatched over mesh.", assignedId, assignedId);
@@ -2935,8 +2962,17 @@ void GwTelegramBot::handleCallback(int64_t chatId, const char* callbackData, int
         char byteStr[3] = { hex[i*2], hex[i*2 + 1], '\0' };
         mac[i] = (uint8_t)strtoul(byteStr, NULL, 16);
       }
+      PendingRegistration *rejP = gwRegistry.getPendingByMac(mac);
+      uint32_t rejSess = rejP ? rejP->sessionToken : 0;
+      uint32_t rejNonce = rejP ? rejP->lastReqNonce : 0;
+      uint16_t rejHop = rejP ? rejP->firstHopAddress : 0;
       gwRegistry.rejectPending(mac);
-      gwMesh.sendRegisterResponse(mac, 0, 0, REG_RESP_REJECTED_UNAUTHORIZED);
+      if (rejSess != 0 && rejNonce != 0) {
+        gwMesh.queueRejectionResponse(mac, REG_RESP_REJECTED_UNAUTHORIZED,
+                                      rejSess, rejNonce, rejHop);
+      } else {
+        gwMesh.sendRegisterResponse(mac, 0, 0, REG_RESP_REJECTED_UNAUTHORIZED);
+      }
       sendMessage(chatId, "⛔ Registration rejected. Node removed from queue.");
       showRegistrationsMenu(chatId, 0);
     }

@@ -250,7 +250,21 @@ bool GwMeshCoordinator::queueRejectionResponse(const uint8_t mac[6],
       break;
     }
   }
-  return sendRegisterResponse(mac, 0, MSCB_GATEWAY_NODE_ID, status);
+  PktRegisterResponsePayload resp;
+  memset(&resp, 0, sizeof(resp));
+  memcpy(resp.macAddress, mac, 6);
+  resp.status = status;
+  resp.assignedPoleId = 0;
+  resp.assignedParent = MSCB_GATEWAY_NODE_ID;
+  resp.heartbeatIntervalSec = 30;
+  resp.networkKeyEpoch =
+      cmdSecurity.getActiveKeyEpoch() ? cmdSecurity.getActiveKeyEpoch() : 1;
+  resp.sessionToken = effSess;
+  resp.nonce = effNonce;
+  if (!cmdSecurity.computeRegisterResponseAuth(resp, resp.authTag)) {
+    return false;
+  }
+  return sendRegisterResponseFrame(resp, effHop, MSCB_BROADCAST_NODE_ID);
 }
 
 bool GwMeshCoordinator::processIncomingWireFrame(const MeshWireFrame &frame,
@@ -504,9 +518,9 @@ bool GwMeshCoordinator::processIncomingWireFrame(const MeshWireFrame &frame,
         if (p->status == POLE_STATUS_PENDING_ACK) {
           gwRegistry.confirmPoleHandshake(hb.poleId);
         }
-        uint32_t gwEpoch = gwSchedule.getEpoch();
-        if (gwEpoch == 0)
-          gwEpoch = (uint32_t)(millis() / 1000UL);
+        uint32_t gwEpoch = gwSchedule.isTimeSynced()
+                               ? gwSchedule.getEpoch()
+                               : (uint32_t)(millis() / 1000UL);
         gwHeartbeat.onHeartbeatReceived(hb.poleId, gwEpoch);
         gwRegistry.updateNodeTelemetry(
             hb.poleId, hb.primaryParent, hb.backupParent, hb.rank,
@@ -673,7 +687,7 @@ bool GwMeshCoordinator::processIncomingWireFrame(const MeshWireFrame &frame,
         Serial.printf(
             "[MESH] Pole 0x%04X confirmed revocation ACK (status=%u)\n",
             ack.poleId, ack.status);
-        gwRegistry.confirmRevokeDelivery(nullptr, ack.poleId);
+        gwRegistry.confirmRevokeDelivery(ack.macAddress, ack.poleId);
       }
       break;
     }
@@ -780,6 +794,47 @@ bool GwMeshCoordinator::processIncomingWireFrame(const MeshWireFrame &frame,
       break;
     }
 
+    case PKT_TELEMETRY_POLE_SUMMARY:
+    case PKT_TELEMETRY_FEEDER_DETAIL: {
+      RegisteredPole *p = gwRegistry.findPoleById(frame.header.srcAddress);
+      if (p) {
+        p->lastSeenTimestamp = millis() / 1000;
+        p->lastRssi = rssi;
+        p->lastSnr = snr;
+      }
+      break;
+    }
+
+    case PKT_ALERT_OVERCURRENT:
+    case PKT_ALERT_VOLTAGE_FAULT: {
+      RegisteredPole *p = gwRegistry.findPoleById(frame.header.srcAddress);
+      if (p) {
+        p->lastSeenTimestamp = millis() / 1000;
+        p->lastRssi = rssi;
+        p->lastSnr = snr;
+      }
+      Serial.printf("[ALERT] Telemetry fault packet type 0x%02X from Pole 0x%04X (len=%u)\n",
+                    frame.header.type, frame.header.srcAddress,
+                    (unsigned int)frame.header.payloadLen);
+      break;
+    }
+
+    case PKT_DIAG_PING: {
+      uint8_t pongPayload[3];
+      pongPayload[0] = (uint8_t)(rssi & 0xFF);
+      pongPayload[1] = (uint8_t)((rssi >> 8) & 0xFF);
+      pongPayload[2] = (uint8_t)snr;
+      sendDownlinkPacket(frame.header.srcAddress, PKT_DIAG_PONG,
+                         pongPayload, sizeof(pongPayload), PRIO_COMMAND);
+      break;
+    }
+
+    case PKT_DIAG_PONG: {
+      Serial.printf("[DIAG] PONG from Pole 0x%04X (RSSI=%d dBm, SNR=%d dB)\n",
+                    frame.header.srcAddress, (int)rssi, (int)snr);
+      break;
+    }
+
     default:
       break;
     }
@@ -793,7 +848,10 @@ bool GwMeshCoordinator::processIncomingWireFrame(const MeshWireFrame &frame,
     forwardFrame.header.hopCount++;
 
     // Look up route for destination
-    RegisteredPole *destPole = gwRegistry.findPoleById(frame.header.dstAddress);
+    RegisteredPole *destPole =
+        (frame.header.type == PKT_CMD_REVOKE_POLE)
+            ? gwRegistry.findPoleByIdIncludingRevoked(frame.header.dstAddress)
+            : gwRegistry.findPoleById(frame.header.dstAddress);
     if (destPole) {
       forwardFrame.header.nextHop =
           (destPole->primaryParent != 0 &&
@@ -838,7 +896,10 @@ bool GwMeshCoordinator::sendDownlinkPacket(uint16_t targetPoleId,
   frame.header.dstAddress = targetPoleId;
 
   // Determine next hop
-  RegisteredPole *targetPole = gwRegistry.findPoleById(targetPoleId);
+  RegisteredPole *targetPole =
+      (packetType == PKT_CMD_REVOKE_POLE)
+          ? gwRegistry.findPoleByIdIncludingRevoked(targetPoleId)
+          : gwRegistry.findPoleById(targetPoleId);
   if (targetPole && targetPole->primaryParent != 0 &&
       targetPole->primaryParent != MSCB_GATEWAY_NODE_ID) {
     frame.header.nextHop = targetPole->primaryParent;

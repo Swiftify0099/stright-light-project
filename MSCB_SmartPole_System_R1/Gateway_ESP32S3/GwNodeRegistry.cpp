@@ -352,6 +352,18 @@ RegisteredPole *GwNodeRegistry::findPoleById(uint16_t poleId) {
   return NULL;
 }
 
+RegisteredPole *GwNodeRegistry::findPoleByIdIncludingRevoked(uint16_t poleId) {
+  for (uint8_t i = 0; i < activeCount; i++) {
+    if (poles[i].poleId == poleId &&
+        (poles[i].status == POLE_STATUS_ACTIVE ||
+         poles[i].status == POLE_STATUS_PENDING_ACK ||
+         poles[i].status == POLE_STATUS_REVOKED)) {
+      return &poles[i];
+    }
+  }
+  return NULL;
+}
+
 RegisteredPole *GwNodeRegistry::findPoleByMac(const uint8_t mac[6]) {
   if (!mac)
     return NULL;
@@ -1122,8 +1134,8 @@ void GwNodeRegistry::updateNodeTelemetry(uint16_t poleId, uint16_t priParent,
   pole->mcbStatusMask = mcbMask;
   pole->auxFeedbackValid = auxValid;
   pole->mcbStatusValid = mcbValid;
-  pole->voltageValid = (busVolt > 50.0f) ? MEAS_VALID : MEAS_SENSOR_UNAVAILABLE;
-  pole->currentValid = std::isnan(current) ? MEAS_SENSOR_UNAVAILABLE : (current > 0.0f ? MEAS_VALID : MEAS_SENSOR_UNAVAILABLE);
+  pole->voltageValid = (!std::isnan(busVolt) && busVolt > 50.0f) ? MEAS_VALID : MEAS_SENSOR_UNAVAILABLE;
+  pole->currentValid = (std::isnan(current) || current < 0.0f) ? MEAS_SENSOR_UNAVAILABLE : MEAS_VALID;
   pole->lastBusVoltage = busVolt;
   pole->lastCurrent = current;
   pole->lastRssi = rssi;

@@ -193,17 +193,23 @@ bool PoleMetrology::detectHardware() {
   };
 
   for (uint8_t c = 0; c < METROLOGY_NUM_ADC_CHIPS; c++) {
+    // ADS131M08 requires SPI Mode 1; acquire SPI transaction per chip access
+    // because LoRa SX1278 and MCP23S17 share VSPI in SPI Mode 0.
+    SPI.beginTransaction(SPISettings(4000000, MSBFIRST, SPI_MODE1));
     poleSelectSpiDevice(devSelectors[c]);
     // Read ID register: Opcode 0x2000 (RREG address 0x00, 1 register)
     uint16_t cmd = 0x2000;
     SPI.transfer16(cmd);
     SPI.transfer16(0x0000);
     poleSelectSpiDevice(POLE_SPI_DEV_DESELECT);
+    SPI.endTransaction();
 
     // Readback register content
+    SPI.beginTransaction(SPISettings(4000000, MSBFIRST, SPI_MODE1));
     poleSelectSpiDevice(devSelectors[c]);
     uint16_t response = SPI.transfer16(0x0000);
     poleSelectSpiDevice(POLE_SPI_DEV_DESELECT);
+    SPI.endTransaction();
 
     if (validateAds131m08DeviceId(response)) {
       chipDetected[c] = true;
@@ -581,6 +587,7 @@ void PoleMetrology::acquireRawSamples() {
 
     for (uint8_t c = 0; c < METROLOGY_NUM_ADC_CHIPS; c++) {
       if (!chipDetected[c]) continue;
+      SPI.beginTransaction(SPISettings(4000000, MSBFIRST, SPI_MODE1));
       poleSelectSpiDevice(devSelectors[c]);
       // Capture and validate 16-bit ADS131M08 status word (never silently discard)
       statusWords[c] = SPI.transfer16(0x0000);
@@ -592,6 +599,7 @@ void PoleMetrology::acquireRawSamples() {
         rawSamples[c * METROLOGY_CHANNELS_PER_ADC + ch] = val;
       }
       poleSelectSpiDevice(POLE_SPI_DEV_DESELECT);
+      SPI.endTransaction();
     }
 
     processRawAdcFrameWithStatus(statusWords, rawSamples, millis());

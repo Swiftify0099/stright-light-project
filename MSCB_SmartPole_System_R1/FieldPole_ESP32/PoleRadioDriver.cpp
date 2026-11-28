@@ -66,10 +66,12 @@ void PoleRadioDriver::configurePins(uint8_t nss, uint8_t rst, uint8_t dio0) {
 
 uint8_t PoleRadioDriver::readRegister(uint8_t address) {
 #if defined(ARDUINO)
+  SPI.beginTransaction(SPISettings(8000000, MSBFIRST, SPI_MODE0));
   digitalWrite(pinNss, LOW);
   SPI.transfer(address & 0x7F);
   uint8_t val = SPI.transfer(0x00);
   digitalWrite(pinNss, HIGH);
+  SPI.endTransaction();
   return val;
 #else
   return 0x12; // Mock version on host
@@ -78,10 +80,12 @@ uint8_t PoleRadioDriver::readRegister(uint8_t address) {
 
 void PoleRadioDriver::writeRegister(uint8_t address, uint8_t value) {
 #if defined(ARDUINO)
+  SPI.beginTransaction(SPISettings(8000000, MSBFIRST, SPI_MODE0));
   digitalWrite(pinNss, LOW);
   SPI.transfer(address | 0x80);
   SPI.transfer(value);
   digitalWrite(pinNss, HIGH);
+  SPI.endTransaction();
 #endif
 }
 
@@ -221,9 +225,13 @@ bool PoleRadioDriver::receivePacket(MeshWireFrame &outFrame, int16_t &outRssi, i
     return false;
   }
 
+  memset(&outFrame, 0, sizeof(MeshWireFrame));
   memcpy(&outFrame.header, buffer, sizeof(MeshPacketHeader));
   size_t payloadBytes = dataLen - sizeof(MeshPacketHeader);
-  if (payloadBytes > MSCB_MAX_PAYLOAD_SIZE) payloadBytes = MSCB_MAX_PAYLOAD_SIZE;
+  if (payloadBytes > MSCB_MAX_PAYLOAD_SIZE ||
+      outFrame.header.payloadLen != payloadBytes) {
+    return false;
+  }
   memcpy(outFrame.payload, buffer + sizeof(MeshPacketHeader), payloadBytes);
   outFrame.crc16 = expectedCrc;
 
@@ -241,7 +249,9 @@ bool PoleRadioDriver::sendPacket(const MeshWireFrame &frame) {
   setModeStandby();
 
   size_t dataLen = sizeof(MeshPacketHeader) + frame.header.payloadLen;
-  if (dataLen > sizeof(MeshPacketHeader) + MSCB_MAX_PAYLOAD_SIZE) {
+  if (frame.header.payloadLen > MSCB_MAX_PAYLOAD_SIZE ||
+      dataLen > sizeof(MeshPacketHeader) + MSCB_MAX_PAYLOAD_SIZE) {
+    setModeRxContinuous();
     return false;
   }
 
