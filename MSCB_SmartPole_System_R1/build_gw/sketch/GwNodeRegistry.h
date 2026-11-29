@@ -115,8 +115,20 @@ struct RegisteredPole {
   uint8_t  feederStateMask;     // 6 feeders bitmask
   uint8_t  auxFeedbackMask;
   uint8_t  mcbStatusMask;
+  uint8_t  auxFeedbackValid;    // 1 = Valid physical contactor feedback, 0 = NOT_CONNECTED / UNKNOWN
+  uint8_t  mcbStatusValid;      // 1 = Valid MCB feedback, 0 = NOT_CONNECTED / UNKNOWN
+  uint8_t  voltageValid;        // MeasurementValidity
+  uint8_t  currentValid;        // MeasurementValidity
   float    lastBusVoltage;
   float    lastCurrent;
+  uint32_t lastReqNonce;
+  uint16_t firstHopAddress;
+  uint8_t  regResponseAttempts;
+  uint32_t lastRegResponseMs;
+  uint8_t  regDeliveryState;    // 0=PENDING, 1=TX_DISPATCHED, 2=TX_FAILED, 3=HANDSHAKE_CONFIRMED
+  bool     handshakeNotifiedAdmin;
+  uint32_t lastHeartbeatSeq;
+  uint32_t lastUptimeSec;
 };
 
 struct PendingRegistration {
@@ -124,9 +136,14 @@ struct PendingRegistration {
   uint16_t requestedParent;
   uint16_t firmwareVersion;
   uint32_t sessionToken;
+  uint32_t lastReqNonce;
+  uint16_t firstHopAddress;
+  uint16_t lastSrcAddress;
   int16_t  rssi;
   int8_t   snr;
+  uint32_t firstSeenTimestamp;
   uint32_t requestTimestamp;
+  uint16_t requestCount;
   bool     notifiedAdmin;
   uint8_t  wizardStep;          // 0=Not started, 1=Awaiting Name, 2=Awaiting Location, 3=Awaiting Area, 4=Review
   char     draftDisplayName[32];
@@ -137,6 +154,18 @@ struct PendingRegistration {
   float    draftLongitude;
   bool     draftHasGps;
   char     draftFeederNames[6][24];
+};
+
+#define GW_MAX_REVOKED_INCIDENTS 16
+
+struct RevokedIncidentTracker {
+  uint8_t  mac[6];
+  uint16_t poleId;
+  uint32_t firstSeenEpoch;
+  uint32_t lastSeenEpoch;
+  uint32_t lastAlertEpoch;
+  uint32_t occurrences;
+  bool     activeIncident;
 };
 
 class GwNodeRegistry {
@@ -163,16 +192,42 @@ public:
   bool setPendingWizardName(const uint8_t mac[6], const char* name);
   bool setPendingWizardLocation(const uint8_t mac[6], const char* loc);
   bool setPendingWizardAreaLandmark(const uint8_t mac[6], const char* area, const char* landmark);
+  bool setPendingWizardGps(const uint8_t mac[6], float lat, float lon);
   bool setPendingWizardFeederName(const uint8_t mac[6], uint8_t feederId, const char* name);
 
-  // Node Deletion & Permanent Revocation
+  // Node Temporary Removal (Detach) & Permanent Revocation + Restore Lifecycle
+  PoleDeleteResult removePoleTemporarily(uint16_t poleId, const char* adminId, const char* reason,
+                                         uint16_t* outFormerFirstHop = nullptr,
+                                         uint16_t* outFormerParent = nullptr,
+                                         uint8_t outFormerMac[6] = nullptr);
+  void confirmDetachDelivery(const uint8_t mac[6], uint16_t poleId);
   PoleDeleteResult deleteAndRevokePoleEx(uint16_t poleId, const char* adminId, const char* reason);
   bool deleteAndRevokePole(uint16_t poleId, const char* adminId, const char* reason);
   bool isMacRevoked(const uint8_t mac[6]) const;
   bool unrevokePole(const uint8_t mac[6], const char* adminId, const char* reason);
+  void markRevokeSent(const uint8_t mac[6], uint16_t poleId);
+  void markRevokeUnreachable(const uint8_t mac[6], uint16_t poleId);
+  bool initiatePoleRestore(const uint8_t mac[6], const char* adminId, const char* reason,
+                           GwRestoreIdentityPolicy idPolicy = RESTORE_POLICY_ALLOCATE_NEW_ID,
+                           uint32_t ttlSec = 300, uint32_t nowEpochOverride = 0);
+  bool setRestoreIdentityPolicy(const uint8_t mac[6], GwRestoreIdentityPolicy policy);
+  bool markRestoreChallengeSent(const uint8_t mac[6], uint32_t nowEpoch);
+  bool completePoleRestore(const uint8_t mac[6], uint32_t sessTok, uint32_t challengeNonce,
+                           uint32_t nowEpoch, GwRestoreIdentityPolicy &outPolicy,
+                           uint16_t &outFormerId);
+  bool isRestoreIdPolicyReuse(const uint8_t mac[6], uint16_t &outFormerId) const;
+  bool isPoleIdAvailableForAssignment(uint16_t poleId) const;
+
+  static const uint8_t GW_MAX_DETACHED_POLES = 8;
+  uint8_t getDetachedCount() const { return detachedCount; }
+  const DetachedPoleHistory* getDetachedByIndex(uint8_t idx) const;
+  const DetachedPoleHistory* findDetachedByMac(const uint8_t mac[6]) const;
+  uint8_t getPendingRestoreCount() const;
+  void getLastJoinRejectInfo(uint8_t outMac[6], char* outReason, size_t maxLen, uint32_t &outTs) const;
 
   // Query API
   RegisteredPole* findPoleById(uint16_t poleId);
+  RegisteredPole* findPoleByIdIncludingRevoked(uint16_t poleId);
   RegisteredPole* findPoleByMac(const uint8_t mac[6]);
   const RegisteredPole* getPoleByIndex(uint8_t index) const;
 
@@ -184,16 +239,32 @@ public:
   const PermanentRevocationRecord* findRevokedByMac(const uint8_t mac[6]) const;
   const PermanentRevocationRecord* findRevokedByPoleId(uint16_t poleId) const;
 
-  // Reappearance Alert Management
-  bool hasReappearedRevokedAlert() const { return reappearedAlertPending; }
-  const char* getReappearedRevokedAlertText() const { return reappearedAlertBuf; }
-  void clearReappearedRevokedAlert() { reappearedAlertPending = false; reappearedAlertBuf[0] = '\0'; }
-  void setReappearedRevokedAlert(const uint8_t mac[6], const char* prevLogicalId, uint16_t prevPoleId);
+  // Reappearance Alert Management (R3.2.2 P0 Deduplication + Multi-MAC FIFO Queue)
+  bool hasReappearedRevokedAlert() const { return revokedAlertCount > 0; }
+  uint8_t getReappearedRevokedAlertCount() const { return revokedAlertCount; }
+  const char* getReappearedRevokedAlertText() const {
+    return (revokedAlertCount > 0) ? revokedAlertQueue[revokedAlertHead].text : "";
+  }
+  void clearReappearedRevokedAlert();
+  bool setReappearedRevokedAlert(const uint8_t mac[6], const char* prevLogicalId, uint16_t prevPoleId);
+  void resetRevokedIncidentDeduplication(const uint8_t mac[6] = nullptr);
+  uint32_t getRevokedIncidentOccurrences(const uint8_t mac[6]) const;
+
+  // Pending Registration & Final Handshake Notifications (R3.2.2 P0 One-Time Alert)
+  bool hasPendingRegistrationAlert() const;
+  const char* getNextPendingRegistrationAlertText(int &outPendingIndex);
+  void markPendingRegistrationNotified(int pendingIndex);
+  void setPendingSourceRoute(const uint8_t mac[6], uint32_t reqNonce, uint16_t firstHop, uint16_t srcAddr);
+  void recordRegResponseAttempt(const uint8_t mac[6], bool txSuccess);
+  bool hasHandshakeConfirmAlert() const;
+  const char* getNextHandshakeConfirmAlertText(int &outPoleIndex);
+  void markHandshakeConfirmNotified(int poleIndex);
 
   // Heartbeat & Telemetry update
   void updateNodeTelemetry(uint16_t poleId, uint16_t priParent, uint16_t bkpParent,
                            uint8_t rank, uint8_t feederMask, uint8_t auxMask, uint8_t mcbMask,
-                           float busVolt, float current, int16_t rssi, int8_t snr);
+                           float busVolt, float current, int16_t rssi, int8_t snr,
+                           uint8_t auxValid = 0, uint8_t mcbValid = 0);
 
   // Handshake & Revocation Delivery Confirmations
   void confirmPoleHandshake(uint16_t poleId);
@@ -228,8 +299,29 @@ private:
   PendingRegistration pending[GW_MAX_PENDING_REGISTRATIONS];
   PermanentRevocationRecord revoked[MSCB_MAX_REVOCATION_RECORDS];
 
-  bool                reappearedAlertPending;
-  char                reappearedAlertBuf[256];
+  static const uint8_t GW_REVOKED_ALERT_QUEUE_CAP = 8;
+  struct GwRevokedAlertItem {
+    char     text[280];
+    uint8_t  mac[6];
+    uint16_t poleId;
+    uint32_t occurrences;
+  };
+  GwRevokedAlertItem  revokedAlertQueue[GW_REVOKED_ALERT_QUEUE_CAP];
+  uint8_t             revokedAlertHead;
+  uint8_t             revokedAlertTail;
+  uint8_t             revokedAlertCount;
+  RevokedIncidentTracker revokedIncidents[GW_MAX_REVOKED_INCIDENTS];
+  uint8_t             revokedIncidentCount;
+  DetachedPoleHistory detachedHistory[GW_MAX_DETACHED_POLES];
+  uint8_t             detachedCount;
+  uint8_t             lastRejectedMac[6];
+  uint32_t            lastRejectedTimestamp;
+  char                lastRejectedReason[32];
+
+  bool saveRevokedIncidents();
+  bool loadRevokedIncidents();
+  bool saveDetachedHistory();
+  bool loadDetachedHistory();
 
 #if defined(ARDUINO)
   Preferences         prefsA;

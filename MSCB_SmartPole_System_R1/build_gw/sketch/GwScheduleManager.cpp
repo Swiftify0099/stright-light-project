@@ -100,8 +100,10 @@ void GwScheduleManager::broadcastMeshTimeSync() {
   frame.header.srcAddress = MSCB_GATEWAY_NODE_ID;
   frame.header.dstAddress = MSCB_BROADCAST_NODE_ID;
   frame.header.nextHop = MSCB_BROADCAST_NODE_ID;
+  frame.header.previousHopAddress = MSCB_GATEWAY_NODE_ID;
   frame.header.payloadLen = sizeof(PktTimeSyncPayload);
   memcpy(frame.payload, &syncPkt, sizeof(PktTimeSyncPayload));
+  frame.header.hopAuthToken = cmdSecurity.computeFrameHopAuthToken(frame);
 
   gwRadio.sendPacket(frame);
   #if defined(ARDUINO)
@@ -197,6 +199,11 @@ bool GwScheduleManager::removeSchedule(uint8_t index) {
   ruleCount--;
   saveSchedules();
   return true;
+}
+
+void GwScheduleManager::clearSchedules() {
+  ruleCount = 0;
+  saveSchedules();
 }
 
 const FeederScheduleRule* GwScheduleManager::getSchedule(uint8_t index) const {

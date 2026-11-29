@@ -22,6 +22,116 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <time.h>
+#if defined(ARDUINO)
+#include <Preferences.h>
+#endif
+
+// ---------------------------------------------------------------------------
+// Durable notification outbox (R3.3 section 11: alerts survive a reboot).
+// Every active queue slot is stored under its own NVS key ("o00".."o63"),
+// and a slot is removed from storage once it reaches a terminal state.
+// Writes are batched through a dirty mask, so only changed slots hit flash.
+// ---------------------------------------------------------------------------
+#define GW_TG_OUTBOX_NS "tgoutbox"
+
+#if !defined(ARDUINO)
+namespace {
+struct SimOutboxStore {
+  bool used[GW_TG_NOTIFY_QUEUE_CAPACITY];
+  TgNotifyQueueItem items[GW_TG_NOTIFY_QUEUE_CAPACITY];
+  uint32_t nextEventId;
+  bool metaValid;
+};
+SimOutboxStore s_simOutbox;
+}
+#endif
+
+static void outboxSlotKey(uint8_t idx, char* key, size_t len) {
+  snprintf(key, len, "o%02u", (unsigned)idx);
+}
+
+static bool outboxWriteSlot(uint8_t idx, const TgNotifyQueueItem* item) {
+#if defined(ARDUINO)
+  Preferences p;
+  if (!p.begin(GW_TG_OUTBOX_NS, false)) return false;
+  char key[8];
+  outboxSlotKey(idx, key, sizeof(key));
+  bool ok = true;
+  if (item) {
+    ok = (p.putBytes(key, item, sizeof(TgNotifyQueueItem)) == sizeof(TgNotifyQueueItem));
+  } else {
+    p.remove(key);
+  }
+  p.end();
+  return ok;
+#else
+  if (idx >= GW_TG_NOTIFY_QUEUE_CAPACITY) return false;
+  if (item) {
+    s_simOutbox.items[idx] = *item;
+    s_simOutbox.used[idx] = true;
+  } else {
+    s_simOutbox.used[idx] = false;
+  }
+  return true;
+#endif
+}
+
+static bool outboxReadSlot(uint8_t idx, TgNotifyQueueItem &out) {
+#if defined(ARDUINO)
+  Preferences p;
+  if (!p.begin(GW_TG_OUTBOX_NS, true)) return false;
+  char key[8];
+  outboxSlotKey(idx, key, sizeof(key));
+  size_t n = p.getBytes(key, &out, sizeof(TgNotifyQueueItem));
+  p.end();
+  return n == sizeof(TgNotifyQueueItem);
+#else
+  if (idx >= GW_TG_NOTIFY_QUEUE_CAPACITY || !s_simOutbox.used[idx]) return false;
+  out = s_simOutbox.items[idx];
+  return true;
+#endif
+}
+
+static bool outboxWriteNextId(uint32_t nextId) {
+#if defined(ARDUINO)
+  Preferences p;
+  if (!p.begin(GW_TG_OUTBOX_NS, false)) return false;
+  size_t n = p.putUInt("nextId", nextId);
+  p.end();
+  return n > 0;
+#else
+  s_simOutbox.nextEventId = nextId;
+  s_simOutbox.metaValid = true;
+  return true;
+#endif
+}
+
+static bool outboxReadNextId(uint32_t &out) {
+#if defined(ARDUINO)
+  Preferences p;
+  if (!p.begin(GW_TG_OUTBOX_NS, true)) return false;
+  out = p.getUInt("nextId", 0);
+  p.end();
+  return out != 0;
+#else
+  out = s_simOutbox.nextEventId;
+  return s_simOutbox.metaValid;
+#endif
+}
+
+static void outboxClearAll() {
+#if defined(ARDUINO)
+  Preferences p;
+  if (p.begin(GW_TG_OUTBOX_NS, false)) {
+    p.clear();
+    p.end();
+  }
+#else
+  memset(s_simOutbox.used, 0, sizeof(s_simOutbox.used));
+  s_simOutbox.metaValid = false;
+  s_simOutbox.nextEventId = 0;
+#endif
+}
 
 GwTelegramBot gwTelegram;
 
@@ -40,6 +150,20 @@ static bool parseMac12Hex(const char* hex, uint8_t mac[6]) {
   return true;
 }
 
+#if defined(ARDUINO)
+static void sanitizeMarkdownToPlain(const char* src, char* dst, size_t maxLen) {
+  if (!src || !dst || maxLen == 0) return;
+  size_t j = 0;
+  for (size_t i = 0; src[i] != '\0' && j + 1 < maxLen; i++) {
+    char c = src[i];
+    if (c != '*' && c != '_' && c != '`') {
+      dst[j++] = c;
+    }
+  }
+  dst[j] = '\0';
+}
+#endif
+
 GwTelegramBot::GwTelegramBot() :
 #if defined(ARDUINO)
   client(),
@@ -50,10 +174,79 @@ GwTelegramBot::GwTelegramBot() :
   primaryAdminChatId(0),
   telegramOnline(false),
   startupNotified(false),
-  lastVerifyAttemptMs(0)
+  lastVerifyAttemptMs(0),
+  lastAlertBroadcastMs(0),
+  alertThrottleMs(GW_TG_DEFAULT_THROTTLE_MS),
+  rateLimitUntilMs(0),
+  nextEventId(1),
+  notifyQueueCount(0),
+  notifyInsertedCount(0),
+  notifyDeliveredCount(0),
+  notifyAmbiguousCount(0),
+  notifyFailedPermanentCount(0),
+  notifyDedupSuppressedCount(0),
+  notifyOverflowDroppedCount(0),
+  notifyRetryCount(0),
+  notifyDirtyMask(0),
+  notifyMetaDirty(false),
+  netBatchActive(false),
+  netBatchChatId(0),
+  netBatchAction(0),
+  netBatchTotal(0),
+  netBatchCursor(0),
+  netBatchDispatched(0),
+  netBatchFailed(0),
+  netBatchNextMs(0),
+  tlsStatus(TG_TLS_OK)
+#if !defined(ARDUINO)
+  , mockTimeSynced(true),
+  mockCertValid(true),
+  mockSendFail(false),
+  mockSendHook(nullptr),
+  hasTestAllowlistOverride(false),
+  testAllowlistCount(0)
+#endif
 {
   memset(botToken, 0, sizeof(botToken));
   memset(&activeWizard, 0, sizeof(activeWizard));
+  memset(lastSentKeyboardJson, 0, sizeof(lastSentKeyboardJson));
+  memset(lastSentMessageText, 0, sizeof(lastSentMessageText));
+  memset(notifyQueue, 0, sizeof(notifyQueue));
+  memset(netBatchPoleIds, 0, sizeof(netBatchPoleIds));
+#if !defined(ARDUINO)
+  memset(testAllowlist, 0, sizeof(testAllowlist));
+#endif
+}
+
+void GwTelegramBot::applyTlsSecurity() {
+#if defined(ARDUINO)
+  time_t nowSec = time(nullptr);
+  if (nowSec >= 1700000000) {
+    client.setCACert(TELEGRAM_CA_ROOT_CERT);
+    tlsStatus = TG_TLS_OK;
+  } else {
+    // Clock unsynchronized: fail closed for security
+    Serial.println(F("[TG] ⚠️ RTC unsynchronized; applying CA cert and failing closed"));
+    client.setCACert(TELEGRAM_CA_ROOT_CERT);
+    tlsStatus = TG_TLS_ERR_TIME_UNSYNCED;
+  }
+#else
+  if (!mockTimeSynced) {
+    tlsStatus = TG_TLS_ERR_TIME_UNSYNCED;
+  } else if (!mockCertValid) {
+    tlsStatus = TG_TLS_ERR_CERT_INVALID;
+  } else {
+    tlsStatus = TG_TLS_OK;
+  }
+#endif
+}
+
+bool GwTelegramBot::isAuthorizedSender(int64_t fromUserId, int64_t chatId, bool isGroupChat) const {
+  if (fromUserId == 0LL) return false;
+  if (isGroupChat) {
+    return isAuthorizedAdmin(fromUserId);
+  }
+  return isAuthorizedAdmin(fromUserId);
 }
 
 bool GwTelegramBot::begin() {
@@ -67,7 +260,7 @@ bool GwTelegramBot::begin() {
   }
 
 #if defined(ARDUINO)
-  client.setInsecure();
+  applyTlsSecurity();
   client.setTimeout(3000);
   bot.updateToken(botToken);
   bot.waitForResponse = 1500;
@@ -75,6 +268,7 @@ bool GwTelegramBot::begin() {
 #endif
 
   loadFeederNames();
+  loadNotificationOutbox();
 
   lastPollMs = millis();
   telegramOnline = false;
@@ -85,6 +279,17 @@ bool GwTelegramBot::begin() {
 
 bool GwTelegramBot::isAuthorizedAdmin(int64_t chatId) const {
   if (chatId == 0LL) return false;
+
+#if !defined(ARDUINO)
+  if (hasTestAllowlistOverride) {
+    for (size_t i = 0; i < testAllowlistCount; i++) {
+      if (testAllowlist[i] != 0LL && testAllowlist[i] == chatId) {
+        return true;
+      }
+    }
+    return false;
+  }
+#endif
 
   // Match configured primary admin chat ID
   if (primaryAdminChatId != 0LL && chatId == primaryAdminChatId) {
@@ -104,32 +309,173 @@ bool GwTelegramBot::isAuthorizedAdmin(int64_t chatId) const {
   return false;
 }
 
-void GwTelegramBot::sendMessage(int64_t chatId, const char* text) {
-  if (!text || strlen(text) == 0) return;
-  if (!gwWifi.isConnected()) return;
+#if !defined(ARDUINO)
+void GwTelegramBot::setTestAllowlistOverride(const int64_t* ids, size_t count) {
+  hasTestAllowlistOverride = true;
+  testAllowlistCount = (count > 8) ? 8 : count;
+  memset(testAllowlist, 0, sizeof(testAllowlist));
+  for (size_t i = 0; i < testAllowlistCount; i++) {
+    testAllowlist[i] = ids[i];
+  }
+}
+
+void GwTelegramBot::clearTestAllowlistOverride() {
+  hasTestAllowlistOverride = false;
+  testAllowlistCount = 0;
+  memset(testAllowlist, 0, sizeof(testAllowlist));
+}
+#endif
+
+TgTransportOutcome GwTelegramBot::parseTelegramApiResponse(const char* jsonResp, uint32_t &outRetryAfterSec) {
+  outRetryAfterSec = 0;
+  if (!jsonResp || strlen(jsonResp) == 0) {
+    // Empty HTTP response after write -> ambiguous outcome (never blindly resend!)
+    return TG_TX_AMBIGUOUS_TIMEOUT;
+  }
+
+  if (strstr(jsonResp, "\"ok\":true") != nullptr || strstr(jsonResp, "\"ok\": true") != nullptr) {
+    return TG_TX_OK;
+  }
+
+  // Extract retry_after if present
+  const char* raPtr = strstr(jsonResp, "\"retry_after\"");
+  if (raPtr) {
+    const char* colon = strchr(raPtr, ':');
+    if (colon) {
+      long val = strtol(colon + 1, nullptr, 10);
+      if (val > 0) outRetryAfterSec = (uint32_t)val;
+    }
+  }
+
+  // Check error_code
+  int errorCode = 0;
+  const char* ecPtr = strstr(jsonResp, "\"error_code\"");
+  if (ecPtr) {
+    const char* colon = strchr(ecPtr, ':');
+    if (colon) {
+      errorCode = (int)strtol(colon + 1, nullptr, 10);
+    }
+  }
+
+  if (errorCode == 429) {
+    if (outRetryAfterSec == 0) outRetryAfterSec = 5;
+    return TG_TX_RATE_LIMITED;
+  }
+
+  if (errorCode == 400) {
+    if (strstr(jsonResp, "parse entities") != nullptr ||
+        strstr(jsonResp, "can't parse") != nullptr ||
+        strstr(jsonResp, "can't find end") != nullptr) {
+      return TG_TX_PARSE_ERROR;
+    }
+    return TG_TX_PERMANENT_ERROR;
+  }
+
+  if (errorCode == 401 || errorCode == 403 || errorCode == 404) {
+    return TG_TX_PERMANENT_ERROR;
+  }
+
+  if (errorCode >= 500) {
+    return TG_TX_TRANSIENT_FAILURE;
+  }
+
+  return TG_TX_AMBIGUOUS_TIMEOUT;
+}
+
+TgTransportOutcome GwTelegramBot::sendMessageWithOutcome(int64_t chatId, const char* text, uint32_t &outRetryAfterSec) {
+  outRetryAfterSec = 0;
+  if (text) {
+    strncpy(lastSentMessageText, text, sizeof(lastSentMessageText) - 1);
+    lastSentMessageText[sizeof(lastSentMessageText) - 1] = '\0';
+  } else {
+    lastSentMessageText[0] = '\0';
+  }
+
+  if (!text || strlen(text) == 0 || chatId == 0LL) return TG_TX_PERMANENT_ERROR;
+  if (!gwWifi.isConnected()) return TG_TX_TRANSIENT_FAILURE;
 
 #if defined(ARDUINO)
-  if (strcmp(botToken, "CONFIGURE_YOUR_TELEGRAM_TOKEN") == 0) return;
+  if (strcmp(botToken, "CONFIGURE_YOUR_TELEGRAM_TOKEN") == 0) return TG_TX_PERMANENT_ERROR;
 
   char idBuf[32];
   snprintf(idBuf, sizeof(idBuf), "%lld", (long long)chatId);
-  String chatIdStr(idBuf);
 
-  client.setInsecure();
-  bool ok = bot.sendMessage(chatIdStr, text, "Markdown");
-  if (!ok) {
-    // Retry without Markdown if formatting characters triggered a parse error
-    ok = bot.sendMessage(chatIdStr, text, "");
-    if (!ok) {
-      Serial.printf("[TG] ⚠️ sendMessage to %s failed (TLS or network error)\n", idBuf);
+  applyTlsSecurity();
+  // Verify TLS socket connection BEFORE transmitting payload so connect failures remain cleanly retryable
+  if (!client.connected()) {
+    if (!client.connect("api.telegram.org", 443)) {
+      Serial.printf("[TG] ⚠️ TLS connect failed before write for %s (transient)\n", idBuf);
+      return TG_TX_TRANSIENT_FAILURE;
     }
   }
+
+  JsonDocument payload;
+  payload["chat_id"] = idBuf;
+  payload["text"] = text;
+  payload["parse_mode"] = "Markdown";
+
+  String respBody = bot.sendPostToTelegram(bot.buildCommand("sendMessage"), payload.as<JsonObject>());
+  TgTransportOutcome outcome = parseTelegramApiResponse(respBody.c_str(), outRetryAfterSec);
+
+  if (outcome == TG_TX_AMBIGUOUS_TIMEOUT) {
+    client.stop();
+    Serial.printf("[TG] ⚠️ Ambiguous empty response after POST for %s (NO blind resend!)\n", idBuf);
+    return outcome;
+  }
+
+  if (outcome == TG_TX_PARSE_ERROR) {
+    // Explicit Markdown parse error ONLY: single safe plain-text fallback
+    char plainBuf[1024];
+    sanitizeMarkdownToPlain(text, plainBuf, sizeof(plainBuf));
+    JsonDocument plainPayload;
+    plainPayload["chat_id"] = idBuf;
+    plainPayload["text"] = plainBuf;
+    String retryBody = bot.sendPostToTelegram(bot.buildCommand("sendMessage"), plainPayload.as<JsonObject>());
+    outcome = parseTelegramApiResponse(retryBody.c_str(), outRetryAfterSec);
+  }
+
+  if (outcome != TG_TX_OK) {
+    Serial.printf("[TG] ⚠️ sendMessage outcome=%u (retryAfter=%lu) for %s\n",
+                  (unsigned)outcome, (unsigned long)outRetryAfterSec, idBuf);
+  }
+  return outcome;
 #else
+  if (mockSendHook) {
+    TgTransportOutcome outcome = mockSendHook(chatId, text, "Markdown", outRetryAfterSec);
+    if (outcome == TG_TX_PARSE_ERROR) {
+      // Single plain-text fallback strictly for Markdown parse error
+      outcome = mockSendHook(chatId, text, "", outRetryAfterSec);
+    }
+    return outcome;
+  }
   printf("[TELEGRAM_SEND to %lld]: %s\n", (long long)chatId, text);
+  return TG_TX_OK;
 #endif
 }
 
+bool GwTelegramBot::sendMessage(int64_t chatId, const char* text) {
+  uint32_t retryAfterSec = 0;
+  TgTransportOutcome outcome = sendMessageWithOutcome(chatId, text, retryAfterSec);
+  if (outcome == TG_TX_RATE_LIMITED && retryAfterSec > 0) {
+    rateLimitUntilMs = millis() + (retryAfterSec * 1000UL);
+  }
+  return (outcome == TG_TX_OK);
+}
+
 void GwTelegramBot::sendMessageWithKeyboard(int64_t chatId, const char* text, const char* keyboardJson) {
+  if (keyboardJson) {
+    strncpy(lastSentKeyboardJson, keyboardJson, sizeof(lastSentKeyboardJson) - 1);
+    lastSentKeyboardJson[sizeof(lastSentKeyboardJson) - 1] = '\0';
+  } else {
+    lastSentKeyboardJson[0] = '\0';
+  }
+  if (text) {
+    strncpy(lastSentMessageText, text, sizeof(lastSentMessageText) - 1);
+    lastSentMessageText[sizeof(lastSentMessageText) - 1] = '\0';
+  } else {
+    lastSentMessageText[0] = '\0';
+  }
+
   if (!text || strlen(text) == 0) return;
   if (!gwWifi.isConnected()) return;
 
@@ -138,7 +484,6 @@ void GwTelegramBot::sendMessageWithKeyboard(int64_t chatId, const char* text, co
 
   char idBuf[32];
   snprintf(idBuf, sizeof(idBuf), "%lld", (long long)chatId);
-  String chatIdStr(idBuf);
 
   String kbClean = keyboardJson ? keyboardJson : "[]";
   kbClean.trim();
@@ -147,14 +492,29 @@ void GwTelegramBot::sendMessageWithKeyboard(int64_t chatId, const char* text, co
     kbClean.trim();
   }
 
-  client.setInsecure();
-  bool ok = bot.sendMessageWithInlineKeyboard(chatIdStr, text, "Markdown", kbClean, 0);
-  if (!ok) {
-    // Retry without Markdown if formatting characters triggered a parse error
-    ok = bot.sendMessageWithInlineKeyboard(chatIdStr, text, "", kbClean, 0);
-    if (!ok) {
-      Serial.printf("[TG] ⚠️ sendMessageWithInlineKeyboard to %s failed\n", idBuf);
-    }
+  applyTlsSecurity();
+  if (!client.connected() && !client.connect("api.telegram.org", 443)) {
+    return;
+  }
+
+  JsonDocument payload;
+  payload["chat_id"] = idBuf;
+  payload["text"] = text;
+  payload["parse_mode"] = "Markdown";
+  JsonObject replyMarkup = payload["reply_markup"].to<JsonObject>();
+  replyMarkup["inline_keyboard"] = serialized(kbClean);
+
+  String respBody = bot.sendPostToTelegram(bot.buildCommand("sendMessage"), payload.as<JsonObject>());
+  uint32_t retryAfter = 0;
+  TgTransportOutcome outcome = parseTelegramApiResponse(respBody.c_str(), retryAfter);
+  if (outcome == TG_TX_PARSE_ERROR) {
+    char plainBuf[1024];
+    sanitizeMarkdownToPlain(text, plainBuf, sizeof(plainBuf));
+    payload["text"] = plainBuf;
+    payload.remove("parse_mode");
+    bot.sendPostToTelegram(bot.buildCommand("sendMessage"), payload.as<JsonObject>());
+  } else if (outcome == TG_TX_AMBIGUOUS_TIMEOUT) {
+    client.stop();
   }
 #else
   printf("[TELEGRAM_KEYBOARD to %lld]: %s\nKB: %s\n", (long long)chatId, text, keyboardJson ? keyboardJson : "");
@@ -170,7 +530,6 @@ void GwTelegramBot::sendReplyKeyboard(int64_t chatId, const char* text) {
 
   char idBuf[32];
   snprintf(idBuf, sizeof(idBuf), "%lld", (long long)chatId);
-  String chatIdStr(idBuf);
 
   // 14-Action Persistent Bottom Keyboard compliant with Telegram Bot API
   const char* kb =
@@ -184,13 +543,30 @@ void GwTelegramBot::sendReplyKeyboard(int64_t chatId, const char* text) {
     "[{\"text\":\"🚨 Alarm Log\"},{\"text\":\"⚙️ System Settings\"}]"
     "]";
 
-  client.setInsecure();
-  bool ok = bot.sendMessageWithReplyKeyboard(chatIdStr, text, "Markdown", kb, true, false, false);
-  if (!ok) {
-    ok = bot.sendMessageWithReplyKeyboard(chatIdStr, text, "", kb, true, false, false);
-    if (!ok) {
-      Serial.printf("[TG] ⚠️ sendReplyKeyboard to %s failed\n", idBuf);
-    }
+  applyTlsSecurity();
+  if (!client.connected() && !client.connect("api.telegram.org", 443)) {
+    return;
+  }
+
+  JsonDocument payload;
+  payload["chat_id"] = idBuf;
+  payload["text"] = text;
+  payload["parse_mode"] = "Markdown";
+  JsonObject replyMarkup = payload["reply_markup"].to<JsonObject>();
+  replyMarkup["keyboard"] = serialized(kb);
+  replyMarkup["resize_keyboard"] = true;
+
+  String respBody = bot.sendPostToTelegram(bot.buildCommand("sendMessage"), payload.as<JsonObject>());
+  uint32_t retryAfter = 0;
+  TgTransportOutcome outcome = parseTelegramApiResponse(respBody.c_str(), retryAfter);
+  if (outcome == TG_TX_PARSE_ERROR) {
+    char plainBuf[1024];
+    sanitizeMarkdownToPlain(text, plainBuf, sizeof(plainBuf));
+    payload["text"] = plainBuf;
+    payload.remove("parse_mode");
+    bot.sendPostToTelegram(bot.buildCommand("sendMessage"), payload.as<JsonObject>());
+  } else if (outcome == TG_TX_AMBIGUOUS_TIMEOUT) {
+    client.stop();
   }
 #else
   printf("[TELEGRAM_REPLY_KB to %lld]: %s\n", (long long)chatId, text);
@@ -213,46 +589,151 @@ bool GwTelegramBot::loadFeederNames() {
   return true; // Loaded via gwRegistry.loadRegistry()
 }
 
-void GwTelegramBot::broadcastAdminAlert(const char* alertText) {
-  if (!alertText) return;
-  bool sentToAny = false;
+bool GwTelegramBot::broadcastAdminAlertDetailed(const char* alertText,
+                                                  TgBroadcastSummary &outSummary,
+                                                  uint16_t alreadyConfirmedMask,
+                                                  uint16_t alreadyPermanentMask) {
+  memset(&outSummary, 0, sizeof(outSummary));
+  outSummary.overallOutcome = TG_TX_TRANSIENT_FAILURE;
+  if (!alertText || strlen(alertText) == 0) {
+    outSummary.overallOutcome = TG_TX_PERMANENT_ERROR;
+    return false;
+  }
+
+  int64_t uniqueAdmins[GW_TG_MAX_ADMIN_RECIPIENTS];
+  size_t uniqueCount = 0;
+
+  auto appendUnique = [&uniqueAdmins, &uniqueCount](int64_t cid) {
+    if (cid == 0LL) return;
+    for (size_t j = 0; j < uniqueCount; j++) {
+      if (uniqueAdmins[j] == cid) return;
+    }
+    if (uniqueCount < GW_TG_MAX_ADMIN_RECIPIENTS) {
+      uniqueAdmins[uniqueCount++] = cid;
+    }
+  };
+
+#if !defined(ARDUINO)
+  if (hasTestAllowlistOverride) {
+    for (size_t i = 0; i < testAllowlistCount; i++) {
+      appendUnique(testAllowlist[i]);
+    }
+  } else {
+    for (size_t i = 0; i < S_ADMIN_COUNT; i++) {
+      appendUnique(S_ADMIN_ALLOWLIST[i]);
+    }
+    appendUnique(primaryAdminChatId);
+  }
+#else
   for (size_t i = 0; i < S_ADMIN_COUNT; i++) {
-    if (S_ADMIN_ALLOWLIST[i] != 0LL) {
-      sendMessage(S_ADMIN_ALLOWLIST[i], alertText);
-      sentToAny = true;
+    appendUnique(S_ADMIN_ALLOWLIST[i]);
+  }
+  appendUnique(primaryAdminChatId);
+#endif
+
+  outSummary.totalRecipients = (uint8_t)uniqueCount;
+  if (uniqueCount == 0) {
+    // No admin configured: keep alert queued/retained, NEVER report delivered!
+    outSummary.overallOutcome = TG_TX_TRANSIENT_FAILURE;
+    return false;
+  }
+
+  const uint16_t recipientMask = (uint16_t)((1u << uniqueCount) - 1u);
+  outSummary.recipientMask = recipientMask;
+  const uint16_t resolvedMask =
+      (uint16_t)((alreadyConfirmedMask | alreadyPermanentMask) & recipientMask);
+
+  for (size_t i = 0; i < uniqueCount; i++) {
+    const uint16_t bit = (uint16_t)(1u << i);
+    if (resolvedMask & bit) continue; // already delivered/rejected on an earlier pass
+
+    uint32_t retryAfter = 0;
+    TgTransportOutcome res = sendMessageWithOutcome(uniqueAdmins[i], alertText, retryAfter);
+    if (res == TG_TX_OK) {
+      outSummary.confirmedCount++;
+      outSummary.confirmedMask |= bit;
+    } else if (res == TG_TX_RATE_LIMITED) {
+      outSummary.transientFailCount++;
+      if (retryAfter > outSummary.maxRetryAfterSec) outSummary.maxRetryAfterSec = retryAfter;
+    } else if (res == TG_TX_AMBIGUOUS_TIMEOUT) {
+      outSummary.ambiguousCount++;
+      outSummary.ambiguousMask |= bit;
+    } else if (res == TG_TX_PERMANENT_ERROR) {
+      outSummary.permanentFailCount++;
+      outSummary.permanentFailMask |= bit;
+    } else {
+      outSummary.transientFailCount++;
     }
   }
-  if (!sentToAny && primaryAdminChatId != 0LL) {
-    sendMessage(primaryAdminChatId, alertText);
+
+  if (outSummary.maxRetryAfterSec > 0) {
+    rateLimitUntilMs = millis() + (outSummary.maxRetryAfterSec * 1000UL);
   }
+
+  const uint16_t allConfirmed =
+      (uint16_t)((alreadyConfirmedMask | outSummary.confirmedMask) & recipientMask);
+  const uint16_t allResolved =
+      (uint16_t)((alreadyConfirmedMask | alreadyPermanentMask |
+                  outSummary.confirmedMask | outSummary.permanentFailMask) &
+                 recipientMask);
+
+  if (allResolved == recipientMask) {
+    // Terminal: every admin either has the message or can never receive it.
+    // Only a fully confirmed event is reported as delivered.
+    if (allConfirmed == recipientMask) {
+      outSummary.overallOutcome = TG_TX_OK;
+      return true;
+    }
+    outSummary.overallOutcome = TG_TX_PERMANENT_ERROR;
+    return false;
+  }
+
+  if (outSummary.maxRetryAfterSec > 0) {
+    outSummary.overallOutcome = TG_TX_RATE_LIMITED;
+  } else if (outSummary.ambiguousCount > 0 && outSummary.transientFailCount == 0) {
+    outSummary.overallOutcome = TG_TX_AMBIGUOUS_TIMEOUT;
+  } else {
+    outSummary.overallOutcome = TG_TX_TRANSIENT_FAILURE;
+  }
+  return false;
+}
+
+bool GwTelegramBot::broadcastAdminAlert(const char* alertText) {
+  TgBroadcastSummary summary;
+  return broadcastAdminAlertDetailed(alertText, summary);
 }
 
 void GwTelegramBot::cmdStatus(int64_t chatId) {
-  char buf[384];
+  char buf[512];
   snprintf(buf, sizeof(buf),
            "📊 *MSCB GATEWAY STATUS*\n"
            "Firmware: %d.%d.%d (%s)\n"
            "Uptime: %lu s\n"
            "Heap Free: %u B | PSRAM: %u KB\n"
-           "Wi-Fi SSID: %s (RSSI: %d dBm)\n"
-           "IP Address: %s\n"
-           "LoRa Radio: %s (TX: +8 dBm)\n"
-           "LoRa Packets: TX %lu | RX %lu\n"
-           "Active Poles: %u / 50\n"
-           "Pending Poles: %u\n"
-           "Revoked Poles: %u\n"
-           "Security: FAIL-CLOSED AUTH ENFORCED",
+           "WIFI_CONNECTED: %s (SSID: %s, RSSI: %d dBm, IP: %s)\n"
+           "GATEWAY_LORA_DETECTED: %s (RegVer: 0x%02X)\n"
+           "GATEWAY_LORA_RX_READY: %s | GATEWAY_LORA_TX_READY: %s\n"
+           "LoRa Packets: TX %lu | RX %lu | CRC Err %lu\n"
+           "Active Poles: %u / 50 | Pending: %u | Revoked: %u (RestorePending: %u)\n"
+           "Security: KEY=%s (Epoch %lu)",
            MSCB_FW_VERSION_MAJOR, MSCB_FW_VERSION_MINOR, MSCB_FW_VERSION_PATCH, MSCB_SYSTEM_CODENAME,
            (unsigned long)(millis() / 1000),
            ESP.getFreeHeap(),
            psramFound() ? (ESP.getFreePsram() / 1024) : 0,
-           gwWifi.getActiveSsid(), gwWifi.getRssi(),
-           gwWifi.getLocalIp(),
-           gwRadio.isDetected() ? "ONLINE (SX1278 433MHz)" : "FAULT_OFFLINE",
+           gwWifi.isConnected() ? "YES" : "NO",
+           gwWifi.getActiveSsid(), gwWifi.getRssi(), gwWifi.getLocalIp(),
+           gwRadio.isDetected() ? "YES (433.920MHz)" : "NO (RADIO_FAULT)",
+           gwRadio.getVersionRegister(),
+           gwRadio.isRxReady() ? "YES" : "NO",
+           gwRadio.isTxReady() ? "YES" : "NO",
            (unsigned long)gwRadio.getPacketsTx(), (unsigned long)gwRadio.getPacketsRx(),
+           (unsigned long)gwRadio.getCrcErrors(),
            gwRegistry.getActiveCount(),
            gwRegistry.getPendingCount(),
-           gwRegistry.getRevokedCount());
+           gwRegistry.getRevokedCount(),
+           gwRegistry.getPendingRestoreCount(),
+           cmdSecurity.isKeyProvisioned() ? "PROVISIONED" : "MISSING_FAIL_CLOSED",
+           (unsigned long)cmdSecurity.getActiveKeyEpoch());
   sendMessage(chatId, buf);
 }
 
@@ -274,11 +755,13 @@ void GwTelegramBot::cmdPoles(int64_t chatId, uint8_t page) {
   for (uint8_t i = startIndex; i < total && count < pageSize; i++, count++) {
     const RegisteredPole* p = gwRegistry.getPoleByIndex(i);
     if (!p) continue;
-    PoleHealthStateMonitor state = gwHeartbeat.getPoleState(p->poleId);
+    const char* stStr = (p->status == POLE_STATUS_PENDING_ACK)
+                            ? "APPROVED_WAITING_ACK"
+                            : poleHealthStateToString(gwHeartbeat.getPoleState(p->poleId));
     char line[96];
     snprintf(line, sizeof(line), "- %s (0x%04X): %s | Par: 0x%04X | %0.1fV\n",
              p->stringId, p->poleId,
-             poleHealthStateToString(state),
+             stStr,
              p->primaryParent, p->lastBusVoltage);
     strncat(buf, line, sizeof(buf) - strlen(buf) - 1);
   }
@@ -325,7 +808,38 @@ void GwTelegramBot::cmdPoleDetail(int64_t chatId, uint16_t poleId) {
   }
 
   PoleHealthStateMonitor state = gwHeartbeat.getPoleState(poleId);
-  char buf[448];
+  const char* hStr = (p->status == POLE_STATUS_PENDING_ACK)
+                         ? "⏳ APPROVED_WAITING_ACK"
+                         : poleHealthStateToString(state);
+
+  char auxStr[32];
+  if (p->auxFeedbackValid) {
+    snprintf(auxStr, sizeof(auxStr), "%c%c%c%c%c%c",
+             (p->auxFeedbackMask & 0x01) ? '1' : '0', (p->auxFeedbackMask & 0x02) ? '1' : '0',
+             (p->auxFeedbackMask & 0x04) ? '1' : '0', (p->auxFeedbackMask & 0x08) ? '1' : '0',
+             (p->auxFeedbackMask & 0x10) ? '1' : '0', (p->auxFeedbackMask & 0x20) ? '1' : '0');
+  } else {
+    strncpy(auxStr, "FEEDBACK NOT CONNECTED", sizeof(auxStr) - 1);
+  }
+
+  char mcbStr[32];
+  if (p->mcbStatusValid) {
+    snprintf(mcbStr, sizeof(mcbStr), "%c%c%c%c%c%c",
+             (p->mcbStatusMask & 0x01) ? '1' : '0', (p->mcbStatusMask & 0x02) ? '1' : '0',
+             (p->mcbStatusMask & 0x04) ? '1' : '0', (p->mcbStatusMask & 0x08) ? '1' : '0',
+             (p->mcbStatusMask & 0x10) ? '1' : '0', (p->mcbStatusMask & 0x20) ? '1' : '0');
+  } else {
+    strncpy(mcbStr, "FEEDBACK NOT CONNECTED", sizeof(mcbStr) - 1);
+  }
+
+  char voltStr[32];
+  if (p->lastBusVoltage > 50.0f) {
+    snprintf(voltStr, sizeof(voltStr), "%0.1f VAC", p->lastBusVoltage);
+  } else {
+    strncpy(voltStr, "SENSOR UNAVAILABLE", sizeof(voltStr) - 1);
+  }
+
+  char buf[512];
   snprintf(buf, sizeof(buf),
            "📍 *POLE DETAILS: %s*\n"
            "Logical ID: 0x%04X\n"
@@ -335,28 +849,24 @@ void GwTelegramBot::cmdPoleDetail(int64_t chatId, uint16_t poleId) {
            "Backup Parent: 0x%04X\n"
            "RF RSSI: %d dBm | SNR: %d dB\n"
            "Last Seen: %lu s ago\n"
-           "Bus Voltage: %0.1f VAC\n"
+           "Bus Voltage: %s\n"
            "Feeder Relays: %c%c%c%c%c%c (1..6)\n"
-           "Contactor Aux: %c%c%c%c%c%c\n"
-           "MCB Status:    %c%c%c%c%c%c\n"
+           "Contactor Aux: %s\n"
+           "MCB Status:    %s\n"
            "Delete: /delete_%u",
            p->stringId, p->poleId,
            p->mac[0], p->mac[1], p->mac[2], p->mac[3], p->mac[4], p->mac[5],
-           poleHealthStateToString(state),
+           hStr,
            p->primaryParent, p->rank,
            p->backupParent,
            p->lastRssi, p->lastSnr,
            (unsigned long)((millis() / 1000) - p->lastSeenTimestamp),
-           p->lastBusVoltage,
+           voltStr,
            (p->feederStateMask & 0x01) ? '1' : '0', (p->feederStateMask & 0x02) ? '1' : '0',
            (p->feederStateMask & 0x04) ? '1' : '0', (p->feederStateMask & 0x08) ? '1' : '0',
            (p->feederStateMask & 0x10) ? '1' : '0', (p->feederStateMask & 0x20) ? '1' : '0',
-           (p->auxFeedbackMask & 0x01) ? '1' : '0', (p->auxFeedbackMask & 0x02) ? '1' : '0',
-           (p->auxFeedbackMask & 0x04) ? '1' : '0', (p->auxFeedbackMask & 0x08) ? '1' : '0',
-           (p->auxFeedbackMask & 0x10) ? '1' : '0', (p->auxFeedbackMask & 0x20) ? '1' : '0',
-           (p->mcbStatusMask & 0x01) ? '1' : '0', (p->mcbStatusMask & 0x02) ? '1' : '0',
-           (p->mcbStatusMask & 0x04) ? '1' : '0', (p->mcbStatusMask & 0x08) ? '1' : '0',
-           (p->mcbStatusMask & 0x10) ? '1' : '0', (p->mcbStatusMask & 0x20) ? '1' : '0',
+           auxStr,
+           mcbStr,
            p->poleId);
   sendMessage(chatId, buf);
 }
@@ -394,19 +904,20 @@ void GwTelegramBot::cmdDeleteConfirm(int64_t chatId, uint16_t poleId) {
 
   if (res == DELETE_SUCCESS) {
     // Attempt LoRa downlink notification to pole to lock down its relays and state
-    gwMesh.sendRevokeCommand(poleId, targetMac, txId, "ADMIN_DELETED");
+    bool txDispatched = gwMesh.sendRevokeCommand(poleId, targetMac, txId, "ADMIN_DELETED");
 
-    char buf[256];
+    char buf[340];
     snprintf(buf, sizeof(buf),
-             "✅ *POLE DELETED & REVOKED*\n"
+             "✅ *POLE DELETED & PERMANENTLY REVOKED*\n"
              "Pole ID: `POLE-%04d (0x%04X)`\n"
              "MAC: `%02X:%02X:%02X:%02X:%02X:%02X`\n"
              "Tx ID: `0x%08X`\n"
-             "NVS Status: Permanently Revoked & Verified\n"
-             "Downstream children migrated to Gateway.",
+             "Delivery State: %s (Awaiting real signed REVOKE_ACK)\n"
+             "Route preserved until ACK or retry exhaustion.",
              poleId, poleId,
              targetMac[0], targetMac[1], targetMac[2], targetMac[3], targetMac[4], targetMac[5],
-             txId);
+             txId,
+             txDispatched ? "REVOCATION_SENT / DELIVERY_PENDING" : "REVOCATION_QUEUED / DELIVERY_PENDING");
     sendMessage(chatId, buf);
   } else {
     const char* errStr = "Unknown error";
@@ -425,10 +936,56 @@ void GwTelegramBot::cmdDeleteConfirm(int64_t chatId, uint16_t poleId) {
   }
 }
 
+void GwTelegramBot::cmdTempRemoveConfirm(int64_t chatId, uint16_t poleId) {
+  char adminStr[24];
+  snprintf(adminStr, sizeof(adminStr), "ADMIN_%lld", (long long)chatId);
+
+  uint16_t formerFirstHop = 0;
+  uint16_t formerParent = 0;
+  uint8_t formerMac[6] = {0};
+  PoleDeleteResult res = gwRegistry.removePoleTemporarily(
+      poleId, adminStr, "ADMIN_TEMP_DETACH",
+      &formerFirstHop, &formerParent, formerMac);
+
+  if (res == DELETE_SUCCESS) {
+    uint16_t hop = (formerFirstHop != 0 && formerFirstHop != MSCB_GATEWAY_NODE_ID)
+                       ? formerFirstHop
+                       : ((formerParent != 0 && formerParent != MSCB_GATEWAY_NODE_ID) ? formerParent : poleId);
+    bool txOk = gwMesh.sendDetachCommand(poleId, formerMac, "ADMIN_TEMP_REMOVE", hop);
+    char buf[340];
+    snprintf(buf, sizeof(buf),
+             "🔄 *POLE TEMPORARILY REMOVED (DETACHED)*\n"
+             "Former ID: `POLE-%04d (0x%04X)`\n"
+             "MAC: `%02X:%02X:%02X:%02X:%02X:%02X`\n"
+             "Blacklist: *NOT BLACKLISTED* (Re-enrolment allowed)\n"
+             "Detach Cmd: %s\n"
+             "Dependent children migrated safely.",
+             poleId, poleId,
+             formerMac[0], formerMac[1], formerMac[2], formerMac[3], formerMac[4], formerMac[5],
+             txOk ? "SENT (Awaiting DETACH_ACK)" : "QUEUED / OFFLINE");
+    sendMessage(chatId, buf);
+  } else {
+    sendMessage(chatId, "❌ Temporary removal failed (pole not found or registry save error).");
+  }
+}
+
+static const char* revokeStatusLabel(const PermanentRevocationRecord* r) {
+  if (!r) return "UNKNOWN";
+  switch (r->deliveryStatus) {
+    case REVOKE_DELIVERY_CONFIRMED: return "DELIVERY_CONFIRMED";
+    case REVOKE_DELIVERY_SENT:      return "REVOCATION_SENT (DELIVERY_PENDING)";
+    case REVOKE_DELIVERY_UNREACHABLE: return "UNREACHABLE";
+    case REVOKE_RESTORE_PENDING:    return "RESTORE_PENDING";
+    case REVOKE_STATUS_UNREVOKED:   return "RESTORED";
+    default:                        return "DELIVERY_PENDING";
+  }
+}
+
 void GwTelegramBot::cmdRevoked(int64_t chatId) {
   uint16_t count = gwRegistry.getRevokedCount();
   if (count == 0) {
-    sendMessage(chatId, "📋 *REVOCATION LIST*\nNo poles are currently revoked.");
+    const char* kb = "[[{\"text\":\"🔄 Refresh\",\"callback_data\":\"MENU:REVOKED\"},{\"text\":\"🔙 Main Menu\",\"callback_data\":\"MENU:MAIN\"}]]";
+    sendMessageWithKeyboard(chatId, "📋 *REVOCATION LIST*\nNo poles are currently revoked.", kb);
     return;
   }
 
@@ -436,38 +993,71 @@ void GwTelegramBot::cmdRevoked(int64_t chatId) {
   int offset = snprintf(buf, sizeof(buf), "🚫 *REVOKED POLES LIST (%u/%u)*\n━━━━━━━━━━━━━━━━━━━━━━\n",
                         count, MSCB_MAX_REVOCATION_RECORDS);
 
-  for (uint16_t i = 0; i < count && offset < (int)sizeof(buf) - 150; i++) {
+  String kb = "[";
+  uint8_t btnCount = 0;
+  for (uint16_t i = 0; i < count && offset < (int)sizeof(buf) - 200; i++) {
     const PermanentRevocationRecord* r = gwRegistry.getRevokedByIndex(i);
-    if (r) {
-      offset += snprintf(buf + offset, sizeof(buf) - offset,
-                         "• MAC: `%s`\n  Former: `%s`\n  Reason: %s\n  Restore: `/restore_%s`\n\n",
-                         r->hwId, r->logicalId, r->reason, r->hwId);
+    if (!r) continue;
+    const char* statusStr = revokeStatusLabel(r);
+    offset += snprintf(buf + offset, sizeof(buf) - offset,
+                       "• MAC: `%s`\n  Former: `%s` (0x%04X) [%s]\n  Reason: %s\n  Restore: `/restore_%s`\n\n",
+                       r->hwId, r->logicalId, r->formerPoleId, statusStr, r->reason, r->hwId);
+    if (r->deliveryStatus != REVOKE_STATUS_UNREVOKED && btnCount < 4) {
+      char row[140];
+      snprintf(row, sizeof(row),
+               "[{\"text\":\"🔓 Restore %.6s (%s)\",\"callback_data\":\"RST:SEL:%s\"}],",
+               r->hwId + 6, r->logicalId, r->hwId);
+      kb += row;
+      btnCount++;
     }
   }
-  sendMessage(chatId, buf);
+  kb += "[{\"text\":\"🔄 Refresh\",\"callback_data\":\"MENU:REVOKED\"},{\"text\":\"🔙 Main Menu\",\"callback_data\":\"MENU:MAIN\"}]]";
+  sendMessageWithKeyboard(chatId, buf, kb.c_str());
 }
 
 void GwTelegramBot::cmdRestorePrompt(int64_t chatId, const uint8_t mac[6]) {
   const PermanentRevocationRecord* r = gwRegistry.findRevokedByMac(mac);
   if (!r) {
-    sendMessage(chatId, "❌ That MAC address is not in the revocation list.");
+    sendMessage(chatId, "❌ That MAC address is not currently revoked.");
     return;
   }
 
-  char buf[350];
+  bool canReuseFormer = (r->formerPoleId >= GW_POLE_ID_START &&
+                         gwRegistry.isPoleIdAvailableForAssignment(r->formerPoleId));
+  char buf[420];
   snprintf(buf, sizeof(buf),
-           "⚠️ *CONFIRM RE-AUTHORIZATION / RESTORE*\n"
+           "⚠️ *TWO-STEP RE-AUTHORIZATION / RESTORE*\n"
            "━━━━━━━━━━━━━━━━━━━━━━\n"
-           "MAC: `%s`\n"
-           "Former Pole: `%s`\n\n"
-           "This will remove the permanent blacklist for this hardware in NVS.\n"
-           "The pole will be allowed to request registration again.\n\n"
-           "To confirm, reply: `/confirm_restore_%s`",
-           r->hwId, r->logicalId, r->hwId);
-  sendMessage(chatId, buf);
+           "• MAC: `%s`\n"
+           "• Former Pole: `%s` (0x%04X)\n"
+           "• Revoke Reason: %s\n"
+           "• Status: %s\n\n"
+           "Gateway will generate a one-time cryptographic restore challenge bound to MAC, session, key epoch, nonce & expiry.\n"
+           "Reply `/confirm_restore_%s` or choose identity policy below:",
+           r->hwId, r->logicalId, r->formerPoleId, r->reason, revokeStatusLabel(r), r->hwId);
+
+  char kb[320];
+  if (canReuseFormer) {
+    snprintf(kb, sizeof(kb),
+             "["
+             "[{\"text\":\"✅ Restore (Keep 0x%04X)\",\"callback_data\":\"RST:CONF:%s:1\"}],"
+             "[{\"text\":\"🆔 Restore (New Pole ID)\",\"callback_data\":\"RST:CONF:%s:0\"}],"
+             "[{\"text\":\"❌ Cancel\",\"callback_data\":\"MENU:REVOKED\"}]"
+             "]",
+             r->formerPoleId, r->hwId, r->hwId);
+  } else {
+    snprintf(kb, sizeof(kb),
+             "["
+             "[{\"text\":\"✅ Confirm Restore (New ID)\",\"callback_data\":\"RST:CONF:%s:0\"}],"
+             "[{\"text\":\"❌ Cancel\",\"callback_data\":\"MENU:REVOKED\"}]"
+             "]",
+             r->hwId);
+  }
+  sendMessageWithKeyboard(chatId, buf, kb);
 }
 
-void GwTelegramBot::cmdRestoreConfirm(int64_t chatId, const uint8_t mac[6]) {
+void GwTelegramBot::cmdRestoreConfirm(int64_t chatId, const uint8_t mac[6],
+                                      GwRestoreIdentityPolicy idPolicy) {
   char adminStr[24];
   snprintf(adminStr, sizeof(adminStr), "ADMIN_%lld", (long long)chatId);
 
@@ -475,18 +1065,27 @@ void GwTelegramBot::cmdRestoreConfirm(int64_t chatId, const uint8_t mac[6]) {
   snprintf(macHex, sizeof(macHex), "%02X%02X%02X%02X%02X%02X",
            mac[0], mac[1], mac[2], mac[3], mac[4], mac[5]);
 
-  bool ok = gwRegistry.unrevokePole(mac, adminStr, "ADMIN_UNREVOKED");
+  uint32_t nowEp = gwSchedule.getEpoch();
+  if (nowEp == 0) nowEp = (uint32_t)(millis() / 1000UL);
+
+  bool ok = gwRegistry.initiatePoleRestore(mac, adminStr, "ADMIN_RESTORE_AUTHORIZED",
+                                           idPolicy, 300, nowEp);
   if (ok) {
-    char buf[256];
+    bool pushed = gwMesh.sendRestoreChallengeToMac(mac);
+    char buf[340];
     snprintf(buf, sizeof(buf),
-             "✅ *POLE RE-AUTHORIZED / UN-REVOKED*\n"
+             "🔐 *REAUTHORIZATION_PENDING*\n"
              "MAC: `%s`\n"
-             "Hardware blacklist cleared in NVS.\n"
-             "The pole may now request registration and will appear in Pending Approval.",
-             macHex);
+             "Identity Policy: %s\n"
+             "Challenge Status: %s\n"
+             "Local revoked lock will unlock ONLY after signed Challenge -> RESTORE_ACK -> RESTORE_COMPLETE.\n"
+             "After unlock, Pole will re-appear in Pending Registrations.",
+             macHex,
+             (idPolicy == RESTORE_POLICY_REUSE_FORMER_ID) ? "RESTORE_FORMER_ID_IF_FREE" : "ALLOCATE_NEW_ID",
+             pushed ? "CHALLENGE_SENT" : "QUEUED (Waiting Pole reappearance)");
     sendMessage(chatId, buf);
   } else {
-    sendMessage(chatId, "❌ Failed to un-revoke MAC (not found or NVS write failure).");
+    sendMessage(chatId, "❌ Failed to initiate restore (MAC not revoked or NVS write failure).");
   }
 }
 
@@ -517,33 +1116,33 @@ void GwTelegramBot::showMainMenu(int64_t chatId) {
   uint8_t aCount = gwRegistry.getActiveCount();
   uint8_t pCount = gwRegistry.getPendingCount();
 
-  char buf[512];
+  char buf[540];
   snprintf(buf, sizeof(buf),
-           "⚡ *MSCB SMART POLE SYSTEM (R1)*\n"
+           "⚡ *MSCB SMART POLE SYSTEM (R3.3.1)*\n"
            "━━━━━━━━━━━━━━━━━━━━━━\n"
            "👑 *Role:* Master Gateway Controller\n"
            "🆔 *System Node:* `%s` (0x%04X)\n"
-           "📶 *Wi-Fi:* `%s` (%d dBm)\n"
-           "📡 *LoRa RF:* SX1278 RA-02 (433.920 MHz)\n"
-           "💡 *Active Poles:* %u / 50 | *Pending:* %u\n"
-           "🔒 *Security:* Fail-Closed HMAC-SHA256\n"
+           "📶 *WIFI_CONNECTED:* %s (`%s`, %d dBm)\n"
+           "📡 *GATEWAY_LORA_DETECTED:* %s\n"
+           "💡 *Active Poles:* %u / 50 | *Pending:* %u | *Revoked:* %u\n"
+           "🔒 *Key Provisioned:* %s (Epoch %lu)\n"
            "━━━━━━━━━━━━━━━━━━━━━━\n"
-           "Select an action from the buttons below or send number (1-14):",
+           "Select an action from the menu below (Max 6 buttons):",
            GW_STRING_ID, GW_NODE_ADDRESS,
+           gwWifi.isConnected() ? "YES" : "NO",
            gwWifi.getActiveSsid(), gwWifi.getRssi(),
-           aCount, pCount);
+           gwRadio.isDetected() ? "YES (433.920 MHz)" : "NO — RADIO_FAULT",
+           aCount, pCount, gwRegistry.getRevokedCount(),
+           cmdSecurity.isKeyProvisioned() ? "YES" : "NO (FAIL-CLOSED)",
+           (unsigned long)cmdSecurity.getActiveKeyEpoch());
 
-  // 14 Interactive Action Buttons
-  char kb[1024];
+  // Streamlined 6-Button Interactive Menu
+  char kb[512];
   snprintf(kb, sizeof(kb),
            "["
-           "[{\"text\":\"📊 1. Dashboard\",\"callback_data\":\"MENU:DASH\"},{\"text\":\"💡 2. Poles (%u)\",\"callback_data\":\"MENU:POLES:0\"}],"
-           "[{\"text\":\"⚡ 3. 3-Phase Voltage\",\"callback_data\":\"MENU:VOLT:0\"},{\"text\":\"🔌 4. Feeder Control\",\"callback_data\":\"MENU:FDR:0\"}],"
-           "[{\"text\":\"⚡ 5. ALL FEEDERS ON\",\"callback_data\":\"ALL:CONFIRM:1\"},{\"text\":\"🚨 6. ALL FEEDERS OFF\",\"callback_data\":\"ALL:CONFIRM:0\"}],"
-           "[{\"text\":\"📋 7. Registrations (%u)\",\"callback_data\":\"MENU:REG:0\"},{\"text\":\"🗑️ 8. Delete Pole\",\"callback_data\":\"MENU:DEL:0\"}],"
-           "[{\"text\":\"⏰ 9. Feeder Schedule\",\"callback_data\":\"MENU:SCHED:0\"},{\"text\":\"🕒 10. Mesh Time Sync\",\"callback_data\":\"MENU:TIMESYNC\"}],"
-           "[{\"text\":\"📶 11. Wi-Fi Settings\",\"callback_data\":\"MENU:WIFI\"},{\"text\":\"📲 12. Firmware OTA\",\"callback_data\":\"MENU:OTA\"}],"
-           "[{\"text\":\"🚨 13. Alarm Log\",\"callback_data\":\"MENU:ALARMS\"},{\"text\":\"⚙️ 14. Settings\",\"callback_data\":\"MENU:CONFIG\"}]"
+           "[{\"text\":\"📋 1. Pole Directory (%u)\",\"callback_data\":\"MENU:POLES:0\"},{\"text\":\"⚡ 2. Network ALL ON\",\"callback_data\":\"ALL:CONFIRM:1\"}],"
+           "[{\"text\":\"🛑 3. Network ALL OFF\",\"callback_data\":\"ALL:CONFIRM:0\"},{\"text\":\"📋 4. Registrations (%u)\",\"callback_data\":\"MENU:REG:0\"}],"
+           "[{\"text\":\"📊 5. System Status\",\"callback_data\":\"MENU:DASH\"},{\"text\":\"⚙️ 6. Settings\",\"callback_data\":\"MENU:CONFIG\"}]"
            "]",
            aCount, pCount);
 
@@ -554,40 +1153,48 @@ void GwTelegramBot::showDashboard(int64_t chatId) {
   char timeStr[48];
   gwSchedule.getIstTimeStr(timeStr, sizeof(timeStr));
 
-  char buf[580];
+  char buf[680];
   snprintf(buf, sizeof(buf),
-           "📊 *MSCB GATEWAY SYSTEM DASHBOARD*\n"
+           "📊 *MSCB GATEWAY STATUS & SYSTEM DASHBOARD*\n"
            "━━━━━━━━━━━━━━━━━━━━━━\n"
            "• Firmware Version: %d.%d.%d (%s)\n"
-           "• System Clock: `%s`\n"
-           "• System Uptime: %lu s\n"
+           "• System Clock: `%s` | Uptime: %lu s\n"
            "• Free Heap DRAM: %u B | PSRAM: %u KB\n"
-           "• Wi-Fi SSID: `%s` (RSSI: %d dBm)\n"
-           "• IP Address: `%s`\n"
-           "• LoRa Radio: %s (TX: +8 dBm)\n"
-           "• LoRa Packets: TX %lu | RX %lu\n"
-           "• Managed Active Poles: %u / 50\n"
-           "• Pending Join Requests: %u\n"
-           "• Permanent Revocations: %u\n"
-           "• Security: FAIL-CLOSED AUTH ENFORCED\n"
+           "• WIFI_CONNECTED: %s (`%s`, %d dBm, `%s`)\n"
+           "• GATEWAY_LORA_DETECTED: %s (RegVer: 0x%02X)\n"
+           "• GATEWAY_LORA_RX_READY: %s | TX_READY: %s\n"
+           "• LoRa Packets: TX %lu | RX %lu | CRC Err %lu\n"
+           "• Mesh Valid: %lu | Invalid: %lu | HMAC Fail: %lu | Dup: %lu\n"
+           "• Active Poles: %u / 50 | Pending: %u | Revoked: %u\n"
+           "• Security: %s (Epoch %lu)\n"
            "• Production Relays: SAFE LOCKED\n"
            "━━━━━━━━━━━━━━━━━━━━━━",
            MSCB_FW_VERSION_MAJOR, MSCB_FW_VERSION_MINOR, MSCB_FW_VERSION_PATCH, MSCB_SYSTEM_CODENAME,
-           timeStr,
-           (unsigned long)(millis() / 1000),
+           timeStr, (unsigned long)(millis() / 1000),
            ESP.getFreeHeap(),
            psramFound() ? (ESP.getFreePsram() / 1024) : 0,
-           gwWifi.getActiveSsid(), gwWifi.getRssi(),
-           gwWifi.getLocalIp(),
-           gwRadio.isDetected() ? "ONLINE (SX1278 433MHz)" : "FAULT_OFFLINE",
+           gwWifi.isConnected() ? "YES" : "NO",
+           gwWifi.getActiveSsid(), gwWifi.getRssi(), gwWifi.getLocalIp(),
+           gwRadio.isDetected() ? "YES (SX1278 433.92MHz)" : "RADIO_FAULT",
+           gwRadio.getVersionRegister(),
+           gwRadio.isRxReady() ? "YES" : "NO",
+           gwRadio.isTxReady() ? "YES" : "NO",
            (unsigned long)gwRadio.getPacketsTx(), (unsigned long)gwRadio.getPacketsRx(),
+           (unsigned long)gwRadio.getCrcErrors(),
+           (unsigned long)gwMesh.getValidPacketsCount(),
+           (unsigned long)gwMesh.getInvalidPacketsCount(),
+           (unsigned long)gwMesh.getHmacFailureCount(),
+           (unsigned long)gwMesh.getDuplicatesSuppressed(),
            gwRegistry.getActiveCount(),
            gwRegistry.getPendingCount(),
-           gwRegistry.getRevokedCount());
+           gwRegistry.getRevokedCount(),
+           cmdSecurity.isKeyProvisioned() ? "PROVISIONED" : "MISSING_FAIL_CLOSED",
+           (unsigned long)cmdSecurity.getActiveKeyEpoch());
 
   const char* kb =
     "["
-    "[{\"text\":\"🔄 Refresh\",\"callback_data\":\"MENU:DASH\"},{\"text\":\"🔙 Main Menu\",\"callback_data\":\"MENU:MAIN\"}]"
+    "[{\"text\":\"🚫 Revocation List\",\"callback_data\":\"MENU:REVOKED\"},{\"text\":\"🔄 Refresh\",\"callback_data\":\"MENU:DASH\"}],"
+    "[{\"text\":\"🔙 Main Menu\",\"callback_data\":\"MENU:MAIN\"}]"
     "]";
   sendMessageWithKeyboard(chatId, buf, kb);
 }
@@ -604,7 +1211,9 @@ void GwTelegramBot::showPolesMenu(int64_t chatId, uint8_t page) {
     return;
   }
 
-  uint8_t pageSize = 5;
+  // Strict maximum 6 buttons per menu:
+  // Using pageSize = 3 ensures: 3 poles (at most 2 rows) + nav row (at most 3 buttons) = max 6 buttons
+  uint8_t pageSize = 3;
   uint8_t totalPages = (total + pageSize - 1) / pageSize;
   if (page >= totalPages) page = totalPages - 1;
   uint8_t startIndex = page * pageSize;
@@ -619,19 +1228,36 @@ void GwTelegramBot::showPolesMenu(int64_t chatId, uint8_t page) {
 
   String kb = "[";
   uint8_t count = 0;
-  for (uint8_t i = startIndex; i < total && count < pageSize; i++, count++) {
-    const RegisteredPole* p = gwRegistry.getPoleByIndex(i);
-    if (!p) continue;
-    PoleHealthStateMonitor st = gwHeartbeat.getPoleState(p->poleId);
-    const char* stStr = (st == POLE_STATE_ONLINE) ? "🟢 ON" : (st == POLE_STATE_DELAYED ? "🟡 DLY" : "🔴 OFF");
-    const char* dName = (strlen(p->displayName) > 0) ? p->displayName : p->stringId;
-    const char* loc = (strlen(p->location) > 0) ? p->location : "Unassigned";
-    char btn[160];
-    snprintf(btn, sizeof(btn), "[{\"text\":\"📍 %s (%s) - %s\",\"callback_data\":\"P_SEL:%u\"}],",
-             dName, stStr, loc, p->poleId);
-    kb += btn;
+  for (uint8_t i = startIndex; i < total && count < pageSize; i += 2) {
+    const RegisteredPole* p1 = gwRegistry.getPoleByIndex(i);
+    if (!p1) break;
+    count++;
+    PoleHealthStateMonitor st1 = gwHeartbeat.getPoleState(p1->poleId);
+    const char* stStr1 = (p1->status == POLE_STATUS_PENDING_ACK) ? "⏳" :
+                         ((st1 == POLE_STATE_ONLINE) ? "🟢" : (st1 == POLE_STATE_SUSPECTED ? "🟡" : "🔴"));
+    const char* dName1 = (strlen(p1->displayName) > 0) ? p1->displayName : p1->stringId;
+
+    const RegisteredPole* p2 = (i + 1 < total && count < pageSize) ? gwRegistry.getPoleByIndex(i + 1) : NULL;
+    if (p2) count++;
+
+    char row[280];
+    if (p2) {
+      PoleHealthStateMonitor st2 = gwHeartbeat.getPoleState(p2->poleId);
+      const char* stStr2 = (p2->status == POLE_STATUS_PENDING_ACK) ? "⏳" :
+                           ((st2 == POLE_STATE_ONLINE) ? "🟢" : (st2 == POLE_STATE_SUSPECTED ? "🟡" : "🔴"));
+      const char* dName2 = (strlen(p2->displayName) > 0) ? p2->displayName : p2->stringId;
+      snprintf(row, sizeof(row),
+               "[{\"text\":\"📍 %s %s\",\"callback_data\":\"P_SEL:%u\"},{\"text\":\"📍 %s %s\",\"callback_data\":\"P_SEL:%u\"}],",
+               dName1, stStr1, p1->poleId, dName2, stStr2, p2->poleId);
+    } else {
+      snprintf(row, sizeof(row),
+               "[{\"text\":\"📍 %s %s\",\"callback_data\":\"P_SEL:%u\"}],",
+               dName1, stStr1, p1->poleId);
+    }
+    kb += row;
   }
 
+  // Navigation row: at most 3 buttons (Prev, Next, Main) -> max 3 + 3 = 6 buttons total
   kb += "[";
   if (page > 0) {
     char prevBtn[48];
@@ -656,19 +1282,29 @@ void GwTelegramBot::showPoleDetail(int64_t chatId, uint16_t poleId) {
   }
 
   PoleHealthStateMonitor state = gwHeartbeat.getPoleState(poleId);
-  const char* hStr = (state == POLE_STATE_ONLINE) ? "🟢 ONLINE" : (state == POLE_STATE_DELAYED ? "🟡 DELAYED" : "🔴 OFFLINE");
+  const char* hStr = (p->status == POLE_STATUS_PENDING_ACK)
+                         ? "⏳ APPROVED_WAITING_ACK"
+                         : ((state == POLE_STATE_ONLINE) ? "🟢 REGISTERED_ACTIVE" : (state == POLE_STATE_DELAYED ? "🟡 DELAYED" : "🔴 OFFLINE"));
 
   char voltBuf[32];
   if (p->lastBusVoltage > 0.1f) {
     snprintf(voltBuf, sizeof(voltBuf), "%0.1f VAC", p->lastBusVoltage);
   } else {
-    snprintf(voltBuf, sizeof(voltBuf), "UNAVAILABLE");
+    snprintf(voltBuf, sizeof(voltBuf), "SENSOR UNAVAILABLE");
   }
 
   const char* dName = (strlen(p->displayName) > 0) ? p->displayName : p->stringId;
   const char* loc = (strlen(p->location) > 0) ? p->location : "Unassigned Location";
   const char* area = (strlen(p->area) > 0) ? p->area : "None";
   const char* landmark = (strlen(p->landmark) > 0) ? p->landmark : "None";
+
+  const char* auxF[6];
+  const char* mcbF[6];
+  for (int f = 0; f < 6; f++) {
+    uint8_t bit = (1 << f);
+    auxF[f] = p->auxFeedbackValid ? ((p->auxFeedbackMask & bit) ? "CLOSED" : "OPEN") : "FEEDBACK NOT CONNECTED";
+    mcbF[f] = p->mcbStatusValid ? ((p->mcbStatusMask & bit) ? "TRIP" : "OK") : "SENSOR UNAVAILABLE";
+  }
 
   char buf[900];
   snprintf(buf, sizeof(buf),
@@ -696,31 +1332,115 @@ void GwTelegramBot::showPoleDetail(int64_t chatId, uint16_t poleId) {
            p->lastRssi, p->lastSnr,
            p->primaryParent, p->rank, p->backupParent,
            voltBuf,
-           getFeederName(p->poleId, 1), (p->feederStateMask & 0x01) ? "⚡ ON" : "⭕ OFF", (p->auxFeedbackMask & 0x01) ? "CLOSED" : "OPEN", (p->mcbStatusMask & 0x01) ? "TRIP" : "OK",
-           getFeederName(p->poleId, 2), (p->feederStateMask & 0x02) ? "⚡ ON" : "⭕ OFF", (p->auxFeedbackMask & 0x02) ? "CLOSED" : "OPEN", (p->mcbStatusMask & 0x02) ? "TRIP" : "OK",
-           getFeederName(p->poleId, 3), (p->feederStateMask & 0x04) ? "⚡ ON" : "⭕ OFF", (p->auxFeedbackMask & 0x04) ? "CLOSED" : "OPEN", (p->mcbStatusMask & 0x04) ? "TRIP" : "OK",
-           getFeederName(p->poleId, 4), (p->feederStateMask & 0x08) ? "⚡ ON" : "⭕ OFF", (p->auxFeedbackMask & 0x08) ? "CLOSED" : "OPEN", (p->mcbStatusMask & 0x08) ? "TRIP" : "OK",
-           getFeederName(p->poleId, 5), (p->feederStateMask & 0x10) ? "⚡ ON" : "⭕ OFF", (p->auxFeedbackMask & 0x10) ? "CLOSED" : "OPEN", (p->mcbStatusMask & 0x10) ? "TRIP" : "OK",
-           getFeederName(p->poleId, 6), (p->feederStateMask & 0x20) ? "⚡ ON" : "⭕ OFF", (p->auxFeedbackMask & 0x20) ? "CLOSED" : "OPEN", (p->mcbStatusMask & 0x20) ? "TRIP" : "OK");
+           getFeederName(p->poleId, 1), (p->feederStateMask & 0x01) ? "⚡ ON" : "⭕ OFF", auxF[0], mcbF[0],
+           getFeederName(p->poleId, 2), (p->feederStateMask & 0x02) ? "⚡ ON" : "⭕ OFF", auxF[1], mcbF[1],
+           getFeederName(p->poleId, 3), (p->feederStateMask & 0x04) ? "⚡ ON" : "⭕ OFF", auxF[2], mcbF[2],
+           getFeederName(p->poleId, 4), (p->feederStateMask & 0x08) ? "⚡ ON" : "⭕ OFF", auxF[3], mcbF[3],
+           getFeederName(p->poleId, 5), (p->feederStateMask & 0x10) ? "⚡ ON" : "⭕ OFF", auxF[4], mcbF[4],
+           getFeederName(p->poleId, 6), (p->feederStateMask & 0x20) ? "⚡ ON" : "⭕ OFF", auxF[5], mcbF[5]);
 
-  char kb[600];
+  char kb[512];
   snprintf(kb, sizeof(kb),
            "["
-           "[{\"text\":\"⚡ Pole All ON\",\"callback_data\":\"P_ALL_ON:%u\"},{\"text\":\"⭕ Pole All OFF\",\"callback_data\":\"P_ALL_OFF:%u\"}],"
-           "[{\"text\":\"%s\",\"callback_data\":\"F_TOG:%u:1\"},{\"text\":\"%s\",\"callback_data\":\"F_TOG:%u:2\"},{\"text\":\"%s\",\"callback_data\":\"F_TOG:%u:3\"}],"
-           "[{\"text\":\"%s\",\"callback_data\":\"F_TOG:%u:4\"},{\"text\":\"%s\",\"callback_data\":\"F_TOG:%u:5\"},{\"text\":\"%s\",\"callback_data\":\"F_TOG:%u:6\"}],"
-           "[{\"text\":\"⚡ 3-Phase Voltage\",\"callback_data\":\"MENU:VOLT:%u\"},{\"text\":\"✏️ Edit Name\",\"callback_data\":\"P_EDIT:%u\"}],"
+           "[{\"text\":\"⚡ All Feeders ON\",\"callback_data\":\"P_ALL_ON_CONFIRM:%u\"},{\"text\":\"🛑 All Feeders OFF\",\"callback_data\":\"P_ALL_OFF_CONFIRM:%u\"}],"
+           "[{\"text\":\"🔌 Feeder List (F1-F6)\",\"callback_data\":\"P_FDRS:%u\"},{\"text\":\"📈 Live Metrology\",\"callback_data\":\"MENU:VOLT:%u\"}],"
            "[{\"text\":\"🗑️ Delete Pole\",\"callback_data\":\"DEL_PROMPT:%u\"},{\"text\":\"🔙 Back to Poles\",\"callback_data\":\"MENU:POLES:0\"}]"
            "]",
            p->poleId, p->poleId,
-           (p->feederStateMask & 0x01) ? "F1 ⭕OFF" : "F1 ⚡ON", p->poleId,
-           (p->feederStateMask & 0x02) ? "F2 ⭕OFF" : "F2 ⚡ON", p->poleId,
-           (p->feederStateMask & 0x04) ? "F3 ⭕OFF" : "F3 ⚡ON", p->poleId,
-           (p->feederStateMask & 0x08) ? "F4 ⭕OFF" : "F4 ⚡ON", p->poleId,
-           (p->feederStateMask & 0x10) ? "F5 ⭕OFF" : "F5 ⚡ON", p->poleId,
-           (p->feederStateMask & 0x20) ? "F6 ⭕OFF" : "F6 ⚡ON", p->poleId,
            p->poleId, p->poleId,
            p->poleId);
+
+  sendMessageWithKeyboard(chatId, buf, kb);
+}
+
+void GwTelegramBot::showPoleFeederList(int64_t chatId, uint16_t poleId, uint8_t page) {
+  RegisteredPole* p = gwRegistry.findPoleById(poleId);
+  if (!p) {
+    sendMessage(chatId, "❌ Pole not found.");
+    return;
+  }
+  const char* poleName = (strlen(p->displayName) > 0) ? p->displayName : p->stringId;
+
+  if (page > 1) page = 1;
+
+  char buf[384];
+  snprintf(buf, sizeof(buf),
+           "🔌 *FEEDER SELECTOR: %s (0x%04X) [Page %u/2]*\n"
+           "━━━━━━━━━━━━━━━━━━━━━━\n"
+           "Select a feeder below to inspect physical status or switch individual power:",
+           poleName, poleId, page + 1);
+
+  char kb[512];
+  if (page == 0) {
+    // Page 0: Feeders 1 to 4 + Next + Back = 6 buttons
+    snprintf(kb, sizeof(kb),
+             "["
+             "[{\"text\":\"F1: %s %s\",\"callback_data\":\"FDR_VIEW:%u:1\"},{\"text\":\"F2: %s %s\",\"callback_data\":\"FDR_VIEW:%u:2\"}],"
+             "[{\"text\":\"F3: %s %s\",\"callback_data\":\"FDR_VIEW:%u:3\"},{\"text\":\"F4: %s %s\",\"callback_data\":\"FDR_VIEW:%u:4\"}],"
+             "[{\"text\":\"Next ▶ (F5-F6)\",\"callback_data\":\"P_FDRS:%u:1\"},{\"text\":\"🔙 Back to Pole\",\"callback_data\":\"P_SEL:%u\"}]"
+             "]",
+             getFeederName(poleId, 1), (p->feederStateMask & 0x01) ? "⚡ON" : "⭕OFF", poleId,
+             getFeederName(poleId, 2), (p->feederStateMask & 0x02) ? "⚡ON" : "⭕OFF", poleId,
+             getFeederName(poleId, 3), (p->feederStateMask & 0x04) ? "⚡ON" : "⭕OFF", poleId,
+             getFeederName(poleId, 4), (p->feederStateMask & 0x08) ? "⚡ON" : "⭕OFF", poleId,
+             poleId, poleId);
+  } else {
+    // Page 1: Feeders 5 and 6 + Prev + Back = 4 buttons
+    snprintf(kb, sizeof(kb),
+             "["
+             "[{\"text\":\"F5: %s %s\",\"callback_data\":\"FDR_VIEW:%u:5\"},{\"text\":\"F6: %s %s\",\"callback_data\":\"FDR_VIEW:%u:6\"}],"
+             "[{\"text\":\"◀ Prev (F1-F4)\",\"callback_data\":\"P_FDRS:%u:0\"},{\"text\":\"🔙 Back to Pole\",\"callback_data\":\"P_SEL:%u\"}]"
+             "]",
+             getFeederName(poleId, 5), (p->feederStateMask & 0x10) ? "⚡ON" : "⭕OFF", poleId,
+             getFeederName(poleId, 6), (p->feederStateMask & 0x20) ? "⚡ON" : "⭕OFF", poleId,
+             poleId, poleId);
+  }
+
+  sendMessageWithKeyboard(chatId, buf, kb);
+}
+
+void GwTelegramBot::showFeederControlDetail(int64_t chatId, uint16_t poleId, uint8_t feederId) {
+  if (feederId < 1 || feederId > 6) return;
+  RegisteredPole* p = gwRegistry.findPoleById(poleId);
+  if (!p) {
+    sendMessage(chatId, "❌ Pole not found.");
+    return;
+  }
+  uint8_t fBit = (1 << (feederId - 1));
+  bool isCmdOn = (p->feederStateMask & fBit) != 0;
+  bool isAuxClosed = (p->auxFeedbackMask & fBit) != 0;
+  bool isMcbTrip = (p->mcbStatusMask & fBit) != 0;
+
+  const char* auxDisp = p->auxFeedbackValid ? (isAuxClosed ? "✅ CLOSED" : "⭕ OPEN / DISCONNECTED") : "⚠️ FEEDBACK NOT CONNECTED";
+  const char* mcbDisp = p->mcbStatusValid ? (isMcbTrip ? "⚠️ TRIPPED" : "✅ HEALTHY") : "⚠️ SENSOR UNAVAILABLE";
+
+  char buf[512];
+  snprintf(buf, sizeof(buf),
+           "🔌 *FEEDER CONTROL: %s | F%u*\n"
+           "━━━━━━━━━━━━━━━━━━━━━━\n"
+           "📍 *Pole:* %s (0x%04X)\n"
+           "🏷️ *Feeder Name:* *%s*\n"
+           "• Relay Commanded: *%s*\n"
+           "• Contactor Feedback: *%s*\n"
+           "• MCB Switch: *%s*\n"
+           "━━━━━━━━━━━━━━━━━━━━━━\n"
+           "Tap an action button below to operate:",
+           (strlen(p->displayName) > 0) ? p->displayName : p->stringId,
+           feederId,
+           p->stringId, poleId,
+           getFeederName(poleId, feederId),
+           isCmdOn ? "⚡ ENERGIZED (ON)" : "⭕ DE-ENERGIZED (OFF)",
+           auxDisp,
+           mcbDisp);
+
+  char kb[384];
+  snprintf(kb, sizeof(kb),
+           "["
+           "[{\"text\":\"⚡ Turn ON (Confirm)\",\"callback_data\":\"F_CONF_ON:%u:%u\"},{\"text\":\"🛑 Turn OFF\",\"callback_data\":\"F_OFF:%u:%u\"}],"
+           "[{\"text\":\"🔄 Refresh\",\"callback_data\":\"FDR_VIEW:%u:%u\"},{\"text\":\"🔙 Back to Feeders\",\"callback_data\":\"P_FDRS:%u\"}]"
+           "]",
+           poleId, feederId, poleId, feederId,
+           poleId, feederId, poleId);
 
   sendMessageWithKeyboard(chatId, buf, kb);
 }
@@ -831,7 +1551,7 @@ void GwTelegramBot::showFeederPoleSelectMenu(int64_t chatId, uint8_t page) {
     return;
   }
 
-  uint8_t pageSize = 5;
+  uint8_t pageSize = 3;
   uint8_t totalPages = (total + pageSize - 1) / pageSize;
   if (page >= totalPages) page = totalPages - 1;
   uint8_t startIndex = page * pageSize;
@@ -845,20 +1565,27 @@ void GwTelegramBot::showFeederPoleSelectMenu(int64_t chatId, uint8_t page) {
 
   String kb = "[";
   uint8_t count = 0;
-  for (uint8_t i = startIndex; i < total && count < pageSize; i++, count++) {
-    const RegisteredPole* p = gwRegistry.getPoleByIndex(i);
-    if (!p) continue;
-    const char* dName = (strlen(p->displayName) > 0) ? p->displayName : p->stringId;
-    uint8_t activeFeeders = 0;
-    for (uint8_t f = 0; f < 6; f++) {
-      if (p->feederStateMask & (1 << f)) activeFeeders++;
-    }
+  for (uint8_t i = startIndex; i < total && count < pageSize; i += 2) {
+    const RegisteredPole* p1 = gwRegistry.getPoleByIndex(i);
+    if (!p1) break;
+    count++;
+    const char* dName1 = (strlen(p1->displayName) > 0) ? p1->displayName : p1->stringId;
 
-    char btn[160];
-    snprintf(btn, sizeof(btn),
-             "[{\"text\":\"📍 %s (0x%04X) [%u/6 ON]\",\"callback_data\":\"F_SEL:%u\"}],",
-             dName, p->poleId, activeFeeders, p->poleId);
-    kb += btn;
+    const RegisteredPole* p2 = (i + 1 < total && count < pageSize) ? gwRegistry.getPoleByIndex(i + 1) : NULL;
+    if (p2) count++;
+
+    char row[280];
+    if (p2) {
+      const char* dName2 = (strlen(p2->displayName) > 0) ? p2->displayName : p2->stringId;
+      snprintf(row, sizeof(row),
+               "[{\"text\":\"📍 %s\",\"callback_data\":\"F_SEL:%u\"},{\"text\":\"📍 %s\",\"callback_data\":\"F_SEL:%u\"}],",
+               dName1, p1->poleId, dName2, p2->poleId);
+    } else {
+      snprintf(row, sizeof(row),
+               "[{\"text\":\"📍 %s\",\"callback_data\":\"F_SEL:%u\"}],",
+               dName1, p1->poleId);
+    }
+    kb += row;
   }
 
   kb += "[";
@@ -882,121 +1609,149 @@ void GwTelegramBot::showFeederDashboard(int64_t chatId, uint16_t poleId) {
     showFeederPoleSelectMenu(chatId, 0);
     return;
   }
-
-  RegisteredPole* p = gwRegistry.findPoleById(poleId);
-  if (!p) {
-    sendMessage(chatId, "❌ Pole ID not found in active registry.");
-    showFeederPoleSelectMenu(chatId, 0);
-    return;
-  }
-
-  const char* dName = (strlen(p->displayName) > 0) ? p->displayName : p->stringId;
-  const char* loc = (strlen(p->location) > 0) ? p->location : "Unassigned Location";
-
-  char buf[900];
-  snprintf(buf, sizeof(buf),
-           "🔌 *FEEDER DASHBOARD: %s*\n"
-           "━━━━━━━━━━━━━━━━━━━━━━\n"
-           "🆔 Pole ID: `POLE-%04d (0x%04X)`\n"
-           "📍 Location: *%s*\n"
-           "⚡ Bus Voltage: *%0.1f VAC*\n"
-           "━━━━━━━━━━━━━━━━━━━━━━\n"
-           "• F1 (%s): %s\n"
-           "• F2 (%s): %s\n"
-           "• F3 (%s): %s\n"
-           "• F4 (%s): %s\n"
-           "• F5 (%s): %s\n"
-           "• F6 (%s): %s\n"
-           "━━━━━━━━━━━━━━━━━━━━━━\n"
-           "Explicit Feeder Controls (ON / OFF):",
-           dName, p->poleId, p->poleId, loc, p->lastBusVoltage,
-           getFeederName(p->poleId, 1), (p->feederStateMask & 0x01) ? "⚡ ON" : "⭕ OFF",
-           getFeederName(p->poleId, 2), (p->feederStateMask & 0x02) ? "⚡ ON" : "⭕ OFF",
-           getFeederName(p->poleId, 3), (p->feederStateMask & 0x04) ? "⚡ ON" : "⭕ OFF",
-           getFeederName(p->poleId, 4), (p->feederStateMask & 0x08) ? "⚡ ON" : "⭕ OFF",
-           getFeederName(p->poleId, 5), (p->feederStateMask & 0x10) ? "⚡ ON" : "⭕ OFF",
-           getFeederName(p->poleId, 6), (p->feederStateMask & 0x20) ? "⚡ ON" : "⭕ OFF");
-
-  char kb[768];
-  snprintf(kb, sizeof(kb),
-           "["
-           "[{\"text\":\"F1 ⚡ON\",\"callback_data\":\"F_SET:%u:1:1\"},{\"text\":\"F1 ⭕OFF\",\"callback_data\":\"F_SET:%u:1:0\"}],"
-           "[{\"text\":\"F2 ⚡ON\",\"callback_data\":\"F_SET:%u:2:1\"},{\"text\":\"F2 ⭕OFF\",\"callback_data\":\"F_SET:%u:2:0\"}],"
-           "[{\"text\":\"F3 ⚡ON\",\"callback_data\":\"F_SET:%u:3:1\"},{\"text\":\"F3 ⭕OFF\",\"callback_data\":\"F_SET:%u:3:0\"}],"
-           "[{\"text\":\"F4 ⚡ON\",\"callback_data\":\"F_SET:%u:4:1\"},{\"text\":\"F4 ⭕OFF\",\"callback_data\":\"F_SET:%u:4:0\"}],"
-           "[{\"text\":\"F5 ⚡ON\",\"callback_data\":\"F_SET:%u:5:1\"},{\"text\":\"F5 ⭕OFF\",\"callback_data\":\"F_SET:%u:5:0\"}],"
-           "[{\"text\":\"F6 ⚡ON\",\"callback_data\":\"F_SET:%u:6:1\"},{\"text\":\"F6 ⭕OFF\",\"callback_data\":\"F_SET:%u:6:0\"}],"
-           "[{\"text\":\"⚡ ALL ON\",\"callback_data\":\"F_ALL:%u:1\"},{\"text\":\"⭕ ALL OFF\",\"callback_data\":\"F_ALL:%u:0\"}],"
-           "[{\"text\":\"🔄 Refresh\",\"callback_data\":\"F_SEL:%u\"},{\"text\":\"⬅️ Select Pole\",\"callback_data\":\"MENU:FDR:0\"}]"
-           "]",
-           p->poleId, p->poleId,
-           p->poleId, p->poleId,
-           p->poleId, p->poleId,
-           p->poleId, p->poleId,
-           p->poleId, p->poleId,
-           p->poleId, p->poleId,
-           p->poleId, p->poleId,
-           p->poleId);
-
-  sendMessageWithKeyboard(chatId, buf, kb);
+  showPoleFeederList(chatId, poleId, 0);
 }
 
 void GwTelegramBot::showRegistrationsMenu(int64_t chatId, uint8_t page) {
   uint8_t pCount = gwRegistry.getPendingCount();
   if (pCount == 0) {
-    String text = "📋 *PENDING POLE REGISTRATIONS*\n"
-                  "━━━━━━━━━━━━━━━━━━━━━━\n"
-                  "✅ *All Clear!* No pending pole join requests.\n"
-                  "When an unprovisioned pole powers on, its MAC address and signal metrics will appear here for wizard configuration.";
-    const char* kb = "[[{\"text\":\"🔄 Refresh\",\"callback_data\":\"MENU:REG:0\"},{\"text\":\"🔙 Main Menu\",\"callback_data\":\"MENU:MAIN\"}]]";
-    sendMessageWithKeyboard(chatId, text.c_str(), kb);
+    uint8_t rejMac[6] = {0};
+    char rejReason[32] = {0};
+    uint32_t rejTs = 0;
+    gwRegistry.getLastJoinRejectInfo(rejMac, rejReason, sizeof(rejReason), rejTs);
+    char extraLine[160] = "";
+    if (rejTs > 0 && strcmp(rejReason, "NONE") != 0) {
+      snprintf(extraLine, sizeof(extraLine),
+               "\n\n⚠️ *Last Rejected JOIN:* `%02X:%02X:%02X:%02X:%02X:%02X` (%s)",
+               rejMac[0], rejMac[1], rejMac[2], rejMac[3], rejMac[4], rejMac[5], rejReason);
+    }
+    char emptyBuf[512];
+    snprintf(emptyBuf, sizeof(emptyBuf),
+             "📋 *PENDING POLE REGISTRATIONS*\n"
+             "━━━━━━━━━━━━━━━━━━━━━━\n"
+             "✅ *All Clear!* No pending pole join requests.\n"
+             "Radio: %s | Key: %s (Epoch %lu)%s",
+             gwRadio.isDetected() ? "RX_READY" : "RADIO_FAULT",
+             cmdSecurity.isKeyProvisioned() ? "PROVISIONED" : "MISSING",
+             (unsigned long)cmdSecurity.getActiveKeyEpoch(),
+             extraLine);
+    const char* kb = "[[{\"text\":\"🔄 Refresh\",\"callback_data\":\"MENU:REG:0\"},{\"text\":\"🚫 Revoked List\",\"callback_data\":\"MENU:REVOKED\"}], [{\"text\":\"🔙 Main Menu\",\"callback_data\":\"MENU:MAIN\"}]]";
+    sendMessageWithKeyboard(chatId, emptyBuf, kb);
     return;
   }
 
-  uint8_t pageSize = 4;
-  uint8_t totalPages = (pCount + pageSize - 1) / pageSize;
-  if (page >= totalPages) page = totalPages - 1;
-  uint8_t startIndex = page * pageSize;
+  // Focused 1 pending pole per page so all 6 Phase-6 actions stay within <= 6 buttons!
+  if (page >= pCount) page = pCount - 1;
+  const PendingRegistration* p = gwRegistry.getPendingByIndex(page);
+  if (!p) {
+    showMainMenu(chatId);
+    return;
+  }
 
-  char buf[512];
+  char macHex[13];
+  snprintf(macHex, sizeof(macHex), "%02X%02X%02X%02X%02X%02X",
+           p->mac[0], p->mac[1], p->mac[2], p->mac[3], p->mac[4], p->mac[5]);
+
+  char buf[700];
   snprintf(buf, sizeof(buf),
-           "📋 *PENDING POLE REGISTRATIONS (Page %u of %u)*\n"
+           "📋 *PENDING POLE REGISTRATIONS (%u of %u)*\n"
            "━━━━━━━━━━━━━━━━━━━━━━\n"
-           "Total Pending Nodes: %u / %d\n"
-           "Unprovisioned hardware detected over LoRa mesh.\n"
-           "Tap [📝 Configure & Approve] to start registration wizard:",
-           page + 1, totalPages, pCount, GW_MAX_PENDING_REGISTRATIONS);
+           "• MAC: `%02X:%02X:%02X:%02X:%02X:%02X`\n"
+           "• Firmware: v%u.%u\n"
+           "• Signal: RSSI %d dBm | SNR %d dB\n"
+           "• Requested Parent: `0x%04X` (1st Hop `0x%04X`)\n"
+           "• First Detected: %lu s | Last Req: %lu s (#%u)\n"
+           "• Registration State: PENDING_APPROVAL\n"
+           "• Draft Name: *%s* | Loc: *%s*",
+           page + 1, pCount,
+           p->mac[0], p->mac[1], p->mac[2], p->mac[3], p->mac[4], p->mac[5],
+           p->firmwareVersion / 10, p->firmwareVersion % 10,
+           p->rssi, p->snr,
+           p->requestedParent, p->firstHopAddress,
+           (unsigned long)p->firstSeenTimestamp,
+           (unsigned long)p->requestTimestamp,
+           (unsigned)p->requestCount,
+           strlen(p->draftDisplayName) > 0 ? p->draftDisplayName : "Unconfigured",
+           strlen(p->draftLocation) > 0 ? p->draftLocation : "Unconfigured");
 
   String kb = "[";
-  uint8_t count = 0;
-  for (uint8_t i = startIndex; i < pCount && count < pageSize; i++, count++) {
-    const PendingRegistration* p = gwRegistry.getPendingByIndex(i);
-    if (!p) continue;
-    char macHex[13];
-    snprintf(macHex, sizeof(macHex), "%02X%02X%02X%02X%02X%02X",
-             p->mac[0], p->mac[1], p->mac[2], p->mac[3], p->mac[4], p->mac[5]);
-    char row[200];
-    snprintf(row, sizeof(row),
-             "[{\"text\":\"📝 Configure & Approve %02X:%02X (%ddBm)\",\"callback_data\":\"REG:WIZ:%s\"},"
-             "{\"text\":\"❌ Reject\",\"callback_data\":\"REG:REJ:%s\"}],",
-             p->mac[4], p->mac[5], p->rssi, macHex, macHex);
-    kb += row;
-  }
+  char row1[256];
+  snprintf(row1, sizeof(row1),
+           "[{\"text\":\"📝 Configure\",\"callback_data\":\"REG:WIZ:%s\"},{\"text\":\"✅ Approve\",\"callback_data\":\"REG:APP:%s\"}],",
+           macHex, macHex);
+  kb += row1;
+  char row2[256];
+  snprintf(row2, sizeof(row2),
+           "[{\"text\":\"🔍 Details\",\"callback_data\":\"REG:DET:%s\"},{\"text\":\"❌ Reject\",\"callback_data\":\"REG:REJ:%s\"}],",
+           macHex, macHex);
+  kb += row2;
 
   kb += "[";
-  if (page > 0) {
-    char prevBtn[48];
-    snprintf(prevBtn, sizeof(prevBtn), "{\"text\":\"◀ Prev\",\"callback_data\":\"MENU:REG:%u\"},", page - 1);
-    kb += prevBtn;
+  if (pCount > 1) {
+    uint8_t nextPg = (page + 1 < pCount) ? (uint8_t)(page + 1) : 0;
+    char navBtn[96];
+    snprintf(navBtn, sizeof(navBtn), "{\"text\":\"▶ Next (%u/%u)\",\"callback_data\":\"MENU:REG:%u\"},",
+             nextPg + 1, pCount, nextPg);
+    kb += navBtn;
+  } else {
+    kb += "{\"text\":\"🔄 Refresh\",\"callback_data\":\"MENU:REG:0\"},";
   }
-  if (page + 1 < totalPages) {
-    char nextBtn[48];
-    snprintf(nextBtn, sizeof(nextBtn), "{\"text\":\"Next ▶\",\"callback_data\":\"MENU:REG:%u\"},", page + 1);
-    kb += nextBtn;
-  }
-  kb += "{\"text\":\"🔄 Refresh\",\"callback_data\":\"MENU:REG:0\"},{\"text\":\"🔙 Main Menu\",\"callback_data\":\"MENU:MAIN\"}]]";
+  kb += "{\"text\":\"🔙 Back to Main Menu\",\"callback_data\":\"MENU:MAIN\"}]]";
 
   sendMessageWithKeyboard(chatId, buf, kb.c_str());
+}
+
+void GwTelegramBot::showPendingDetails(int64_t chatId, const uint8_t mac[6]) {
+  PendingRegistration* p = gwRegistry.getPendingByMac(mac);
+  if (!p) {
+    sendMessage(chatId, "❌ Pending pole registration not found.");
+    showRegistrationsMenu(chatId, 0);
+    return;
+  }
+  char macHex[13];
+  snprintf(macHex, sizeof(macHex), "%02X%02X%02X%02X%02X%02X",
+           mac[0], mac[1], mac[2], mac[3], mac[4], mac[5]);
+
+  char gpsStr[48] = "None";
+  if (p->draftHasGps) {
+    snprintf(gpsStr, sizeof(gpsStr), "%.5f, %.5f", p->draftLatitude, p->draftLongitude);
+  }
+
+  char buf[720];
+  snprintf(buf, sizeof(buf),
+           "🔍 *PENDING POLE DETAILS*\n"
+           "━━━━━━━━━━━━━━━━━━━━━━\n"
+           "• MAC Address: `%02X:%02X:%02X:%02X:%02X:%02X`\n"
+           "• Firmware: v%u.%u\n"
+           "• RSSI / SNR: %d dBm / %d dB\n"
+           "• Requested Parent: `0x%04X` (1st Hop `0x%04X`)\n"
+           "• Session / Nonce: `0x%08lX` / `%lu`\n"
+           "• First Seen: %lu s | Last Req: %lu s (Count: %u)\n"
+           "• State: DISCOVERED -> PENDING_APPROVAL\n"
+           "• Draft Name: *%s*\n"
+           "• Draft Location: *%s*\n"
+           "• Area/Landmark: %s / %s | GPS: %s",
+           mac[0], mac[1], mac[2], mac[3], mac[4], mac[5],
+           p->firmwareVersion / 10, p->firmwareVersion % 10,
+           p->rssi, p->snr,
+           p->requestedParent, p->firstHopAddress,
+           (unsigned long)p->sessionToken, (unsigned long)p->lastReqNonce,
+           (unsigned long)p->firstSeenTimestamp, (unsigned long)p->requestTimestamp,
+           (unsigned)p->requestCount,
+           strlen(p->draftDisplayName) > 0 ? p->draftDisplayName : "None",
+           strlen(p->draftLocation) > 0 ? p->draftLocation : "None",
+           strlen(p->draftArea) > 0 ? p->draftArea : "None",
+           strlen(p->draftLandmark) > 0 ? p->draftLandmark : "None",
+           gpsStr);
+
+  char kb[360];
+  snprintf(kb, sizeof(kb),
+           "["
+           "[{\"text\":\"📝 Configure\",\"callback_data\":\"REG:WIZ:%s\"},{\"text\":\"✅ Approve\",\"callback_data\":\"REG:APP:%s\"}],"
+           "[{\"text\":\"❌ Reject\",\"callback_data\":\"REG:REJ:%s\"},{\"text\":\"🔙 Back\",\"callback_data\":\"MENU:REG:0\"}]"
+           "]",
+           macHex, macHex, macHex);
+  sendMessageWithKeyboard(chatId, buf, kb);
 }
 
 void GwTelegramBot::showWizardPrompt(int64_t chatId, const uint8_t mac[6]) {
@@ -1011,7 +1766,7 @@ void GwTelegramBot::showWizardPrompt(int64_t chatId, const uint8_t mac[6]) {
   snprintf(macHex, sizeof(macHex), "%02X%02X%02X%02X%02X%02X",
            mac[0], mac[1], mac[2], mac[3], mac[4], mac[5]);
 
-  char text[768];
+  char text[840];
   String kb = "[";
 
   if (p->wizardStep == 1 || strlen(p->draftDisplayName) == 0) {
@@ -1046,6 +1801,7 @@ void GwTelegramBot::showWizardPrompt(int64_t chatId, const uint8_t mac[6]) {
              "Location: *%s*\n\n"
              "Optional details:\n"
              "- Area & Landmark: `/reg_area <area> | <landmark>`\n"
+             "- GPS Location: `/reg_gps <lat> <lon>`\n"
              "- Custom Feeder Name: `/reg_f <1-6> <name>`\n\n"
              "Tap [➡️ Continue to Review] or type `/reg_skip` to finish.",
              p->draftDisplayName, p->draftLocation);
@@ -1061,6 +1817,10 @@ void GwTelegramBot::showWizardPrompt(int64_t chatId, const uint8_t mac[6]) {
       snprintf(fBuf, sizeof(fBuf), "• F%u: %s\n", f + 1, fn);
       strncat(fNames, fBuf, sizeof(fNames) - strlen(fNames) - 1);
     }
+    char gpsLine[48] = "None";
+    if (p->draftHasGps) {
+      snprintf(gpsLine, sizeof(gpsLine), "%.5f, %.5f", p->draftLatitude, p->draftLongitude);
+    }
 
     snprintf(text, sizeof(text),
              "📋 *POLE REGISTRATION REVIEW CARD*\n"
@@ -1069,12 +1829,14 @@ void GwTelegramBot::showWizardPrompt(int64_t chatId, const uint8_t mac[6]) {
              "Display Name: *%s*\n"
              "Location: *%s*\n"
              "Area: *%s* | Landmark: *%s*\n"
+             "GPS: *%s*\n"
              "Feeders:\n%s\n"
              "⚠️ Please confirm all metadata before approving hardware keys:",
              mac[0], mac[1], mac[2], mac[3], mac[4], mac[5],
              p->draftDisplayName, p->draftLocation,
              strlen(p->draftArea) > 0 ? p->draftArea : "None",
              strlen(p->draftLandmark) > 0 ? p->draftLandmark : "None",
+             gpsLine,
              fNames);
 
     char confirmBtn[140];
@@ -1098,7 +1860,7 @@ void GwTelegramBot::showDeleteMenu(int64_t chatId, uint8_t page) {
     return;
   }
 
-  uint8_t pageSize = 5;
+  uint8_t pageSize = 3;
   uint8_t totalPages = (total + pageSize - 1) / pageSize;
   if (page >= totalPages) page = totalPages - 1;
   uint8_t startIndex = page * pageSize;
@@ -1112,15 +1874,29 @@ void GwTelegramBot::showDeleteMenu(int64_t chatId, uint8_t page) {
 
   String kb = "[";
   uint8_t count = 0;
-  for (uint8_t i = startIndex; i < total && count < pageSize; i++, count++) {
-    const RegisteredPole* p = gwRegistry.getPoleByIndex(i);
-    if (!p) continue;
-    char btn[128];
-    snprintf(btn, sizeof(btn), "[{\"text\":\"🗑️ Delete %s (0x%04X)\",\"callback_data\":\"DEL_PROMPT:%u\"}],",
-             p->stringId, p->poleId, p->poleId);
-    kb += btn;
-  }
+  for (uint8_t i = startIndex; i < total && count < pageSize; i += 2) {
+    const RegisteredPole* p1 = gwRegistry.getPoleByIndex(i);
+    if (!p1) break;
+    count++;
+    const char* dName1 = (strlen(p1->displayName) > 0) ? p1->displayName : p1->stringId;
 
+    const RegisteredPole* p2 = (i + 1 < total && count < pageSize) ? gwRegistry.getPoleByIndex(i + 1) : NULL;
+    if (p2) count++;
+
+    char row[280];
+    if (p2) {
+      const char* dName2 = (strlen(p2->displayName) > 0) ? p2->displayName : p2->stringId;
+      snprintf(row, sizeof(row),
+               "[{\"text\":\"🗑️ %s\",\"callback_data\":\"DEL_PROMPT:%u\"},{\"text\":\"🗑️ %s\",\"callback_data\":\"DEL_PROMPT:%u\"}],",
+               dName1, p1->poleId, dName2, p2->poleId);
+    } else {
+      snprintf(row, sizeof(row),
+               "[{\"text\":\"🗑️ %s\",\"callback_data\":\"DEL_PROMPT:%u\"}],",
+               dName1, p1->poleId);
+    }
+    kb += row;
+  }
+ 
   kb += "[";
   if (page > 0) {
     char prevBtn[48];
@@ -1133,8 +1909,37 @@ void GwTelegramBot::showDeleteMenu(int64_t chatId, uint8_t page) {
     kb += nextBtn;
   }
   kb += "{\"text\":\"🔙 Main Menu\",\"callback_data\":\"MENU:MAIN\"}]]";
-
+ 
   sendMessageWithKeyboard(chatId, buf, kb.c_str());
+}
+ 
+void GwTelegramBot::showDeleteModeChoice(int64_t chatId, uint16_t poleId) {
+  RegisteredPole* p = gwRegistry.findPoleById(poleId);
+  if (!p) {
+    sendMessage(chatId, "❌ Pole not found.");
+    return;
+  }
+  const char* dName = (strlen(p->displayName) > 0) ? p->displayName : p->stringId;
+  char buf[420];
+  snprintf(buf, sizeof(buf),
+           "⚙️ *REMOVE OR REVOKE POLE*\n"
+           "━━━━━━━━━━━━━━━━━━━━━━\n"
+           "Pole: *%s* (`POLE-%04d` / `0x%04X`)\n"
+           "MAC: `%02X:%02X:%02X:%02X:%02X:%02X`\n\n"
+           "• *Temporary Remove / Detach*: Detaches pole without blacklisting so it may re-enrol later.\n"
+           "• *Permanent Revoke*: Locks hardware MAC out permanently until signed Restore.",
+           dName, p->poleId, p->poleId,
+           p->mac[0], p->mac[1], p->mac[2], p->mac[3], p->mac[4], p->mac[5]);
+
+  char kb[280];
+  snprintf(kb, sizeof(kb),
+           "["
+           "[{\"text\":\"🔄 Temporary Remove\",\"callback_data\":\"REM_CONFIRM:%u\"}],"
+           "[{\"text\":\"🔴 Permanent Revoke\",\"callback_data\":\"REV_PROMPT:%u\"}],"
+           "[{\"text\":\"❌ Cancel\",\"callback_data\":\"P_SEL:%u\"}]"
+           "]",
+           poleId, poleId, poleId);
+  sendMessageWithKeyboard(chatId, buf, kb);
 }
 
 void GwTelegramBot::showDeleteConfirm(int64_t chatId, uint16_t poleId) {
@@ -1144,15 +1949,19 @@ void GwTelegramBot::showDeleteConfirm(int64_t chatId, uint16_t poleId) {
     return;
   }
 
-  char buf[420];
+  const char* dName = (strlen(p->displayName) > 0) ? p->displayName : p->stringId;
+  const char* loc = (strlen(p->location) > 0) ? p->location : "Unassigned Location";
+ 
+  char buf[480];
   snprintf(buf, sizeof(buf),
            "⚠️ *TWO-STEP DELETION WARNING*\n"
            "━━━━━━━━━━━━━━━━━━━━━━\n"
            "Are you sure you want to permanently delete and blacklist:\n"
-           "📍 *%s* (Logical ID: `0x%04X`)?\n"
+           "🏷️ *%s* (Logical ID: `POLE-%04d (0x%04X)`)\n"
+           "📍 Location: *%s*\n"
            "MAC: `%02X:%02X:%02X:%02X:%02X:%02X`\n\n"
            "🚨 *Permanent Action:* Its hardware MAC address will be permanently recorded in NVS Revocation Blacklist and dropped from the LoRa mesh!",
-           p->stringId, p->poleId,
+           dName, p->poleId, p->poleId, loc,
            p->mac[0], p->mac[1], p->mac[2], p->mac[3], p->mac[4], p->mac[5]);
 
   char kb[220];
@@ -1230,25 +2039,156 @@ void GwTelegramBot::showFeederScheduleMenu(int64_t chatId, uint8_t page) {
 
   // Action buttons
   String kb = "[";
-  uint8_t totalPoles = gwRegistry.getActiveCount();
-  if (totalPoles > 0) {
-    const RegisteredPole* p0 = gwRegistry.getPoleByIndex(0);
-    uint16_t pid = p0 ? p0->poleId : 2;
-    const char* dName = (p0 && strlen(p0->displayName) > 0) ? p0->displayName : "Active Pole";
-    char row1[180], row2[180];
-    snprintf(row1, sizeof(row1),
-             "[{\"text\":\"⏱️ %s 15m Auto-OFF\",\"callback_data\":\"SCHED:ARM:%u:0:15\"},{\"text\":\"⏱️ %s 30m Auto-OFF\",\"callback_data\":\"SCHED:ARM:%u:0:30\"}],",
-             dName, pid, dName, pid);
-    snprintf(row2, sizeof(row2),
-             "[{\"text\":\"⏱️ %s 1h Auto-OFF\",\"callback_data\":\"SCHED:ARM:%u:0:60\"},{\"text\":\"⏱️ %s 2h Auto-OFF\",\"callback_data\":\"SCHED:ARM:%u:0:120\"}],",
-             dName, pid, dName, pid);
-    kb += row1;
-    kb += row2;
+  kb += "[{\"text\":\"➕ Configure Schedule for a Pole\",\"callback_data\":\"SCHED:CHOOSE:0\"}],";
+  if (count > 0) {
+    kb += "[{\"text\":\"🗑️ Clear All Schedule Rules\",\"callback_data\":\"SCHED:CLEAR\"}],";
   }
   kb += "[{\"text\":\"🕒 Mesh Time Sync\",\"callback_data\":\"MENU:TIMESYNC\"},{\"text\":\"🔄 Refresh\",\"callback_data\":\"MENU:SCHED:0\"}],";
   kb += "[{\"text\":\"🔙 Main Menu\",\"callback_data\":\"MENU:MAIN\"}]]";
 
   sendMessageWithKeyboard(chatId, buf, kb.c_str());
+}
+
+void GwTelegramBot::showSchedulePoleSelect(int64_t chatId, uint8_t page) {
+  uint8_t total = gwRegistry.getActiveCount();
+  if (total == 0) {
+    sendMessage(chatId, "⚠️ No active poles available to schedule.");
+    showFeederScheduleMenu(chatId, 0);
+    return;
+  }
+  uint8_t pageSize = 3;
+  uint8_t totalPages = (total + pageSize - 1) / pageSize;
+  if (page >= totalPages) page = totalPages - 1;
+  uint8_t startIndex = page * pageSize;
+
+  char buf[300];
+  snprintf(buf, sizeof(buf),
+           "⏰ *SELECT POLE TO SCHEDULE (Page %u of %u)*\n"
+           "━━━━━━━━━━━━━━━━━━━━━━\n"
+           "Choose a pole to configure timers or recurring daily schedules:",
+           page + 1, totalPages);
+
+  String kb = "[";
+  uint8_t count = 0;
+  for (uint8_t i = startIndex; i < total && count < pageSize; i += 2) {
+    const RegisteredPole* p1 = gwRegistry.getPoleByIndex(i);
+    if (!p1) break;
+    count++;
+    const char* dName1 = (strlen(p1->displayName) > 0) ? p1->displayName : p1->stringId;
+
+    const RegisteredPole* p2 = (i + 1 < total && count < pageSize) ? gwRegistry.getPoleByIndex(i + 1) : NULL;
+    if (p2) count++;
+
+    char row[280];
+    if (p2) {
+      const char* dName2 = (strlen(p2->displayName) > 0) ? p2->displayName : p2->stringId;
+      snprintf(row, sizeof(row),
+               "[{\"text\":\"📍 %s\",\"callback_data\":\"SCHED:P:%u\"},{\"text\":\"📍 %s\",\"callback_data\":\"SCHED:P:%u\"}],",
+               dName1, p1->poleId, dName2, p2->poleId);
+    } else {
+      snprintf(row, sizeof(row),
+               "[{\"text\":\"📍 %s\",\"callback_data\":\"SCHED:P:%u\"}],",
+               dName1, p1->poleId);
+    }
+    kb += row;
+  }
+
+  kb += "[";
+  if (page > 0) {
+    char prevBtn[48];
+    snprintf(prevBtn, sizeof(prevBtn), "{\"text\":\"◀ Prev\",\"callback_data\":\"SCHED:CHOOSE:%u\"},", page - 1);
+    kb += prevBtn;
+  }
+  if (page + 1 < totalPages) {
+    char nextBtn[48];
+    snprintf(nextBtn, sizeof(nextBtn), "{\"text\":\"Next ▶\",\"callback_data\":\"SCHED:CHOOSE:%u\"},", page + 1);
+    kb += nextBtn;
+  }
+  kb += "{\"text\":\"🔙 Cancel\",\"callback_data\":\"MENU:SCHED:0\"}]]";
+
+  sendMessageWithKeyboard(chatId, buf, kb.c_str());
+}
+
+void GwTelegramBot::showScheduleFeederSelect(int64_t chatId, uint16_t poleId, uint8_t page) {
+  RegisteredPole* p = gwRegistry.findPoleById(poleId);
+  if (!p) {
+    sendMessage(chatId, "❌ Pole not found in active registry.");
+    showFeederScheduleMenu(chatId, 0);
+    return;
+  }
+  const char* dName = (strlen(p->displayName) > 0) ? p->displayName : p->stringId;
+  const char* loc = (strlen(p->location) > 0) ? p->location : "Unassigned Location";
+
+  if (page > 1) page = 1;
+
+  char buf[350];
+  snprintf(buf, sizeof(buf),
+           "⏰ *SELECT FEEDER TARGET: %s [Page %u/2]*\n"
+           "━━━━━━━━━━━━━━━━━━━━━━\n"
+           "Pole ID: `POLE-%04d (0x%04X)`\n"
+           "Location: *%s*\n\n"
+           "Choose a feeder (or ALL Feeders) to set timer or schedule:",
+           dName, (unsigned int)(page + 1), p->poleId, p->poleId, loc);
+
+  char kb[512];
+  if (page == 0) {
+    // Page 0: ALL Feeders (1) + F1, F2 (2) + F3, F4 (2) + Next (1) = 6 buttons
+    snprintf(kb, sizeof(kb),
+             "["
+             "[{\"text\":\"⚡ ALL Feeders (F1-F6)\",\"callback_data\":\"SCHED:F:%u:0\"}],"
+             "[{\"text\":\"• F1: %s\",\"callback_data\":\"SCHED:F:%u:1\"},{\"text\":\"• F2: %s\",\"callback_data\":\"SCHED:F:%u:2\"}],"
+             "[{\"text\":\"• F3: %s\",\"callback_data\":\"SCHED:F:%u:3\"},{\"text\":\"• F4: %s\",\"callback_data\":\"SCHED:F:%u:4\"}],"
+             "[{\"text\":\"Next ▶ (F5-F6)\",\"callback_data\":\"SCHED:FDRS:%u:1\"}]"
+             "]",
+             p->poleId,
+             getFeederName(p->poleId, 1), p->poleId, getFeederName(p->poleId, 2), p->poleId,
+             getFeederName(p->poleId, 3), p->poleId, getFeederName(p->poleId, 4), p->poleId,
+             p->poleId);
+  } else {
+    // Page 1: F5, F6 (2) + Prev, Back (2) = 4 buttons
+    snprintf(kb, sizeof(kb),
+             "["
+             "[{\"text\":\"• F5: %s\",\"callback_data\":\"SCHED:F:%u:5\"},{\"text\":\"• F6: %s\",\"callback_data\":\"SCHED:F:%u:6\"}],"
+             "[{\"text\":\"◀ Prev (F1-F4)\",\"callback_data\":\"SCHED:FDRS:%u:0\"},{\"text\":\"🔙 Back\",\"callback_data\":\"SCHED:CHOOSE:0\"}]"
+             "]",
+             getFeederName(p->poleId, 5), p->poleId, getFeederName(p->poleId, 6), p->poleId,
+             p->poleId);
+  }
+
+  sendMessageWithKeyboard(chatId, buf, kb);
+}
+
+void GwTelegramBot::showScheduleActionSelect(int64_t chatId, uint16_t poleId, uint8_t feederId) {
+  RegisteredPole* p = gwRegistry.findPoleById(poleId);
+  if (!p) {
+    sendMessage(chatId, "❌ Pole not found.");
+    showFeederScheduleMenu(chatId, 0);
+    return;
+  }
+  const char* dName = (strlen(p->displayName) > 0) ? p->displayName : p->stringId;
+  const char* fName = (feederId == 0) ? "ALL Feeders" : getFeederName(p->poleId, feederId);
+
+  char buf[450];
+  snprintf(buf, sizeof(buf),
+           "⏰ *CONFIGURE SCHEDULE: %s*\n"
+           "━━━━━━━━━━━━━━━━━━━━━━\n"
+           "Pole: *%s* (`0x%04X`)\n"
+           "Target: *%s*\n\n"
+           "Select an Auto-OFF timer duration or a recurring daily schedule:",
+           dName, dName, p->poleId, fName);
+
+  char kb[600];
+  snprintf(kb, sizeof(kb),
+           "["
+           "[{\"text\":\"⏱️ 30m Auto-OFF\",\"callback_data\":\"SCHED:ARM:%u:%u:30\"},{\"text\":\"⏱️ 1h Auto-OFF\",\"callback_data\":\"SCHED:ARM:%u:%u:60\"}],"
+           "[{\"text\":\"⏱️ 2h Auto-OFF\",\"callback_data\":\"SCHED:ARM:%u:%u:120\"},{\"text\":\"🌅 Daily (18:30 - 06:00)\",\"callback_data\":\"SCHED:DAILY:%u:%u:18:30:6:0\"}],"
+           "[{\"text\":\"🌃 Daily (20:00 - 05:00)\",\"callback_data\":\"SCHED:DAILY:%u:%u:20:0:5:0\"},{\"text\":\"🔙 Back\",\"callback_data\":\"SCHED:P:%u\"}]"
+           "]",
+           p->poleId, feederId, p->poleId, feederId,
+           p->poleId, feederId, p->poleId, feederId,
+           p->poleId, feederId, p->poleId);
+
+  sendMessageWithKeyboard(chatId, buf, kb);
 }
 
 void GwTelegramBot::showMeshTimeSync(int64_t chatId) {
@@ -1431,35 +2371,86 @@ void GwTelegramBot::cmdAll(int64_t chatId, uint16_t poleId, uint8_t action) {
 }
 
 void GwTelegramBot::executeAllPolesNetworkWide(int64_t chatId, uint8_t action) {
+  if (netBatchActive) {
+    sendMessage(chatId, "⏳ A network-wide command is already in progress. Wait for its per-pole ACK reports before starting another.");
+    return;
+  }
+
   uint8_t count = gwRegistry.getActiveCount();
   if (count == 0) {
     sendMessage(chatId, "⚠️ No active registered poles in network to switch.");
     return;
   }
 
-  char buf[280];
-  snprintf(buf, sizeof(buf),
-           "⏳ *DISPATCHING NETWORK-WIDE ALL FEEDERS %s*\n"
-           "━━━━━━━━━━━━━━━━━━━━━━\n"
-           "Target Active Poles: *%u*\n"
-           "Total Relays: *Up to %u*\n"
-           "Dispatching authenticated per-pole commands across LoRa mesh...",
-           (action == 1) ? "ON" : "OFF", count, count * 6);
-  sendMessage(chatId, buf);
-
-  uint8_t dispatched = 0;
-  for (uint8_t i = 0; i < count; i++) {
+  // Snapshot the target list. Dispatch is asynchronous: one LoRa command per
+  // interval in service(), never a 50-packet blocking loop in the callback.
+  netBatchTotal = 0;
+  for (uint8_t i = 0; i < count && netBatchTotal < GW_TG_NET_BATCH_MAX_POLES; i++) {
     const RegisteredPole* p = gwRegistry.getPoleByIndex(i);
-    if (!p) continue;
-    uint32_t seq = 0;
-    if (gwMesh.sendFeederCommand(p->poleId, 0x00, action, 0x3F, seq, chatId)) {
-      dispatched++;
-    }
+    if (p) netBatchPoleIds[netBatchTotal++] = p->poleId;
+  }
+  if (netBatchTotal == 0) {
+    sendMessage(chatId, "⚠️ No active registered poles in network to switch.");
+    return;
   }
 
-  char resBuf[180];
-  snprintf(resBuf, sizeof(resBuf), "✅ Successfully dispatched authenticated commands to %u / %u poles. Awaiting ACK progression...", dispatched, count);
-  sendMessage(chatId, resBuf);
+  netBatchActive = true;
+  netBatchChatId = chatId;
+  netBatchAction = action;
+  netBatchCursor = 0;
+  netBatchDispatched = 0;
+  netBatchFailed = 0;
+  netBatchNextMs = millis();
+
+  char buf[320];
+  snprintf(buf, sizeof(buf),
+           "⏳ *NETWORK-WIDE ALL FEEDERS %s STARTED*\n"
+           "━━━━━━━━━━━━━━━━━━━━━━\n"
+           "Target Active Poles: *%u*\n"
+           "Mode: asynchronously queued, one authenticated command every %lu ms.\n"
+           "This message confirms *queueing only* - each pole's physical result follows in its own ACK report.",
+           (action == 1) ? "ON" : "OFF", (unsigned)netBatchTotal,
+           (unsigned long)GW_TG_NET_BATCH_INTERVAL_MS);
+  sendMessage(chatId, buf);
+
+  serviceNetworkBatch(); // dispatch the first command without waiting a tick
+}
+
+void GwTelegramBot::serviceNetworkBatch() {
+  if (!netBatchActive) return;
+
+  uint32_t now = millis();
+  if (netBatchNextMs != 0 && (int32_t)(now - netBatchNextMs) < 0) return;
+
+  if (netBatchCursor >= netBatchTotal) {
+    char resBuf[420];
+    snprintf(resBuf, sizeof(resBuf),
+             "📋 *NETWORK-WIDE DISPATCH COMPLETE*\n"
+             "━━━━━━━━━━━━━━━━━━━━━━\n"
+             "• Accepted for ACK tracking: *%u / %u*\n"
+             "• Not dispatched (radio error or tracker full): *%u*\n\n"
+             "This is NOT a physical switching confirmation. Only a per-pole ACK proves relay/contactor state; "
+             "poles without a valid ACK remain unconfirmed.",
+             (unsigned)netBatchDispatched, (unsigned)netBatchTotal,
+             (unsigned)netBatchFailed);
+    sendMessage(netBatchChatId, resBuf);
+    netBatchActive = false;
+    return;
+  }
+
+  const uint16_t poleId = netBatchPoleIds[netBatchCursor++];
+  const RegisteredPole* p = gwRegistry.findPoleById(poleId);
+  uint32_t seq = 0;
+  if (!p) {
+    netBatchFailed++;
+  } else if (gwMesh.sendFeederCommand(poleId, 0x00, netBatchAction, 0x3F, seq,
+                                      netBatchChatId)) {
+    netBatchDispatched++;
+  } else {
+    netBatchFailed++;
+  }
+
+  netBatchNextMs = now + GW_TG_NET_BATCH_INTERVAL_MS;
 }
 
 void GwTelegramBot::cmdWifi(int64_t chatId, const char* args) {
@@ -1507,8 +2498,9 @@ void GwTelegramBot::cmdConfig(int64_t chatId, const char* args) {
   }
 }
 
-void GwTelegramBot::handleCommand(int64_t chatId, const char* cmdText) {
-  if (!isAuthorizedAdmin(chatId)) {
+void GwTelegramBot::handleCommand(int64_t chatId, const char* cmdText, int64_t fromUserId, bool isGroupChat) {
+  if (fromUserId == 0LL) fromUserId = chatId;
+  if (!isAuthorizedSender(fromUserId, chatId, isGroupChat)) {
     sendMessage(chatId, "⛔ Access Denied. Your Telegram account is not on the admin allowlist.");
     return;
   }
@@ -1731,6 +2723,22 @@ void GwTelegramBot::handleCommand(int64_t chatId, const char* cmdText) {
     activeWizard.currentStep = 4;
     sendMessage(chatId, "✅ Area & Landmark saved!");
     showWizardPrompt(chatId, activeWizard.mac);
+  } else if (strncmp(cmdText, "/reg_gps ", 9) == 0) {
+    if (!activeWizard.active) {
+      sendMessage(chatId, "❌ No active registration wizard in progress.");
+      return;
+    }
+    float lat = 0.0f, lon = 0.0f;
+    if (sscanf(cmdText + 9, "%f %f", &lat, &lon) == 2 &&
+        lat >= -90.0f && lat <= 90.0f && lon >= -180.0f && lon <= 180.0f) {
+      gwRegistry.setPendingWizardGps(activeWizard.mac, lat, lon);
+      char gpsMsg[96];
+      snprintf(gpsMsg, sizeof(gpsMsg), "✅ GPS location saved: %.5f, %.5f", lat, lon);
+      sendMessage(chatId, gpsMsg);
+      showWizardPrompt(chatId, activeWizard.mac);
+    } else {
+      sendMessage(chatId, "Usage: `/reg_gps <latitude> <longitude>`");
+    }
   } else if (strncmp(cmdText, "/reg_skip", 9) == 0) {
     if (!activeWizard.active) {
       sendMessage(chatId, "❌ No active registration wizard in progress.");
@@ -1778,19 +2786,38 @@ void GwTelegramBot::handleCommand(int64_t chatId, const char* cmdText) {
       uint16_t assignedId = 0;
       char adminStr[24];
       snprintf(adminStr, sizeof(adminStr), "ADMIN_%lld", (long long)chatId);
-      if (gwRegistry.approvePending(mac, assignedId, p ? p->draftDisplayName : nullptr, p ? p->draftLocation : nullptr, adminStr)) {
-        gwMesh.sendRegisterResponse(mac, assignedId, MSCB_GATEWAY_NODE_ID, REG_RESP_APPROVED);
+      char draftName[32] = {0};
+      char draftLoc[48] = {0};
+      if (p) {
+        strncpy(draftName, p->draftDisplayName, sizeof(draftName) - 1);
+        strncpy(draftLoc, p->draftLocation, sizeof(draftLoc) - 1);
+      }
+      if (gwRegistry.approvePending(mac, assignedId, draftName, draftLoc, adminStr)) {
+        RegisteredPole* rp = gwRegistry.findPoleByMac(mac);
+        uint16_t parId = (rp && rp->primaryParent != 0 &&
+                          rp->primaryParent < MSCB_EPHEMERAL_JOIN_MIN &&
+                          rp->primaryParent != assignedId)
+                             ? rp->primaryParent
+                             : MSCB_GATEWAY_NODE_ID;
+        bool txOk = gwMesh.sendRegisterResponse(mac, assignedId, parId, REG_RESP_APPROVED);
         char buf[256];
-        snprintf(buf, sizeof(buf),
-                 "✅ *POLE APPROVED & REGISTERED*\n"
-                 "Assigned Logical ID: `POLE-%04d (0x%04X)`\n"
-                 "Display Name: *%s*\n"
-                 "Location: *%s*\n"
-                 "Status: `PENDING_HANDSHAKE_ACK`\n"
-                 "LoRa response dispatched. Active confirmation occurs on first heartbeat.",
-                 assignedId, assignedId,
-                 p ? p->draftDisplayName : "Pole",
-                 p ? p->draftLocation : "Field");
+        if (txOk) {
+          snprintf(buf, sizeof(buf),
+                   "✅ *POLE APPROVED & REGISTERED*\n"
+                   "Assigned Logical ID: `POLE-%04d (0x%04X)`\n"
+                   "Display Name: *%s*\n"
+                   "Location: *%s*\n"
+                   "Status: `PENDING_HANDSHAKE_ACK`\n"
+                   "LoRa approval dispatched. Active confirmation occurs on first heartbeat.",
+                   assignedId, assignedId, draftName, draftLoc);
+        } else {
+          snprintf(buf, sizeof(buf),
+                   "⚠️ *POLE APPROVED (RADIO BUSY)*\n"
+                   "Assigned Logical ID: `POLE-%04d (0x%04X)`\n"
+                   "Display Name: *%s*\n"
+                   "Registry saved. Approval response will retry over mesh.",
+                   assignedId, assignedId, draftName);
+        }
         sendMessage(chatId, buf);
         resetActiveWizard();
       } else {
@@ -1806,8 +2833,17 @@ void GwTelegramBot::handleCommand(int64_t chatId, const char* cmdText) {
         char byteStr[3] = { hex[i*2], hex[i*2 + 1], '\0' };
         mac[i] = (uint8_t)strtoul(byteStr, NULL, 16);
       }
+      PendingRegistration *rejP = gwRegistry.getPendingByMac(mac);
+      uint32_t rejSess = rejP ? rejP->sessionToken : 0;
+      uint32_t rejNonce = rejP ? rejP->lastReqNonce : 0;
+      uint16_t rejHop = rejP ? rejP->firstHopAddress : 0;
       gwRegistry.rejectPending(mac);
-      gwMesh.sendRegisterResponse(mac, 0, 0, REG_RESP_REJECTED_UNAUTHORIZED);
+      if (rejSess != 0 && rejNonce != 0) {
+        gwMesh.queueRejectionResponse(mac, REG_RESP_REJECTED_UNAUTHORIZED,
+                                      rejSess, rejNonce, rejHop);
+      } else {
+        gwMesh.sendRegisterResponse(mac, 0, 0, REG_RESP_REJECTED_UNAUTHORIZED);
+      }
       sendMessage(chatId, "⛔ Registration rejected. Node removed from queue.");
       showRegistrationsMenu(chatId, 0);
     }
@@ -1876,8 +2912,9 @@ void GwTelegramBot::handleCommand(int64_t chatId, const char* cmdText) {
   }
 }
 
-void GwTelegramBot::handleCallback(int64_t chatId, const char* callbackData) {
-  if (!isAuthorizedAdmin(chatId)) {
+void GwTelegramBot::handleCallback(int64_t chatId, const char* callbackData, int64_t fromUserId, bool isGroupChat) {
+  if (fromUserId == 0LL) fromUserId = chatId;
+  if (!isAuthorizedSender(fromUserId, chatId, isGroupChat)) {
     sendMessage(chatId, "⛔ Access Denied.");
     return;
   }
@@ -1942,6 +2979,62 @@ void GwTelegramBot::handleCallback(int64_t chatId, const char* callbackData) {
       cmdFeeder(chatId, (uint16_t)pid, (uint8_t)fid, currentAct);
       showFeederDashboard(chatId, (uint16_t)pid);
     }
+  } else if (strncmp(callbackData, "P_FDRS:", 7) == 0) {
+    int pid = 0, page = 0;
+    if (sscanf(callbackData + 7, "%d:%d", &pid, &page) == 2) {
+      showPoleFeederList(chatId, (uint16_t)pid, (uint8_t)page);
+    } else {
+      uint16_t p = (uint16_t)atoi(callbackData + 7);
+      showPoleFeederList(chatId, p, 0);
+    }
+  } else if (strncmp(callbackData, "FDR_VIEW:", 9) == 0) {
+    int pid = 0, fid = 0;
+    if (sscanf(callbackData + 9, "%d:%d", &pid, &fid) == 2) {
+      showFeederControlDetail(chatId, (uint16_t)pid, (uint8_t)fid);
+    }
+  } else if (strncmp(callbackData, "F_CONF_ON:", 10) == 0) {
+    int pid = 0, fid = 0;
+    if (sscanf(callbackData + 10, "%d:%d", &pid, &fid) == 2) {
+      char cBuf[300];
+      snprintf(cBuf, sizeof(cBuf),
+               "⚠️ *CONFIRM FEEDER ENERGIZE*\n━━━━━━━━━━━━━━━━━━━━━━\nAre you sure you want to turn ON Feeder %u (%s) on Pole 0x%04X?",
+               fid, getFeederName(pid, fid), pid);
+      char cKb[256];
+      snprintf(cKb, sizeof(cKb),
+               "[[{\"text\":\"✅ YES, TURN ON\",\"callback_data\":\"F_ON:%u:%u\"},{\"text\":\"❌ CANCEL\",\"callback_data\":\"FDR_VIEW:%u:%u\"}]]",
+               pid, fid, pid, fid);
+      sendMessageWithKeyboard(chatId, cBuf, cKb);
+    }
+  } else if (strncmp(callbackData, "F_ON:", 5) == 0) {
+    int pid = 0, fid = 0;
+    if (sscanf(callbackData + 5, "%d:%d", &pid, &fid) == 2) {
+      cmdFeeder(chatId, (uint16_t)pid, (uint8_t)fid, 1);
+      showFeederControlDetail(chatId, (uint16_t)pid, (uint8_t)fid);
+    }
+  } else if (strncmp(callbackData, "F_OFF:", 6) == 0) {
+    int pid = 0, fid = 0;
+    if (sscanf(callbackData + 6, "%d:%d", &pid, &fid) == 2) {
+      cmdFeeder(chatId, (uint16_t)pid, (uint8_t)fid, 0);
+      showFeederControlDetail(chatId, (uint16_t)pid, (uint8_t)fid);
+    }
+  } else if (strncmp(callbackData, "P_ALL_ON_CONFIRM:", 17) == 0) {
+    uint16_t pid = (uint16_t)atoi(callbackData + 17);
+    char cBuf[256];
+    snprintf(cBuf, sizeof(cBuf), "⚠️ *CONFIRM ALL FEEDERS ON*\n━━━━━━━━━━━━━━━━━━━━━━\nEnergize all 6 feeders on Pole 0x%04X?", pid);
+    char cKb[200];
+    snprintf(cKb, sizeof(cKb),
+             "[[{\"text\":\"✅ YES, ALL ON\",\"callback_data\":\"P_ALL_ON:%u\"},{\"text\":\"❌ CANCEL\",\"callback_data\":\"P_SEL:%u\"}]]",
+             pid, pid);
+    sendMessageWithKeyboard(chatId, cBuf, cKb);
+  } else if (strncmp(callbackData, "P_ALL_OFF_CONFIRM:", 18) == 0) {
+    uint16_t pid = (uint16_t)atoi(callbackData + 18);
+    char cBuf[256];
+    snprintf(cBuf, sizeof(cBuf), "⚠️ *CONFIRM ALL FEEDERS OFF*\n━━━━━━━━━━━━━━━━━━━━━━\nDe-energize all 6 feeders on Pole 0x%04X?", pid);
+    char cKb[200];
+    snprintf(cKb, sizeof(cKb),
+             "[[{\"text\":\"✅ YES, ALL OFF\",\"callback_data\":\"P_ALL_OFF:%u\"},{\"text\":\"❌ CANCEL\",\"callback_data\":\"P_SEL:%u\"}]]",
+             pid, pid);
+    sendMessageWithKeyboard(chatId, cBuf, cKb);
   } else if (strncmp(callbackData, "P_ALL_ON:", 9) == 0) {
     uint16_t pid = (uint16_t)atoi(callbackData + 9);
     cmdAll(chatId, pid, 1);
@@ -2005,17 +3098,37 @@ void GwTelegramBot::handleCallback(int64_t chatId, const char* callbackData) {
       uint16_t assignedId = 0;
       char adminStr[24];
       snprintf(adminStr, sizeof(adminStr), "ADMIN_%lld", (long long)chatId);
-      if (gwRegistry.approvePending(mac, assignedId, p->draftDisplayName, p->draftLocation, adminStr)) {
-        gwMesh.sendRegisterResponse(mac, assignedId, MSCB_GATEWAY_NODE_ID, REG_RESP_APPROVED);
+      char draftName[32] = {0};
+      char draftLoc[48] = {0};
+      strncpy(draftName, p->draftDisplayName, sizeof(draftName) - 1);
+      strncpy(draftLoc, p->draftLocation, sizeof(draftLoc) - 1);
+
+      if (gwRegistry.approvePending(mac, assignedId, draftName, draftLoc, adminStr)) {
+        RegisteredPole* rp = gwRegistry.findPoleByMac(mac);
+        uint16_t parId = (rp && rp->primaryParent != 0 &&
+                          rp->primaryParent < MSCB_EPHEMERAL_JOIN_MIN &&
+                          rp->primaryParent != assignedId)
+                             ? rp->primaryParent
+                             : MSCB_GATEWAY_NODE_ID;
+        bool txOk = gwMesh.sendRegisterResponse(mac, assignedId, parId, REG_RESP_APPROVED);
         char buf[256];
-        snprintf(buf, sizeof(buf),
-                 "✅ *POLE APPROVED & REGISTERED*\n"
-                 "Assigned Logical ID: `POLE-%04d (0x%04X)`\n"
-                 "Display Name: *%s*\n"
-                 "Location: *%s*\n"
-                 "State: `PENDING_HANDSHAKE_ACK`\n"
-                 "LoRa approval dispatched. Node will be confirmed fully active on first heartbeat.",
-                 assignedId, assignedId, p->draftDisplayName, p->draftLocation);
+        if (txOk) {
+          snprintf(buf, sizeof(buf),
+                   "✅ *POLE APPROVED & REGISTERED*\n"
+                   "Assigned Logical ID: `POLE-%04d (0x%04X)`\n"
+                   "Display Name: *%s*\n"
+                   "Location: *%s*\n"
+                   "State: `PENDING_HANDSHAKE_ACK`\n"
+                   "LoRa approval dispatched. Node will be confirmed fully active on first heartbeat.",
+                   assignedId, assignedId, draftName, draftLoc);
+        } else {
+          snprintf(buf, sizeof(buf),
+                   "⚠️ *POLE APPROVED (RADIO BUSY)*\n"
+                   "Assigned Logical ID: `POLE-%04d (0x%04X)`\n"
+                   "Display Name: *%s*\n"
+                   "Registry saved. Approval response will retry over mesh.",
+                   assignedId, assignedId, draftName);
+        }
         sendMessage(chatId, buf);
         resetActiveWizard();
       } else {
@@ -2058,10 +3171,26 @@ void GwTelegramBot::handleCallback(int64_t chatId, const char* callbackData) {
       uint16_t assignedId = 0;
       char adminStr[24];
       snprintf(adminStr, sizeof(adminStr), "ADMIN_%lld", (long long)chatId);
-      if (gwRegistry.approvePending(mac, assignedId, p ? p->draftDisplayName : nullptr, p ? p->draftLocation : nullptr, adminStr)) {
-        gwMesh.sendRegisterResponse(mac, assignedId, MSCB_GATEWAY_NODE_ID, REG_RESP_APPROVED);
-        char buf[128];
-        snprintf(buf, sizeof(buf), "✅ Approved! Assigned Logical ID: POLE-%04d (0x%04X)\nResponse packet dispatched over LoRa mesh.", assignedId, assignedId);
+      char draftName[32] = {0};
+      char draftLoc[48] = {0};
+      if (p) {
+        strncpy(draftName, p->draftDisplayName, sizeof(draftName) - 1);
+        strncpy(draftLoc, p->draftLocation, sizeof(draftLoc) - 1);
+      }
+      if (gwRegistry.approvePending(mac, assignedId, draftName, draftLoc, adminStr)) {
+        RegisteredPole* rp = gwRegistry.findPoleByMac(mac);
+        uint16_t parId = (rp && rp->primaryParent != 0 &&
+                          rp->primaryParent < MSCB_EPHEMERAL_JOIN_MIN &&
+                          rp->primaryParent != assignedId)
+                             ? rp->primaryParent
+                             : MSCB_GATEWAY_NODE_ID;
+        bool txOk = gwMesh.sendRegisterResponse(mac, assignedId, parId, REG_RESP_APPROVED);
+        char buf[256];
+        if (txOk) {
+          snprintf(buf, sizeof(buf), "✅ Approved! Assigned Logical ID: POLE-%04d (0x%04X)\nLoRa approval dispatched over mesh.", assignedId, assignedId);
+        } else {
+          snprintf(buf, sizeof(buf), "⚠️ Approved! Assigned Logical ID: POLE-%04d (0x%04X)\nRadio transmission failed; will retry over mesh.", assignedId, assignedId);
+        }
         sendMessage(chatId, buf);
       } else {
         sendMessage(chatId, "❌ Failed to approve. Mandatory Name and Location required!");
@@ -2075,6 +3204,33 @@ void GwTelegramBot::handleCallback(int64_t chatId, const char* callbackData) {
       }
       showRegistrationsMenu(chatId, 0);
     }
+  } else if (strncmp(callbackData, "REG:DET:", 8) == 0) {
+    uint8_t mac[6];
+    if (parseMac12Hex(callbackData + 8, mac)) {
+      showPendingDetails(chatId, mac);
+    }
+  } else if (strcmp(callbackData, "MENU:REVOKED") == 0) {
+    cmdRevoked(chatId);
+  } else if (strncmp(callbackData, "RST:SEL:", 8) == 0) {
+    uint8_t mac[6];
+    if (parseMac12Hex(callbackData + 8, mac)) {
+      cmdRestorePrompt(chatId, mac);
+    }
+  } else if (strncmp(callbackData, "RST:CONF:", 9) == 0) {
+    // Format: RST:CONF:<12HEX>:<0|1>
+    const char* p = callbackData + 9;
+    if (strlen(p) >= 14 && p[12] == ':') {
+      char hex12[13];
+      memcpy(hex12, p, 12);
+      hex12[12] = '\0';
+      uint8_t mac[6];
+      if (parseMac12Hex(hex12, mac)) {
+        GwRestoreIdentityPolicy pol = (p[13] == '1')
+                                          ? RESTORE_POLICY_REUSE_FORMER_ID
+                                          : RESTORE_POLICY_ALLOCATE_NEW_ID;
+        cmdRestoreConfirm(chatId, mac, pol);
+      }
+    }
   } else if (strncmp(callbackData, "REG:REJ:", 8) == 0) {
     const char* hex = callbackData + 8;
     if (strlen(hex) == 12) {
@@ -2083,8 +3239,17 @@ void GwTelegramBot::handleCallback(int64_t chatId, const char* callbackData) {
         char byteStr[3] = { hex[i*2], hex[i*2 + 1], '\0' };
         mac[i] = (uint8_t)strtoul(byteStr, NULL, 16);
       }
+      PendingRegistration *rejP = gwRegistry.getPendingByMac(mac);
+      uint32_t rejSess = rejP ? rejP->sessionToken : 0;
+      uint32_t rejNonce = rejP ? rejP->lastReqNonce : 0;
+      uint16_t rejHop = rejP ? rejP->firstHopAddress : 0;
       gwRegistry.rejectPending(mac);
-      gwMesh.sendRegisterResponse(mac, 0, 0, REG_RESP_REJECTED_UNAUTHORIZED);
+      if (rejSess != 0 && rejNonce != 0) {
+        gwMesh.queueRejectionResponse(mac, REG_RESP_REJECTED_UNAUTHORIZED,
+                                      rejSess, rejNonce, rejHop);
+      } else {
+        gwMesh.sendRegisterResponse(mac, 0, 0, REG_RESP_REJECTED_UNAUTHORIZED);
+      }
       sendMessage(chatId, "⛔ Registration rejected. Node removed from queue.");
       showRegistrationsMenu(chatId, 0);
     }
@@ -2094,6 +3259,13 @@ void GwTelegramBot::handleCallback(int64_t chatId, const char* callbackData) {
   } else if (strcmp(callbackData, "MENU:DEL") == 0) {
     showDeleteMenu(chatId, 0);
   } else if (strncmp(callbackData, "DEL_PROMPT:", 11) == 0) {
+    uint16_t pid = (uint16_t)atoi(callbackData + 11);
+    showDeleteModeChoice(chatId, pid);
+  } else if (strncmp(callbackData, "REM_CONFIRM:", 12) == 0) {
+    uint16_t pid = (uint16_t)atoi(callbackData + 12);
+    cmdTempRemoveConfirm(chatId, pid);
+    showMainMenu(chatId);
+  } else if (strncmp(callbackData, "REV_PROMPT:", 11) == 0) {
     uint16_t pid = (uint16_t)atoi(callbackData + 11);
     showDeleteConfirm(chatId, pid);
   } else if (strncmp(callbackData, "DEL_CONFIRM:", 12) == 0) {
@@ -2105,6 +3277,25 @@ void GwTelegramBot::handleCallback(int64_t chatId, const char* callbackData) {
     showFeederScheduleMenu(chatId, page);
   } else if (strcmp(callbackData, "MENU:SCHED") == 0) {
     showFeederScheduleMenu(chatId, 0);
+  } else if (strncmp(callbackData, "SCHED:CHOOSE:", 13) == 0) {
+    uint8_t page = (uint8_t)atoi(callbackData + 13);
+    showSchedulePoleSelect(chatId, page);
+  } else if (strncmp(callbackData, "SCHED:P:", 8) == 0) {
+    uint16_t pid = (uint16_t)atoi(callbackData + 8);
+    showScheduleFeederSelect(chatId, pid);
+  } else if (strncmp(callbackData, "SCHED:FDRS:", 11) == 0) {
+    int pid = 0, page = 0;
+    if (sscanf(callbackData + 11, "%d:%d", &pid, &page) == 2) {
+      showScheduleFeederSelect(chatId, (uint16_t)pid, (uint8_t)page);
+    } else {
+      uint16_t p = (uint16_t)atoi(callbackData + 11);
+      showScheduleFeederSelect(chatId, p, 0);
+    }
+  } else if (strncmp(callbackData, "SCHED:F:", 8) == 0) {
+    int pid = 0, fid = 0;
+    if (sscanf(callbackData + 8, "%d:%d", &pid, &fid) == 2) {
+      showScheduleActionSelect(chatId, (uint16_t)pid, (uint8_t)fid);
+    }
   } else if (strncmp(callbackData, "SCHED:ARM:", 10) == 0) {
     int pid = 0, fid = 0, mins = 0;
     if (sscanf(callbackData + 10, "%d:%d:%d", &pid, &fid, &mins) == 3) {
@@ -2117,6 +3308,27 @@ void GwTelegramBot::handleCallback(int64_t chatId, const char* callbackData) {
       }
       showFeederScheduleMenu(chatId, 0);
     }
+  } else if (strncmp(callbackData, "SCHED:DAILY:", 12) == 0) {
+    int pid = 0, fid = 0, onH = 0, onM = 0, offH = 0, offM = 0;
+    if (sscanf(callbackData + 12, "%d:%d:%d:%d:%d:%d", &pid, &fid, &onH, &onM, &offH, &offM) == 6) {
+      if (!gwSchedule.isTimeSynced()) {
+        sendMessage(chatId, "⚠️ *CANNOT CONFIGURE SCHEDULE: TIME_UNSYNCED*\nGateway system time is not synchronized with NTP. Scheduled ON is blocked for safety until valid time sync is established.");
+      } else {
+        if (gwSchedule.addSchedule((uint16_t)pid, (uint8_t)fid, (uint8_t)onH, (uint8_t)onM, (uint8_t)offH, (uint8_t)offM, true)) {
+          char buf[160];
+          snprintf(buf, sizeof(buf), "✅ Recurring daily schedule saved for Pole 0x%04X Feeder %u: ON %02d:%02d | OFF %02d:%02d IST.",
+                   pid, fid, onH, onM, offH, offM);
+          sendMessage(chatId, buf);
+        } else {
+          sendMessage(chatId, "❌ Failed to add schedule rule (capacity full or invalid parameters).");
+        }
+      }
+      showFeederScheduleMenu(chatId, 0);
+    }
+  } else if (strcmp(callbackData, "SCHED:CLEAR") == 0) {
+    gwSchedule.clearSchedules();
+    sendMessage(chatId, "🗑️ All schedule rules and auto-OFF timers cleared.");
+    showFeederScheduleMenu(chatId, 0);
   } else if (strcmp(callbackData, "MENU:TIMESYNC") == 0) {
     showMeshTimeSync(chatId);
   } else if (strcmp(callbackData, "TIMESYNC:EXEC") == 0) {
@@ -2204,8 +3416,50 @@ void GwTelegramBot::serviceTrackedCommands() {
     const char* poleName = p ? p->stringId : "POLE";
     const char* fdrName = getFeederName(cmd.poleId, cmd.feederId);
 
+    if (cmd.feederId == 0x00 || cmd.feederId == 0xF0) {
+      // Multi-feeder command: judge from every feeder's ACK masks, never from
+      // the last ACK alone (a single good ACK must not mask rejected feeders).
+      uint8_t exp = cmd.expectedMask;
+      uint8_t okMask = (cmd.action != 0) ? cmd.auxConfirmedMask : cmd.outputConfirmedMask;
+      uint8_t nExp = 0, nOk = 0, nRej = 0, nTerm = 0;
+      for (uint8_t b = 0; b < 6; b++) {
+        uint8_t bit = (uint8_t)(1 << b);
+        if (!(exp & bit)) continue;
+        nExp++;
+        if (okMask & bit) nOk++;
+        if (cmd.rejectedMask & bit) nRej++;
+        if (cmd.terminalAckMask & bit) nTerm++;
+      }
+      const char* actionText = (cmd.action == 1) ? "ENERGIZED (ON)" : "DE-ENERGIZED (OFF)";
+      char mBuf[448];
+      if (!cmd.timedOut && nTerm == nExp && nOk == nExp && nRej == 0) {
+        snprintf(mBuf, sizeof(mBuf),
+                 "✅ *ALL-FEEDER COMMAND VERIFIED*\n"
+                 "━━━━━━━━━━━━━━━━━━━━━━\n"
+                 "📍 *Pole:* `%s` (0x%04X)\n"
+                 "⚡ *Action:* %s\n"
+                 "• Feeders verified: %u/%u",
+                 poleName, cmd.poleId, actionText, nOk, nExp);
+      } else {
+        snprintf(mBuf, sizeof(mBuf),
+                 "⚠️ *ALL-FEEDER COMMAND NOT FULLY VERIFIED*\n"
+                 "━━━━━━━━━━━━━━━━━━━━━━\n"
+                 "📍 *Pole:* `%s` (0x%04X)\n"
+                 "⚡ *Action:* %s\n"
+                 "━━━━━━━━━━━━━━━━━━━━━━\n"
+                 "• Verified: %u/%u\n"
+                 "• Rejected by field node: %u/%u\n"
+                 "• No final answer: %u/%u%s",
+                 poleName, cmd.poleId, actionText, nOk, nExp, nRej, nExp,
+                 (uint8_t)(nExp - nTerm), nExp,
+                 cmd.timedOut ? "\n• Command timed out on the gateway." : "");
+      }
+      sendMessage(targetChatId, mBuf);
+      continue;
+    }
+
     char reportBuf[384];
-    if (cmd.lastAckState == FEEDER_ACK_COMPLETED || cmd.lastAckState == FEEDER_ACK_AUXILIARY_FEEDBACK_VERIFIED) {
+    if (cmd.lastAckState == FEEDER_ACK_COMPLETED || cmd.lastAckState == FEEDER_ACK_CONTACTOR_CLOSED || cmd.lastAckState == FEEDER_ACK_AUXILIARY_FEEDBACK_VERIFIED) {
       snprintf(reportBuf, sizeof(reportBuf),
                "✅ *FEEDER COMMAND EXECUTED & VERIFIED*\n"
                "━━━━━━━━━━━━━━━━━━━━━━\n"
@@ -2222,16 +3476,32 @@ void GwTelegramBot::serviceTrackedCommands() {
                cmd.feederId, fdrName,
                (cmd.action == 1) ? "ENERGIZED (ON)" : "DE-ENERGIZED (OFF)",
                (cmd.currentMcbMask & (1 << (cmd.feederId - 1))) ? "⚠️ TRIPPED" : "✅ HEALTHY");
-    } else if (cmd.lastAckState == FEEDER_ACK_FEEDBACK_NOT_CONNECTED) {
+    } else if (cmd.lastAckState == FEEDER_ACK_FEEDBACK_NOT_CONNECTED || cmd.lastAckState == FEEDER_ACK_FEEDBACK_UNAVAILABLE) {
       snprintf(reportBuf, sizeof(reportBuf),
                "⚠️ *FEEDER SWITCHED (AUXILIARY UNVERIFIED)*\n"
                "━━━━━━━━━━━━━━━━━━━━━━\n"
                "📍 *Pole:* `%s` (0x%04X) | Feeder %u\n"
                "• Relay Output: %s\n"
-               "• Contactor Feedback: *NOT CONNECTED*\n"
+               "• Contactor Feedback: *%s*\n"
                "*(Physical auxiliary feedback line unpopulated or unmonitored)*",
                poleName, cmd.poleId, cmd.feederId,
-               (cmd.action == 1) ? "ON" : "OFF");
+               (cmd.action == 1) ? "ENERGIZED" : "DE-ENERGIZED",
+               (cmd.lastAckState == FEEDER_ACK_FEEDBACK_NOT_CONNECTED) ? "NOT CONNECTED" : "UNAVAILABLE");
+    } else if (cmd.lastAckState == FEEDER_ACK_MCB_TRIPPED) {
+      snprintf(reportBuf, sizeof(reportBuf),
+               "⚠️ *COMMAND INTERLOCKED: MCB TRIPPED*\n"
+               "━━━━━━━━━━━━━━━━━━━━━━\n"
+               "📍 *Pole:* `%s` (0x%04X) | Feeder %u\n"
+               "• Overload or short-circuit auxiliary trip contact detected.\n"
+               "• Physical contactor closed inhibited.",
+               poleName, cmd.poleId, cmd.feederId);
+    } else if (cmd.lastAckState == FEEDER_ACK_HARDWARE_FAULT) {
+      snprintf(reportBuf, sizeof(reportBuf),
+               "❌ *COMMAND REJECTED: HARDWARE FAULT*\n"
+               "━━━━━━━━━━━━━━━━━━━━━━\n"
+               "📍 *Pole:* `%s` (0x%04X) | Feeder %u\n"
+               "• Relay coil driver failure or output pin mismatch.",
+               poleName, cmd.poleId, cmd.feederId);
     } else if (cmd.lastAckState == FEEDER_ACK_REJECTED_LOCKED) {
       snprintf(reportBuf, sizeof(reportBuf),
                "⛔ *COMMAND REJECTED: SAFETY LOCK ACTIVE*\n"
@@ -2252,25 +3522,317 @@ void GwTelegramBot::serviceTrackedCommands() {
                "❌ *COMMAND TIMEOUT / EXECUTION FAILURE*\n"
                "━━━━━━━━━━━━━━━━━━━━━━\n"
                "📍 *Pole:* `%s` (0x%04X) | Feeder %u\n"
-               "• No confirmed ACK received over LoRa mesh within 4.5s.\n"
+               "• No confirmed ACK received over LoRa mesh within %lus.\n"
                "• Link degraded or node offline.",
-               poleName, cmd.poleId, cmd.feederId);
+               poleName, cmd.poleId, cmd.feederId,
+               (unsigned long)(cmd.timeoutMs / 1000));
     }
     sendMessage(targetChatId, reportBuf);
   }
 }
 
+void GwTelegramBot::markNotifySlotDirty(uint8_t idx) {
+  if (idx < GW_TG_NOTIFY_QUEUE_CAPACITY) notifyDirtyMask |= ((uint64_t)1 << idx);
+}
+
+void GwTelegramBot::flushNotificationOutbox() {
+  if (notifyDirtyMask != 0) {
+    for (uint8_t i = 0; i < GW_TG_NOTIFY_QUEUE_CAPACITY; i++) {
+      const uint64_t bit = ((uint64_t)1 << i);
+      if (!(notifyDirtyMask & bit)) continue;
+      const TgNotifyQueueItem *it = notifyQueue[i].active ? &notifyQueue[i] : nullptr;
+      // A failed write stays dirty and is retried on the next flush.
+      if (outboxWriteSlot(i, it)) notifyDirtyMask &= ~bit;
+    }
+  }
+  if (notifyMetaDirty && outboxWriteNextId(nextEventId)) {
+    notifyMetaDirty = false;
+  }
+}
+
+void GwTelegramBot::loadNotificationOutbox() {
+  // RAM counters restart each boot; queued events do not.
+  memset(notifyQueue, 0, sizeof(notifyQueue));
+  notifyQueueCount = 0;
+  notifyDirtyMask = 0;
+  notifyMetaDirty = false;
+  rateLimitUntilMs = 0;
+  lastAlertBroadcastMs = 0;
+
+  uint32_t metaNextId = 1;
+  if (outboxReadNextId(metaNextId) && metaNextId == 0) metaNextId = 1;
+  nextEventId = metaNextId;
+
+  for (uint8_t i = 0; i < GW_TG_NOTIFY_QUEUE_CAPACITY; i++) {
+    TgNotifyQueueItem it;
+    if (!outboxReadSlot(i, it)) continue;
+    const bool valid = it.active && it.eventId != 0 &&
+                       it.eventType >= TG_EVT_SYSTEM_ONLINE &&
+                       it.eventType <= TG_EVT_GENERAL_ALERT &&
+                       it.deliveryState <= TG_DELIVERY_FAILED_PERMANENT;
+    if (!valid) {
+      Serial.printf("[TG] Discarding corrupt outbox slot %u\n", (unsigned)i);
+      outboxWriteSlot(i, nullptr);
+      continue;
+    }
+    // millis() restarts at boot, so stored timers are meaningless. Ambiguous
+    // items keep their state and reconcile after the quiet window.
+    it.nextAttemptMs = 0;
+    it.lastAttemptMs = (it.deliveryState == TG_DELIVERY_UNKNOWN_AMBIGUOUS) ? 1 : 0;
+    notifyQueue[i] = it;
+    notifyQueueCount++;
+    if (it.eventId >= nextEventId) nextEventId = it.eventId + 1;
+  }
+  if (notifyQueueCount > 0) {
+    Serial.printf("[TG] Restored %u queued notification(s) from outbox\n", (unsigned)notifyQueueCount);
+  }
+}
+
+void GwTelegramBot::resetNotificationQueue() {
+  memset(notifyQueue, 0, sizeof(notifyQueue));
+  notifyQueueCount = 0;
+  notifyDirtyMask = 0;
+  notifyMetaDirty = false;
+  outboxClearAll();
+  notifyInsertedCount = 0;
+  notifyDeliveredCount = 0;
+  notifyAmbiguousCount = 0;
+  notifyFailedPermanentCount = 0;
+  notifyDedupSuppressedCount = 0;
+  notifyOverflowDroppedCount = 0;
+  notifyRetryCount = 0;
+  rateLimitUntilMs = 0;
+  lastAlertBroadcastMs = 0;
+  nextEventId = 1;
+}
+
+bool GwTelegramBot::enqueueNotification(TgNotifyEventType type, const char* dedupKey, const char* text,
+                                        const uint8_t* mac, uint16_t poleId,
+                                        uint32_t tsSec, const char* reason) {
+  if (!text || strlen(text) == 0) return false;
+
+  // Deduplicate active queued/ambiguous items sharing the same dedupKey
+  if (dedupKey && strlen(dedupKey) > 0) {
+    for (uint8_t i = 0; i < GW_TG_NOTIFY_QUEUE_CAPACITY; i++) {
+      if (!notifyQueue[i].active) continue;
+      if (notifyQueue[i].deliveryState == TG_DELIVERY_SENT_CONFIRMED ||
+          notifyQueue[i].deliveryState == TG_DELIVERY_FAILED_PERMANENT) {
+        continue;
+      }
+      if (strncmp(notifyQueue[i].dedupKey, dedupKey, sizeof(notifyQueue[i].dedupKey)) == 0) {
+        notifyDedupSuppressedCount++;
+        return true;
+      }
+    }
+  }
+
+  // Reclaim any completed slots first if needed, never evicting pending/retryable items
+  int freeSlot = -1;
+  for (uint8_t i = 0; i < GW_TG_NOTIFY_QUEUE_CAPACITY; i++) {
+    if (!notifyQueue[i].active) {
+      freeSlot = (int)i;
+      break;
+    }
+  }
+  if (freeSlot < 0) {
+    notifyOverflowDroppedCount++;
+    return false;
+  }
+
+  TgNotifyQueueItem &item = notifyQueue[freeSlot];
+  memset(&item, 0, sizeof(item));
+  item.active = true;
+  item.eventId = nextEventId++;
+  item.eventType = type;
+  if (mac) memcpy(item.mac, mac, 6);
+  item.poleId = poleId;
+  item.eventTimestampSec = (tsSec != 0) ? tsSec : (uint32_t)(millis() / 1000UL);
+  if (reason) {
+    strncpy(item.reason, reason, sizeof(item.reason) - 1);
+    item.reason[sizeof(item.reason) - 1] = '\0';
+  }
+  if (dedupKey) {
+    strncpy(item.dedupKey, dedupKey, sizeof(item.dedupKey) - 1);
+    item.dedupKey[sizeof(item.dedupKey) - 1] = '\0';
+  }
+  strncpy(item.text, text, sizeof(item.text) - 1);
+  item.text[sizeof(item.text) - 1] = '\0';
+  item.deliveryState = TG_DELIVERY_PENDING;
+  item.retryCount = 0;
+  item.nextAttemptMs = 0;
+  item.lastAttemptMs = 0;
+
+  markNotifySlotDirty((uint8_t)freeSlot);
+  notifyMetaDirty = true;
+  notifyQueueCount++;
+  notifyInsertedCount++;
+  return true;
+}
+
+void GwTelegramBot::processNotificationQueue(uint32_t nowMs) {
+  if (!gwWifi.isConnected()) return;
+  if (notifyQueueCount == 0) return;
+  if (rateLimitUntilMs != 0 && nowMs < rateLimitUntilMs) return;
+  if (lastAlertBroadcastMs != 0 && (nowMs - lastAlertBroadcastMs < alertThrottleMs)) return;
+
+  // Collect eligible heartbeat events for batch digesting (up to GW_TG_GROUP_BATCH_MAX per batch)
+  uint8_t hbIndices[GW_TG_GROUP_BATCH_MAX];
+  uint8_t hbCount = 0;
+  int firstEligibleIdx = -1;
+
+  for (uint8_t i = 0; i < GW_TG_NOTIFY_QUEUE_CAPACITY; i++) {
+    TgNotifyQueueItem &it = notifyQueue[i];
+    if (!it.active) continue;
+    bool eligible = (it.deliveryState == TG_DELIVERY_PENDING ||
+                     it.deliveryState == TG_DELIVERY_RETRY_SCHEDULED);
+    if (it.deliveryState == TG_DELIVERY_UNKNOWN_AMBIGUOUS) {
+      // The HTTP write may or may not have reached Telegram. Never resend
+      // immediately; reconcile after a quiet period, and only to admins whose
+      // delivery is still unresolved.
+      eligible = (it.lastAttemptMs != 0 &&
+                  (uint32_t)(nowMs - it.lastAttemptMs) >= GW_TG_AMBIGUOUS_RECONCILE_MS);
+    }
+    if (!eligible) continue;
+    if (it.nextAttemptMs != 0 && nowMs < it.nextAttemptMs) continue;
+
+    if (firstEligibleIdx < 0) firstEligibleIdx = (int)i;
+    if ((it.eventType == TG_EVT_POLE_OFFLINE ||
+         it.eventType == TG_EVT_POLE_UNREACHABLE ||
+         it.eventType == TG_EVT_POLE_RECOVERED) && hbCount < GW_TG_GROUP_BATCH_MAX) {
+      hbIndices[hbCount++] = i;
+    }
+  }
+
+  if (firstEligibleIdx < 0) return;
+
+  auto applyOutcomeToSlot = [this, nowMs](uint8_t slot, const TgBroadcastSummary &summary) {
+    markNotifySlotDirty(slot);
+    TgNotifyQueueItem &it = notifyQueue[slot];
+    it.lastAttemptMs = nowMs;
+    it.adminsConfirmedMask |= summary.confirmedMask;
+    it.adminsPermanentFailMask |= summary.permanentFailMask;
+
+    if (summary.totalRecipients == 0) {
+      // No admin exists yet: retain the event and retry, never fake delivery.
+      it.retryCount++;
+      notifyRetryCount++;
+      it.deliveryState = (it.retryCount >= GW_TG_MAX_RETRIES)
+                             ? TG_DELIVERY_FAILED_PERMANENT
+                             : TG_DELIVERY_RETRY_SCHEDULED;
+      if (it.deliveryState == TG_DELIVERY_FAILED_PERMANENT) {
+        it.active = false;
+        if (notifyQueueCount > 0) notifyQueueCount--;
+        notifyFailedPermanentCount++;
+      } else {
+        it.nextAttemptMs = nowMs + alertThrottleMs;
+      }
+      return;
+    }
+
+    const uint16_t resolved = (uint16_t)((it.adminsConfirmedMask |
+                                          it.adminsPermanentFailMask) &
+                                         summary.recipientMask);
+    if (resolved == summary.recipientMask) {
+      // Every admin is either confirmed or permanently rejected, so the event
+      // is terminal. It counts as delivered only if EVERY admin got it.
+      const bool allConfirmed =
+          ((it.adminsConfirmedMask & summary.recipientMask) == summary.recipientMask);
+      it.active = false;
+      if (notifyQueueCount > 0) notifyQueueCount--;
+      if (allConfirmed) {
+        it.deliveryState = TG_DELIVERY_SENT_CONFIRMED;
+        notifyDeliveredCount++;
+      } else {
+        it.deliveryState = TG_DELIVERY_FAILED_PERMANENT;
+        notifyFailedPermanentCount++;
+      }
+      return;
+    }
+
+    if (summary.overallOutcome == TG_TX_AMBIGUOUS_TIMEOUT) {
+      // Some recipients are still unresolved. Keep the item and reconcile
+      // later instead of leaving it permanently stuck in the queue.
+      it.deliveryState = TG_DELIVERY_UNKNOWN_AMBIGUOUS;
+      it.nextAttemptMs = nowMs + GW_TG_AMBIGUOUS_RECONCILE_MS;
+      notifyAmbiguousCount++;
+      return;
+    }
+
+    it.retryCount++;
+    notifyRetryCount++;
+    if (it.retryCount >= GW_TG_MAX_RETRIES) {
+      it.deliveryState = TG_DELIVERY_FAILED_PERMANENT;
+      it.active = false;
+      if (notifyQueueCount > 0) notifyQueueCount--;
+      notifyFailedPermanentCount++;
+    } else {
+      it.deliveryState = TG_DELIVERY_RETRY_SCHEDULED;
+      uint32_t backoffMs = (summary.maxRetryAfterSec > 0)
+                               ? (summary.maxRetryAfterSec * 1000UL)
+                               : (alertThrottleMs * (uint32_t)(1U << it.retryCount));
+      it.nextAttemptMs = nowMs + backoffMs;
+    }
+  };
+
+  if (hbCount > 1) {
+    uint8_t offCnt = 0, unreachCnt = 0, recCnt = 0;
+    for (uint8_t k = 0; k < hbCount; k++) {
+      TgNotifyEventType et = notifyQueue[hbIndices[k]].eventType;
+      if (et == TG_EVT_POLE_OFFLINE) offCnt++;
+      else if (et == TG_EVT_POLE_UNREACHABLE) unreachCnt++;
+      else if (et == TG_EVT_POLE_RECOVERED) recCnt++;
+    }
+
+    char digestBuf[1900];
+    int offset = snprintf(digestBuf, sizeof(digestBuf),
+                          "🚨 *MSCB SMART POLE STATUS DIGEST (%u EVENTS: %u OFF, %u CASCADE, %u REC)*\n\n",
+                          (unsigned)hbCount, (unsigned)offCnt, (unsigned)unreachCnt, (unsigned)recCnt);
+
+    for (uint8_t k = 0; k < hbCount && offset < (int)sizeof(digestBuf) - 160; k++) {
+      const TgNotifyQueueItem &ev = notifyQueue[hbIndices[k]];
+      RegisteredPole* pole = gwRegistry.findPoleById(ev.poleId);
+      const char* pName = (pole && strlen(pole->displayName) > 0) ? pole->displayName : "POLE";
+      const char* icon = (ev.eventType == TG_EVT_POLE_RECOVERED) ? "🟢"
+                       : (ev.eventType == TG_EVT_POLE_UNREACHABLE ? "⚠️" : "🔴");
+      const char* stateStr = (ev.eventType == TG_EVT_POLE_RECOVERED) ? "RECOVERING"
+                           : (ev.eventType == TG_EVT_POLE_UNREACHABLE ? "UNREACHABLE_VIA_PARENT" : "OFFLINE");
+      offset += snprintf(digestBuf + offset, sizeof(digestBuf) - offset,
+                         "• %s *%s* (`0x%04X`) - %s (%s)\n",
+                         icon, pName, ev.poleId, stateStr,
+                         strlen(ev.reason) > 0 ? ev.reason : "STATE_CHANGE");
+    }
+
+    TgBroadcastSummary summary;
+    broadcastAdminAlertDetailed(digestBuf, summary);
+    lastAlertBroadcastMs = nowMs;
+    for (uint8_t k = 0; k < hbCount; k++) {
+      applyOutcomeToSlot(hbIndices[k], summary);
+    }
+    return;
+  }
+
+  // Dispatch single priority/status notification. Skip admins that already
+  // confirmed (or permanently rejected) this exact event on an earlier pass.
+  uint8_t slot = (uint8_t)firstEligibleIdx;
+  TgBroadcastSummary summary;
+  broadcastAdminAlertDetailed(notifyQueue[slot].text, summary,
+                              notifyQueue[slot].adminsConfirmedMask,
+                              notifyQueue[slot].adminsPermanentFailMask);
+  lastAlertBroadcastMs = nowMs;
+  applyOutcomeToSlot(slot, summary);
+}
+
 void GwTelegramBot::checkOnlineAndNotify() {
-#if defined(ARDUINO)
   if (telegramOnline) return;
   if (!gwWifi.isConnected()) return;
 
+#if defined(ARDUINO)
   uint32_t now = millis();
   if (now - lastVerifyAttemptMs < 5000) return;
   lastVerifyAttemptMs = now;
 
   Serial.println(F("[TG] Connecting to Telegram API..."));
-  client.setInsecure();
+  applyTlsSecurity();
 
   // Clear any conflicting webhook that could block getUpdates
   static bool s_webhookCleared = false;
@@ -2283,21 +3845,33 @@ void GwTelegramBot::checkOnlineAndNotify() {
     telegramOnline = true;
     Serial.printf("[TG] ✅ Telegram Bot ONLINE! @%s (%s)\n", bot.userName.c_str(), bot.name.c_str());
 
-    // Single notification per online transition
+    // Single notification per online transition (never claim LoRa active if radio faulted!)
     if (!startupNotified && primaryAdminChatId != 0LL) {
-      sendReplyKeyboard(primaryAdminChatId,
-        "⚡ *MSCB SMART POLE SYSTEM (R1) ONLINE!*\n"
-        "━━━━━━━━━━━━━━━━━━━━━━\n"
-        "✅ Gateway connected to Wi-Fi.\n"
-        "📡 LoRa Mesh SX1278 Active (433.920 MHz).\n"
-        "🔒 Fail-Closed Security Enforced.\n\n"
-        "Use the quick action buttons below or send number 1-14:");
+      char bootMsg[384];
+      snprintf(bootMsg, sizeof(bootMsg),
+               "⚡ *MSCB SMART POLE SYSTEM (R3.3.1) GATEWAY*\n"
+               "━━━━━━━━━━━━━━━━━━━━━━\n"
+               "✅ WIFI_CONNECTED: YES (`%s`)\n"
+               "%s GATEWAY_LORA_DETECTED: %s\n"
+               "🔒 KEY_PROVISIONED: %s (Epoch %lu)\n\n"
+               "Use the quick action buttons below or send number 1-14:",
+               gwWifi.getActiveSsid(),
+               gwRadio.isDetected() ? "📡" : "🚨",
+               gwRadio.isDetected() ? "YES (433.920 MHz, RX/TX Ready)" : "NO — RADIO_FAULT (Check SX1278 SPI wiring!)",
+               cmdSecurity.isKeyProvisioned() ? "YES" : "NO (FAIL-CLOSED)",
+               (unsigned long)cmdSecurity.getActiveKeyEpoch());
+      sendReplyKeyboard(primaryAdminChatId, bootMsg);
       showMainMenu(primaryAdminChatId);
       startupNotified = true;
       Serial.println(F("[TG] ✅ Persistent Action Keyboard & Main Menu sent to Admin!"));
     }
   } else {
     Serial.println(F("[TG] ⚠️ Telegram getMe failed. Will retry. Check Bot Token or Internet connection."));
+  }
+#else
+  telegramOnline = true;
+  if (!startupNotified && primaryAdminChatId != 0LL) {
+    startupNotified = true;
   }
 #endif
 }
@@ -2306,7 +3880,7 @@ void GwTelegramBot::pollUpdates() {
 #if defined(ARDUINO)
   if (!telegramOnline || !gwWifi.isConnected()) return;
 
-  client.setInsecure();
+  applyTlsSecurity();
   int numNew = bot.getUpdates(bot.last_message_received + 1);
   while (numNew > 0) {
     for (int i = 0; i < numNew; i++) {
@@ -2335,9 +3909,15 @@ void GwTelegramBot::pollUpdates() {
         if (bot.messages[i].query_id.length() > 0) {
           bot.answerCallbackQuery(bot.messages[i].query_id, ""); // Dismiss loading spinner immediately
         }
-        handleCallback(chatId, text.c_str());
+        // Pass the real sender identity and group context. Without these the
+        // default arguments replace fromUserId with the GROUP chat id, so the
+        // second authorization check inside the handlers rejects a legitimate
+        // admin pressing a button in a group (or, worse, trusts the group id).
+        const bool isGroupChat = (chatId != fromUserId);
+        handleCallback(chatId, text.c_str(), fromUserId, isGroupChat);
       } else {
-        handleCommand(chatId, text.c_str());
+        const bool isGroupChat = (chatId != fromUserId);
+        handleCommand(chatId, text.c_str(), fromUserId, isGroupChat);
       }
     }
     numNew = bot.getUpdates(bot.last_message_received + 1);
@@ -2347,6 +3927,8 @@ void GwTelegramBot::pollUpdates() {
 
 void GwTelegramBot::service() {
   uint32_t now = millis();
+  // Persist first: events raised while Wi-Fi is down must still survive a reboot.
+  flushNotificationOutbox();
 
   if (!gwWifi.isConnected()) {
     if (telegramOnline) {
@@ -2359,15 +3941,99 @@ void GwTelegramBot::service() {
 
   checkOnlineAndNotify();
 
-  if (gwHeartbeat.hasPendingAlert()) {
-    broadcastAdminAlert(gwHeartbeat.getNextAlertText());
-    gwHeartbeat.clearPendingAlert();
+  // 1. One-time notification for newly queued pending registrations (R3.2.2 P0)
+  while (gwRegistry.hasPendingRegistrationAlert()) {
+    int pIdx = -1;
+    const char* regAlert = gwRegistry.getNextPendingRegistrationAlertText(pIdx);
+    const PendingRegistration* pRec = (pIdx >= 0) ? gwRegistry.getPendingByIndex((uint8_t)pIdx) : nullptr;
+    if (!regAlert || strlen(regAlert) == 0 || !pRec) break;
+    char dedupKey[48];
+    snprintf(dedupKey, sizeof(dedupKey), "REG_PEND_%02X%02X%02X%02X%02X%02X",
+             pRec->mac[0], pRec->mac[1], pRec->mac[2], pRec->mac[3], pRec->mac[4], pRec->mac[5]);
+    if (enqueueNotification(TG_EVT_PENDING_REG, dedupKey, regAlert, pRec->mac, 0,
+                            pRec->requestTimestamp, "PENDING_REGISTRATION")) {
+      gwRegistry.markPendingRegistrationNotified(pIdx);
+    } else {
+      break;
+    }
   }
 
-  if (gwRegistry.hasReappearedRevokedAlert()) {
-    broadcastAdminAlert(gwRegistry.getReappearedRevokedAlertText());
-    gwRegistry.clearReappearedRevokedAlert();
+  // 2. One-time final confirmation notification when first authenticated heartbeat completes
+  while (gwRegistry.hasHandshakeConfirmAlert()) {
+    int poleIdx = -1;
+    const char* confText = gwRegistry.getNextHandshakeConfirmAlertText(poleIdx);
+    const RegisteredPole* rp = (poleIdx >= 0) ? gwRegistry.getPoleByIndex((uint8_t)poleIdx) : nullptr;
+    if (!confText || strlen(confText) == 0 || !rp) break;
+    char dedupKey[48];
+    snprintf(dedupKey, sizeof(dedupKey), "REG_CONF_%04X_%lu", rp->poleId, (unsigned long)rp->sessionToken);
+    if (enqueueNotification(TG_EVT_REG_CONFIRMED, dedupKey, confText, rp->mac, rp->poleId,
+                            rp->lastSeenTimestamp, "HANDSHAKE_CONFIRMED")) {
+      gwRegistry.markHandshakeConfirmNotified(poleIdx);
+    } else {
+      break;
+    }
   }
+
+  // 3. Revoked device reappearance alert (incident deduplication + multi-MAC queue, R3.2.2 P0)
+  while (gwRegistry.hasReappearedRevokedAlert()) {
+    const char* revText = gwRegistry.getReappearedRevokedAlertText();
+    if (!revText || strlen(revText) == 0) break;
+    uint32_t textHash = mscbStorageCrc32((const uint8_t*)revText, strlen(revText));
+    char dedupKey[48];
+    snprintf(dedupKey, sizeof(dedupKey), "REV_%08lX", (unsigned long)textHash);
+    if (enqueueNotification(TG_EVT_REVOKED_REAPPEAR, dedupKey, revText, nullptr, 0,
+                            (uint32_t)(now / 1000UL), "REVOKED_REAPPEAR")) {
+      gwRegistry.clearReappearedRevokedAlert();
+    } else {
+      break;
+    }
+  }
+
+  // 3b. Authenticated restore completion notice
+  uint8_t rstMac[6] = {0};
+  uint16_t rstFormerId = 0;
+  if (gwMesh.pollRestoreCompletedNotice(rstMac, rstFormerId)) {
+    char rstMsg[256];
+    snprintf(rstMsg, sizeof(rstMsg),
+             "🔓 *POLE RE-AUTHORIZATION COMPLETED*\n"
+             "• MAC: `%02X:%02X:%02X:%02X:%02X:%02X`\n"
+             "• Former ID: `0x%04X`\n"
+             "• Status: Local revoked lock cleared via signed challenge.\n"
+             "Pole is restarting clean JOIN discovery -> Pending Registrations.",
+             rstMac[0], rstMac[1], rstMac[2], rstMac[3], rstMac[4], rstMac[5],
+             rstFormerId);
+    char dedupKey[48];
+    snprintf(dedupKey, sizeof(dedupKey), "RST_DONE_%02X%02X%02X%02X%02X%02X",
+             rstMac[0], rstMac[1], rstMac[2], rstMac[3], rstMac[4], rstMac[5]);
+    enqueueNotification(TG_EVT_POLE_RECOVERED, dedupKey, rstMsg, rstMac, rstFormerId,
+                        (uint32_t)(now / 1000UL), "RESTORE_COMPLETED");
+  }
+
+  // 4. Drain Heartbeat Offline / Recovery alerts into persistent delivery queue (non-lossy)
+  while (gwHeartbeat.hasPendingAlert() && notifyQueueCount < GW_TG_NOTIFY_QUEUE_CAPACITY) {
+    GwAlertEvent ev;
+    if (!gwHeartbeat.peekNextAlert(ev)) break;
+    char alertBuf[384];
+    gwHeartbeat.formatAlertEvent(ev, alertBuf, sizeof(alertBuf));
+    TgNotifyEventType evType = (ev.newState == POLE_STATE_RECOVERING) ? TG_EVT_POLE_RECOVERED
+                             : (ev.newState == POLE_STATE_UNREACHABLE_VIA_PARENT ? TG_EVT_POLE_UNREACHABLE : TG_EVT_POLE_OFFLINE);
+    char dedupKey[48];
+    snprintf(dedupKey, sizeof(dedupKey), "HB_%04X_%u_%lu",
+             ev.poleId, (unsigned)ev.newState, (unsigned long)ev.eventTimestampEpoch);
+    if (enqueueNotification(evType, dedupKey, alertBuf, nullptr, ev.poleId,
+                            ev.eventTimestampEpoch, ev.reason)) {
+      gwHeartbeat.confirmAlertsDelivered(1);
+    } else {
+      break;
+    }
+  }
+
+  // 5. Rate-limited grouped notification dispatch & retry engine
+  processNotificationQueue(now);
+  flushNotificationOutbox();
+
+  // Asynchronous network-wide dispatcher (one command per interval)
+  serviceNetworkBatch();
 
   // Non-blocking tracked command ACK reporter
   serviceTrackedCommands();

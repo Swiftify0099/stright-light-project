@@ -70,6 +70,13 @@ public:
   int8_t getRssi() const;
   const char* getLocalIp() const;
 
+#if !defined(ARDUINO)
+  void setConnected(bool conn) {
+    state = conn ? WIFI_STATE_CONNECTED : WIFI_STATE_DISCONNECTED;
+    internetVerified = conn;
+  }
+#endif
+
   // Manual Trigger
   void reconnectStation();
 
@@ -88,6 +95,8 @@ private:
 
   uint32_t         connectStartTimeMs;
   uint32_t         lastReconnectAttemptMs;
+  uint32_t         lastReachabilityCheckMs;
+  uint32_t         fallbackApStartMs;
   uint8_t          reconnectFailures;
   bool             internetVerified;
 

@@ -64,24 +64,24 @@
 #endif
 
 #ifndef MSCB_WIFI_SSID
-  #define MSCB_WIFI_SSID              "PS"
+  #define MSCB_WIFI_SSID              ""
 #endif
 
 #ifndef MSCB_WIFI_PASS
-  #define MSCB_WIFI_PASS              "12345678"
+  #define MSCB_WIFI_PASS              ""
 #endif
 
 #ifndef MSCB_TELEGRAM_BOT_TOKEN
-  #define MSCB_TELEGRAM_BOT_TOKEN     "9149585073:AAH86ZZCfoB069FBRH0WEwtCoCWB6sjG59o"
+  #define MSCB_TELEGRAM_BOT_TOKEN     ""
 #endif
 
 #ifndef MSCB_TELEGRAM_CHAT_ID
-  #define MSCB_TELEGRAM_CHAT_ID       "5505296197"
+  #define MSCB_TELEGRAM_CHAT_ID       ""
 #endif
 
 #ifndef MSCB_TELEGRAM_ADMIN_ALLOWLIST
-  #define MSCB_TELEGRAM_ADMIN_ALLOWLIST { 5505296197LL }
-  #define MSCB_TELEGRAM_ADMIN_COUNT     1
+  #define MSCB_TELEGRAM_ADMIN_ALLOWLIST { 0LL }
+  #define MSCB_TELEGRAM_ADMIN_COUNT     0
 #endif
 
 // =====================================================================

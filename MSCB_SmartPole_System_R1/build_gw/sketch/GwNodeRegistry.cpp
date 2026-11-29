@@ -50,14 +50,25 @@ calculateRegistryCrc(uint8_t activeCnt, const RegisteredPole *pPoles,
 GwNodeRegistry::GwNodeRegistry()
     : activeCount(0), pendingCount(0), revokedCount(0),
       currentGeneration(0), activeSlot(0), simulateInterruptedWrite(false),
-      reappearedAlertPending(false) {
+      revokedAlertHead(0), revokedAlertTail(0), revokedAlertCount(0),
+      revokedIncidentCount(0), detachedCount(0), lastRejectedTimestamp(0) {
   memset(poles, 0, sizeof(poles));
   memset(pending, 0, sizeof(pending));
   memset(revoked, 0, sizeof(revoked));
-  memset(reappearedAlertBuf, 0, sizeof(reappearedAlertBuf));
+  memset(revokedAlertQueue, 0, sizeof(revokedAlertQueue));
+  memset(revokedIncidents, 0, sizeof(revokedIncidents));
+  memset(detachedHistory, 0, sizeof(detachedHistory));
+  memset(lastRejectedMac, 0, sizeof(lastRejectedMac));
+  strncpy(lastRejectedReason, "NONE", sizeof(lastRejectedReason) - 1);
+  lastRejectedReason[sizeof(lastRejectedReason) - 1] = '\0';
 }
 
-bool GwNodeRegistry::begin() { return loadRegistry(); }
+bool GwNodeRegistry::begin() {
+  bool regOk = loadRegistry();
+  loadRevokedIncidents();
+  loadDetachedHistory();
+  return regOk;
+}
 
 bool GwNodeRegistry::isMacRevoked(const uint8_t mac[6]) const {
   if (!mac)
@@ -118,26 +129,241 @@ GwNodeRegistry::getRevokedByIndex(uint8_t index) const {
   return &revoked[index];
 }
 
-void GwNodeRegistry::setReappearedRevokedAlert(const uint8_t mac[6],
+#if !defined(ARDUINO)
+struct SimRevokedIncidentStore {
+  bool initialized;
+  uint32_t magic;
+  uint8_t count;
+  RevokedIncidentTracker items[GW_MAX_REVOKED_INCIDENTS];
+  uint32_t crc;
+};
+static SimRevokedIncidentStore s_simRevokedIncidents = {false, 0, 0, {}, 0};
+#endif
+
+bool GwNodeRegistry::saveRevokedIncidents() {
+  uint32_t crc = mscbStorageCrc32((const uint8_t*)revokedIncidents,
+                                   revokedIncidentCount * sizeof(RevokedIncidentTracker));
+#if !defined(ARDUINO)
+  s_simRevokedIncidents.initialized = true;
+  s_simRevokedIncidents.magic = MSCB_SLOT_MAGIC;
+  s_simRevokedIncidents.count = revokedIncidentCount;
+  memcpy(s_simRevokedIncidents.items, revokedIncidents, sizeof(revokedIncidents));
+  s_simRevokedIncidents.crc = crc;
+  return true;
+#else
+  Preferences pInc;
+  if (!pInc.begin("mscb_rev_inc", false)) return false;
+  pInc.putUInt("magic", MSCB_SLOT_MAGIC);
+  pInc.putUChar("cnt", revokedIncidentCount);
+  if (revokedIncidentCount > 0) {
+    pInc.putBytes("items", revokedIncidents, revokedIncidentCount * sizeof(RevokedIncidentTracker));
+  }
+  pInc.putUInt("crc", crc);
+  pInc.end();
+  return true;
+#endif
+}
+
+bool GwNodeRegistry::loadRevokedIncidents() {
+  memset(revokedIncidents, 0, sizeof(revokedIncidents));
+  revokedIncidentCount = 0;
+#if !defined(ARDUINO)
+  if (!s_simRevokedIncidents.initialized || s_simRevokedIncidents.magic != MSCB_SLOT_MAGIC ||
+      s_simRevokedIncidents.count > GW_MAX_REVOKED_INCIDENTS) {
+    return false;
+  }
+  uint32_t expected = mscbStorageCrc32((const uint8_t*)s_simRevokedIncidents.items,
+                                        s_simRevokedIncidents.count * sizeof(RevokedIncidentTracker));
+  if (expected != s_simRevokedIncidents.crc) return false;
+  revokedIncidentCount = s_simRevokedIncidents.count;
+  memcpy(revokedIncidents, s_simRevokedIncidents.items, sizeof(revokedIncidents));
+#else
+  Preferences pInc;
+  if (!pInc.begin("mscb_rev_inc", true)) return false;
+  uint32_t magic = pInc.getUInt("magic", 0);
+  uint8_t cnt = pInc.getUChar("cnt", 0);
+  uint32_t storedCrc = pInc.getUInt("crc", 0);
+  RevokedIncidentTracker temp[GW_MAX_REVOKED_INCIDENTS];
+  memset(temp, 0, sizeof(temp));
+  bool ok = (magic == MSCB_SLOT_MAGIC && cnt <= GW_MAX_REVOKED_INCIDENTS);
+  if (ok && cnt > 0) {
+    size_t sz = cnt * sizeof(RevokedIncidentTracker);
+    ok = (pInc.getBytes("items", temp, sz) == sz);
+  }
+  pInc.end();
+  if (!ok) return false;
+  if (mscbStorageCrc32((const uint8_t*)temp, cnt * sizeof(RevokedIncidentTracker)) != storedCrc) {
+    return false;
+  }
+  revokedIncidentCount = cnt;
+  memcpy(revokedIncidents, temp, sizeof(temp));
+#endif
+  uint32_t bootNow = millis() / 1000UL;
+  for (uint8_t i = 0; i < revokedIncidentCount; i++) {
+    if (revokedIncidents[i].activeIncident && revokedIncidents[i].lastAlertEpoch > bootNow) {
+      // Gateway rebooted while incident active: anchor post-reboot cooldown cleanly
+      revokedIncidents[i].lastAlertEpoch = bootNow;
+    }
+  }
+  return true;
+}
+
+void GwNodeRegistry::clearReappearedRevokedAlert() {
+  if (revokedAlertCount > 0) {
+    memset(&revokedAlertQueue[revokedAlertHead], 0, sizeof(GwRevokedAlertItem));
+    revokedAlertHead = (revokedAlertHead + 1) % GW_REVOKED_ALERT_QUEUE_CAP;
+    revokedAlertCount--;
+  }
+}
+
+bool GwNodeRegistry::setReappearedRevokedAlert(const uint8_t mac[6],
                                                const char *prevLogicalId,
                                                uint16_t prevPoleId) {
-  reappearedAlertPending = true;
-  snprintf(reappearedAlertBuf, sizeof(reappearedAlertBuf),
+  if (!mac) return false;
+  uint32_t nowEpoch = millis() / 1000UL;
+
+  // Search for an active incident for this MAC
+  int foundIdx = -1;
+  for (uint8_t i = 0; i < revokedIncidentCount; i++) {
+    if (memcmp(revokedIncidents[i].mac, mac, 6) == 0) {
+      foundIdx = (int)i;
+      break;
+    }
+  }
+
+  bool emitAlert = false;
+  uint32_t totalOcc = 1;
+
+  if (foundIdx >= 0) {
+    // Incident already active: update diagnostic counters and timestamps
+    revokedIncidents[foundIdx].lastSeenEpoch = nowEpoch;
+    revokedIncidents[foundIdx].occurrences++;
+    totalOcc = revokedIncidents[foundIdx].occurrences;
+    if (prevPoleId != 0) revokedIncidents[foundIdx].poleId = prevPoleId;
+
+    // Check rearm window: allow a new alert only after 3600 seconds of ongoing incident
+    if (nowEpoch >= revokedIncidents[foundIdx].lastAlertEpoch + 3600UL) {
+      revokedIncidents[foundIdx].lastAlertEpoch = nowEpoch;
+      emitAlert = true;
+    }
+  } else {
+    // New incident!
+    if (revokedIncidentCount < GW_MAX_REVOKED_INCIDENTS) {
+      foundIdx = revokedIncidentCount++;
+    } else {
+      // Evict oldest seen incident
+      foundIdx = 0;
+      for (uint8_t i = 1; i < revokedIncidentCount; i++) {
+        if (revokedIncidents[i].lastSeenEpoch < revokedIncidents[foundIdx].lastSeenEpoch) {
+          foundIdx = (int)i;
+        }
+      }
+    }
+
+    memcpy(revokedIncidents[foundIdx].mac, mac, 6);
+    revokedIncidents[foundIdx].poleId = prevPoleId;
+    revokedIncidents[foundIdx].firstSeenEpoch = nowEpoch;
+    revokedIncidents[foundIdx].lastSeenEpoch = nowEpoch;
+    revokedIncidents[foundIdx].lastAlertEpoch = nowEpoch;
+    revokedIncidents[foundIdx].occurrences = 1;
+    revokedIncidents[foundIdx].activeIncident = true;
+    emitAlert = true;
+  }
+
+  saveRevokedIncidents();
+
+  if (!emitAlert) {
+    return false;
+  }
+
+  // Enqueue without overwriting unread alerts for OTHER MACs
+  int queueSlot = -1;
+  for (uint8_t k = 0; k < revokedAlertCount; k++) {
+    uint8_t idx = (revokedAlertHead + k) % GW_REVOKED_ALERT_QUEUE_CAP;
+    if (memcmp(revokedAlertQueue[idx].mac, mac, 6) == 0) {
+      queueSlot = (int)idx;
+      break;
+    }
+  }
+  if (queueSlot < 0) {
+    if (revokedAlertCount < GW_REVOKED_ALERT_QUEUE_CAP) {
+      queueSlot = (int)revokedAlertTail;
+      revokedAlertTail = (revokedAlertTail + 1) % GW_REVOKED_ALERT_QUEUE_CAP;
+      revokedAlertCount++;
+    } else {
+      // Preserve unread queued alerts for distinct MACs
+      return false;
+    }
+  }
+
+  GwRevokedAlertItem &item = revokedAlertQueue[queueSlot];
+  memcpy(item.mac, mac, 6);
+  item.poleId = prevPoleId;
+  item.occurrences = totalOcc;
+  snprintf(item.text, sizeof(item.text),
            "🚨 *REVOKED DEVICE REAPPEARED*\n"
-           "MAC: `%02X:%02X:%02X:%02X:%02X:%02X`\n"
-           "Previous ID: %s (0x%04X)\n"
-           "Status: PERMANENTLY REVOKED (Relays locked OFF)\n"
-           "Action: Device rejected from network.\n"
-           "To re-authorize: /restore_%02X%02X%02X%02X%02X%02X",
+           "• MAC: `%02X:%02X:%02X:%02X:%02X:%02X`\n"
+           "• Previous ID: %s (0x%04X)\n"
+           "• Status: PERMANENTLY REVOKED (Relays locked OFF)\n"
+           "• Total Occurrences: %u\n"
+           "• Action: Device rejected from network.\n"
+           "• To re-authorize: /restore_%02X%02X%02X%02X%02X%02X",
            mac[0], mac[1], mac[2], mac[3], mac[4], mac[5],
-           prevLogicalId ? prevLogicalId : "UNKNOWN", prevPoleId, mac[0],
-           mac[1], mac[2], mac[3], mac[4], mac[5]);
+           prevLogicalId ? prevLogicalId : "UNKNOWN", prevPoleId,
+           (unsigned)totalOcc,
+           mac[0], mac[1], mac[2], mac[3], mac[4], mac[5]);
+  return true;
+}
+
+void GwNodeRegistry::resetRevokedIncidentDeduplication(const uint8_t mac[6]) {
+  if (!mac) {
+    memset(revokedIncidents, 0, sizeof(revokedIncidents));
+    revokedIncidentCount = 0;
+    memset(revokedAlertQueue, 0, sizeof(revokedAlertQueue));
+    revokedAlertHead = 0;
+    revokedAlertTail = 0;
+    revokedAlertCount = 0;
+    saveRevokedIncidents();
+    return;
+  }
+  for (uint8_t i = 0; i < revokedIncidentCount; i++) {
+    if (memcmp(revokedIncidents[i].mac, mac, 6) == 0) {
+      for (uint8_t j = i; j < revokedIncidentCount - 1; j++) {
+        revokedIncidents[j] = revokedIncidents[j + 1];
+      }
+      revokedIncidentCount--;
+      break;
+    }
+  }
+  saveRevokedIncidents();
+}
+
+uint32_t GwNodeRegistry::getRevokedIncidentOccurrences(const uint8_t mac[6]) const {
+  if (!mac) return 0;
+  for (uint8_t i = 0; i < revokedIncidentCount; i++) {
+    if (memcmp(revokedIncidents[i].mac, mac, 6) == 0) {
+      return revokedIncidents[i].occurrences;
+    }
+  }
+  return 0;
 }
 
 RegisteredPole *GwNodeRegistry::findPoleById(uint16_t poleId) {
   for (uint8_t i = 0; i < activeCount; i++) {
     if (poles[i].poleId == poleId &&
         (poles[i].status == POLE_STATUS_ACTIVE || poles[i].status == POLE_STATUS_PENDING_ACK)) {
+      return &poles[i];
+    }
+  }
+  return NULL;
+}
+
+RegisteredPole *GwNodeRegistry::findPoleByIdIncludingRevoked(uint16_t poleId) {
+  for (uint8_t i = 0; i < activeCount; i++) {
+    if (poles[i].poleId == poleId &&
+        (poles[i].status == POLE_STATUS_ACTIVE ||
+         poles[i].status == POLE_STATUS_PENDING_ACK ||
+         poles[i].status == POLE_STATUS_REVOKED)) {
       return &poles[i];
     }
   }
@@ -180,97 +406,286 @@ int GwNodeRegistry::findPendingIndex(const uint8_t mac[6]) const {
   return -1;
 }
 
+bool GwNodeRegistry::isPoleIdAvailableForAssignment(uint16_t poleId) const {
+  if (!mscbIsValidAssignedPoleId(poleId)) return false;
+  for (uint8_t i = 0; i < activeCount; i++) {
+    if (poles[i].poleId == poleId) return false;
+  }
+  return true;
+}
+
 uint16_t GwNodeRegistry::allocateNextPoleId() {
   for (uint16_t candidate = GW_POLE_ID_START;
        candidate < (GW_POLE_ID_START + GW_MAX_MANAGED_POLES); candidate++) {
-    bool inUse = false;
-    for (uint8_t i = 0; i < activeCount; i++) {
-      if (poles[i].poleId == candidate) {
-        inUse = true;
-        break;
-      }
-    }
-    if (!inUse) {
+    if (isPoleIdAvailableForAssignment(candidate)) {
       return candidate;
     }
   }
   return 0xFFFF; // Capacity full
 }
 
+bool GwNodeRegistry::isRestoreIdPolicyReuse(const uint8_t mac[6], uint16_t &outFormerId) const {
+  outFormerId = 0;
+  if (!mac) return false;
+  char macHex[13];
+  snprintf(macHex, sizeof(macHex), "%02X%02X%02X%02X%02X%02X",
+           mac[0], mac[1], mac[2], mac[3], mac[4], mac[5]);
+  for (int i = (int)revokedCount - 1; i >= 0; i--) {
+    if (strncmp(revoked[i].hwId, macHex, 12) == 0 &&
+        revoked[i].deliveryStatus == REVOKE_STATUS_UNREVOKED &&
+        revoked[i].restoreIdentityPolicy == RESTORE_POLICY_REUSE_FORMER_ID &&
+        mscbIsValidAssignedPoleId(revoked[i].formerPoleId)) {
+      outFormerId = revoked[i].formerPoleId;
+      return true;
+    }
+  }
+  return false;
+}
+
 uint8_t GwNodeRegistry::handleJoinRequest(const PktRegisterRequestPayload &req,
                                           int16_t rssi, int8_t snr,
                                           PktRegisterResponsePayload &outResp) {
+  memset(&outResp, 0, sizeof(outResp));
   memcpy(outResp.macAddress, req.macAddress, 6);
   outResp.assignedPoleId = 0x0000;
   outResp.assignedParent = MSCB_GATEWAY_NODE_ID;
   outResp.heartbeatIntervalSec = 30;
-  outResp.networkKeyEpoch = 1;
+  outResp.networkKeyEpoch = cmdSecurity.getActiveKeyEpoch() ? cmdSecurity.getActiveKeyEpoch() : 1;
+  outResp.sessionToken = req.sessionToken;
+  outResp.nonce = req.nonce;
 
-  // 1. Check Permanent Revocation Blacklist
+  auto recordJoinRejection = [&](const char* rsn) {
+    memcpy(lastRejectedMac, req.macAddress, 6);
+    lastRejectedTimestamp = millis() / 1000UL;
+    strncpy(lastRejectedReason, rsn ? rsn : "UNKNOWN", sizeof(lastRejectedReason) - 1);
+    lastRejectedReason[sizeof(lastRejectedReason) - 1] = '\0';
+  };
+
+  // 0. Reject invalid MAC addresses (all-zero / all-FF)
+  if (!mscbIsValidMac(req.macAddress, false)) {
+    recordJoinRejection("INVALID_MAC");
+    outResp.status = REG_RESP_REJECTED_UNAUTHORIZED;
+    return REG_RESP_REJECTED_UNAUTHORIZED;
+  }
+
+  // 1. Fail-Closed when Gateway cryptographic key is unprovisioned!
+  if (!cmdSecurity.isKeyProvisioned()) {
+    recordJoinRejection("NO_PROVISIONED_KEY");
+    Serial.println(F("[SECURITY] ❌ Rejected JOIN_REQ: Gateway key unprovisioned (fail-closed)"));
+    outResp.status = REG_RESP_REJECTED_UNAUTHORIZED;
+    return REG_RESP_REJECTED_UNAUTHORIZED;
+  }
+
+  // 2. Enforce Fail-Closed Cryptographic Request Authentication
+  if (req.sessionToken == 0 || req.nonce == 0 || !cmdSecurity.verifyRegisterRequestAuth(req)) {
+    recordJoinRejection("HMAC_OR_NONCE_INVALID");
+    Serial.println(F("[SECURITY] ❌ Rejected unauthenticated JOIN_REQ (invalid session/nonce/authTag)"));
+    outResp.status = REG_RESP_REJECTED_UNAUTHORIZED;
+    if (outResp.sessionToken != 0 && outResp.nonce != 0) {
+      cmdSecurity.computeRegisterResponseAuth(outResp, outResp.authTag);
+    }
+    return REG_RESP_REJECTED_UNAUTHORIZED;
+  }
+
+  // 3. Check Permanent Revocation Blacklist AFTER key check (or always fail closed)
   if (isMacRevoked(req.macAddress)) {
+    recordJoinRejection("REVOKED_BLACKLISTED");
     const PermanentRevocationRecord *rev = findRevokedByMac(req.macAddress);
     setReappearedRevokedAlert(req.macAddress, rev ? rev->logicalId : "UNKNOWN",
-                              0);
+                              rev ? rev->formerPoleId : 0);
     Serial.printf("[SECURITY] 🚨 Blocked JOIN_REQ from Revoked Pole MAC "
                   "%02X:%02X:%02X:%02X:%02X:%02X\n",
                   req.macAddress[0], req.macAddress[1], req.macAddress[2],
                   req.macAddress[3], req.macAddress[4], req.macAddress[5]);
     outResp.status = REG_RESP_REJECTED_REVOKED;
+    cmdSecurity.computeRegisterResponseAuth(outResp, outResp.authTag);
     return REG_RESP_REJECTED_REVOKED;
   }
 
-  // 2. Check if already actively registered (e.g. node rebooted)
+  // 4. Check if already actively registered or waiting handshake (e.g. node rebooted or retrying response)
   RegisteredPole *existing = findPoleByMac(req.macAddress);
   if (existing) {
     existing->sessionToken = req.sessionToken;
+    existing->lastReqNonce = req.nonce;
     existing->firmwareVersion = req.firmwareVersion;
     existing->lastRssi = rssi;
     existing->lastSnr = snr;
     existing->lastSeenTimestamp = millis() / 1000;
+    saveRegistry();
 
     outResp.status = REG_RESP_APPROVED;
     outResp.assignedPoleId = existing->poleId;
     outResp.assignedParent = existing->primaryParent ? existing->primaryParent
                                                      : MSCB_GATEWAY_NODE_ID;
+    cmdSecurity.computeRegisterResponseAuth(outResp, outResp.authTag);
     return REG_RESP_APPROVED;
   }
 
-  // 3. Enforce 50-Pole Capacity Limit
+  // 5. Enforce 50-Pole Capacity Limit
   if (activeCount >= GW_MAX_MANAGED_POLES) {
+    recordJoinRejection("CAPACITY_FULL");
     outResp.status = REG_RESP_REJECTED_CAPACITY;
+    cmdSecurity.computeRegisterResponseAuth(outResp, outResp.authTag);
     return REG_RESP_REJECTED_CAPACITY;
   }
 
-  // 4. Check / Enqueue in Pending Queue
+  // 6. Check / Enqueue in Pending Queue (never duplicate same MAC, preserve firstSeenTimestamp!)
+  uint32_t nowSec = millis() / 1000;
   int pendingIdx = findPendingIndex(req.macAddress);
   if (pendingIdx >= 0) {
-    // Update existing pending record
     pending[pendingIdx].requestedParent = req.candidateParent1;
     pending[pendingIdx].firmwareVersion = req.firmwareVersion;
     pending[pendingIdx].sessionToken = req.sessionToken;
+    pending[pendingIdx].lastReqNonce = req.nonce;
     pending[pendingIdx].rssi = rssi;
     pending[pendingIdx].snr = snr;
-    pending[pendingIdx].requestTimestamp = millis() / 1000;
+    if (pending[pendingIdx].firstSeenTimestamp == 0) {
+      pending[pendingIdx].firstSeenTimestamp = nowSec;
+    }
+    pending[pendingIdx].requestTimestamp = nowSec;
+    pending[pendingIdx].requestCount++;
+    saveRegistry();
   } else if (pendingCount < GW_MAX_PENDING_REGISTRATIONS) {
-    // Add new pending record
     PendingRegistration &p = pending[pendingCount++];
+    memset(&p, 0, sizeof(PendingRegistration));
     memcpy(p.mac, req.macAddress, 6);
     p.requestedParent = req.candidateParent1;
     p.firmwareVersion = req.firmwareVersion;
     p.sessionToken = req.sessionToken;
+    p.lastReqNonce = req.nonce;
+    p.firstHopAddress = MSCB_GATEWAY_NODE_ID;
     p.rssi = rssi;
     p.snr = snr;
-    p.requestTimestamp = millis() / 1000;
+    p.firstSeenTimestamp = nowSec;
+    p.requestTimestamp = nowSec;
+    p.requestCount = 1;
     p.notifiedAdmin = false;
-    saveRegistry(); // Persist pending queue across reboots
+    saveRegistry();
   } else {
-    // Pending queue is full: return capacity rejection
+    recordJoinRejection("PENDING_QUEUE_FULL");
     outResp.status = REG_RESP_REJECTED_CAPACITY;
+    cmdSecurity.computeRegisterResponseAuth(outResp, outResp.authTag);
     return REG_RESP_REJECTED_CAPACITY;
   }
 
   outResp.status = REG_RESP_PENDING_APPROVAL;
+  cmdSecurity.computeRegisterResponseAuth(outResp, outResp.authTag);
   return REG_RESP_PENDING_APPROVAL;
+}
+
+bool GwNodeRegistry::hasPendingRegistrationAlert() const {
+  for (uint8_t i = 0; i < pendingCount; i++) {
+    if (!pending[i].notifiedAdmin) {
+      return true;
+    }
+  }
+  return false;
+}
+
+const char* GwNodeRegistry::getNextPendingRegistrationAlertText(int &outPendingIndex) {
+  outPendingIndex = -1;
+  for (uint8_t i = 0; i < pendingCount; i++) {
+    if (!pending[i].notifiedAdmin) {
+      outPendingIndex = (int)i;
+      static char buf[420];
+      snprintf(buf, sizeof(buf),
+               "🆕 *NEW POLE REGISTRATION REQUEST*\n"
+               "• MAC: `%02X:%02X:%02X:%02X:%02X:%02X`\n"
+               "• Firmware: v%u.%u\n"
+               "• Signal: RSSI %d dBm | SNR %d dB\n"
+               "• Requested Parent: 0x%04X\n"
+               "• First Seen: %lu s | Last Req: %lu s (#%u)\n"
+               "• State: PENDING_APPROVAL\n\n"
+               "ℹ️ _Open Registrations menu or use `/pending` to configure and approve._",
+               pending[i].mac[0], pending[i].mac[1], pending[i].mac[2],
+               pending[i].mac[3], pending[i].mac[4], pending[i].mac[5],
+               pending[i].firmwareVersion / 10, pending[i].firmwareVersion % 10,
+               pending[i].rssi, pending[i].snr,
+               pending[i].requestedParent,
+               (unsigned long)pending[i].firstSeenTimestamp,
+               (unsigned long)pending[i].requestTimestamp,
+               (unsigned)pending[i].requestCount);
+      return buf;
+    }
+  }
+  return "";
+}
+
+void GwNodeRegistry::markPendingRegistrationNotified(int pendingIndex) {
+  if (pendingIndex >= 0 && pendingIndex < pendingCount) {
+    pending[pendingIndex].notifiedAdmin = true;
+    saveRegistry();
+  }
+}
+
+void GwNodeRegistry::setPendingSourceRoute(const uint8_t mac[6], uint32_t reqNonce, uint16_t firstHop, uint16_t srcAddr) {
+  if (!mac) return;
+  int pIdx = findPendingIndex(mac);
+  if (pIdx >= 0) {
+    pending[pIdx].lastReqNonce = reqNonce;
+    pending[pIdx].firstHopAddress = firstHop;
+    pending[pIdx].lastSrcAddress = srcAddr;
+    saveRegistry();
+  }
+  RegisteredPole* rp = findPoleByMac(mac);
+  if (rp) {
+    rp->lastReqNonce = reqNonce;
+    rp->firstHopAddress = firstHop;
+  }
+}
+
+void GwNodeRegistry::recordRegResponseAttempt(const uint8_t mac[6], bool txSuccess) {
+  RegisteredPole* rp = findPoleByMac(mac);
+  if (!rp) return;
+  rp->regResponseAttempts++;
+  rp->lastRegResponseMs = millis();
+  if (rp->status == POLE_STATUS_PENDING_ACK) {
+    rp->regDeliveryState = txSuccess ? 1 : 2;
+  }
+}
+
+bool GwNodeRegistry::hasHandshakeConfirmAlert() const {
+  for (uint8_t i = 0; i < activeCount; i++) {
+    if (poles[i].status == POLE_STATUS_ACTIVE &&
+        poles[i].regDeliveryState == 3 &&
+        !poles[i].handshakeNotifiedAdmin) {
+      return true;
+    }
+  }
+  return false;
+}
+
+const char* GwNodeRegistry::getNextHandshakeConfirmAlertText(int &outPoleIndex) {
+  outPoleIndex = -1;
+  for (uint8_t i = 0; i < activeCount; i++) {
+    if (poles[i].status == POLE_STATUS_ACTIVE &&
+        poles[i].regDeliveryState == 3 &&
+        !poles[i].handshakeNotifiedAdmin) {
+      outPoleIndex = (int)i;
+      static char buf[384];
+      snprintf(buf, sizeof(buf),
+               "✅ *POLE REGISTRATION CONFIRMED ACTIVE*\n"
+               "• Pole: *%s* (`POLE-%04d` / `0x%04X`)\n"
+               "• MAC: `%02X:%02X:%02X:%02X:%02X:%02X`\n"
+               "• Location: %s\n"
+               "• Parent: `0x%04X` (Rank %u)\n"
+               "• Status: First authenticated heartbeat received.",
+               poles[i].displayName, poles[i].poleId, poles[i].poleId,
+               poles[i].mac[0], poles[i].mac[1], poles[i].mac[2],
+               poles[i].mac[3], poles[i].mac[4], poles[i].mac[5],
+               poles[i].location,
+               poles[i].primaryParent, poles[i].rank);
+      return buf;
+    }
+  }
+  return "";
+}
+
+void GwNodeRegistry::markHandshakeConfirmNotified(int poleIndex) {
+  if (poleIndex >= 0 && poleIndex < activeCount) {
+    poles[poleIndex].handshakeNotifiedAdmin = true;
+    saveRegistry();
+  }
 }
 
 bool GwNodeRegistry::approvePending(const uint8_t mac[6],
@@ -283,13 +698,16 @@ bool GwNodeRegistry::approvePending(const uint8_t mac[6],
   if (activeCount >= GW_MAX_MANAGED_POLES)
     return false;
 
+  // Copy ALL pending data BEFORE mutating pending[] or poles[]
+  PendingRegistration pendingCopy = pending[pIdx];
+
   // Determine Display Name and Location (Wizard draft or argument)
   const char *nameToUse = (displayName && strlen(displayName) > 0)
                               ? displayName
-                              : pending[pIdx].draftDisplayName;
+                              : pendingCopy.draftDisplayName;
   const char *locToUse = (location && strlen(location) > 0)
                              ? location
-                             : pending[pIdx].draftLocation;
+                             : pendingCopy.draftLocation;
 
   // Enforce mandatory non-empty Display Name and Installation Location!
   if (!nameToUse || strlen(nameToUse) == 0 || !locToUse ||
@@ -299,9 +717,24 @@ bool GwNodeRegistry::approvePending(const uint8_t mac[6],
     return false;
   }
 
-  uint16_t newId = allocateNextPoleId();
+  uint16_t reusedId = 0;
+  uint16_t newId = 0xFFFF;
+  if (isRestoreIdPolicyReuse(pendingCopy.mac, reusedId) &&
+      isPoleIdAvailableForAssignment(reusedId)) {
+    newId = reusedId;
+  } else {
+    newId = allocateNextPoleId();
+  }
   if (newId == 0xFFFF)
     return false;
+
+  // Mark any previous detached history for this MAC as re-added
+  for (uint8_t d = 0; d < detachedCount; d++) {
+    if (memcmp(detachedHistory[d].mac, pendingCopy.mac, 6) == 0 && !detachedHistory[d].reAdded) {
+      detachedHistory[d].reAdded = true;
+      saveDetachedHistory();
+    }
+  }
 
   // Staged backup for rollback
   RegisteredPole polesBackup[GW_MAX_MANAGED_POLES];
@@ -313,28 +746,28 @@ bool GwNodeRegistry::approvePending(const uint8_t mac[6],
 
   RegisteredPole &newPole = poles[activeCount++];
   memset(&newPole, 0, sizeof(RegisteredPole));
-  memcpy(newPole.mac, mac, 6);
+  memcpy(newPole.mac, pendingCopy.mac, 6);
   newPole.poleId = newId;
   snprintf(newPole.stringId, sizeof(newPole.stringId), "POLE_%02d", newId);
   strncpy(newPole.displayName, nameToUse, sizeof(newPole.displayName) - 1);
   strncpy(newPole.location, locToUse, sizeof(newPole.location) - 1);
-  if (strlen(pending[pIdx].draftArea) > 0) {
-    strncpy(newPole.area, pending[pIdx].draftArea, sizeof(newPole.area) - 1);
+  if (strlen(pendingCopy.draftArea) > 0) {
+    strncpy(newPole.area, pendingCopy.draftArea, sizeof(newPole.area) - 1);
   }
-  if (strlen(pending[pIdx].draftLandmark) > 0) {
-    strncpy(newPole.landmark, pending[pIdx].draftLandmark,
+  if (strlen(pendingCopy.draftLandmark) > 0) {
+    strncpy(newPole.landmark, pendingCopy.draftLandmark,
             sizeof(newPole.landmark) - 1);
   }
-  newPole.latitude = pending[pIdx].draftLatitude;
-  newPole.longitude = pending[pIdx].draftLongitude;
-  newPole.hasGps = pending[pIdx].draftHasGps;
+  newPole.latitude = pendingCopy.draftLatitude;
+  newPole.longitude = pendingCopy.draftLongitude;
+  newPole.hasGps = pendingCopy.draftHasGps;
   strncpy(newPole.adminId, adminId ? adminId : "TELEGRAM_ADMIN",
           sizeof(newPole.adminId) - 1);
 
   // Initialize Feeder Names
   for (uint8_t f = 0; f < 6; f++) {
-    if (strlen(pending[pIdx].draftFeederNames[f]) > 0) {
-      strncpy(newPole.feederNames[f], pending[pIdx].draftFeederNames[f],
+    if (strlen(pendingCopy.draftFeederNames[f]) > 0) {
+      strncpy(newPole.feederNames[f], pendingCopy.draftFeederNames[f],
               sizeof(newPole.feederNames[f]) - 1);
     } else {
       snprintf(newPole.feederNames[f], sizeof(newPole.feederNames[f]),
@@ -343,17 +776,33 @@ bool GwNodeRegistry::approvePending(const uint8_t mac[6],
   }
 
   newPole.status = POLE_STATUS_PENDING_ACK; // Handshake pending until confirmed over mesh
-  newPole.firmwareVersion = pending[pIdx].firmwareVersion;
-  newPole.primaryParent = pending[pIdx].requestedParent
-                              ? pending[pIdx].requestedParent
-                              : MSCB_GATEWAY_NODE_ID;
+  newPole.firmwareVersion = pendingCopy.firmwareVersion;
+  uint16_t priParent = (pendingCopy.requestedParent != 0 &&
+                        pendingCopy.requestedParent < MSCB_EPHEMERAL_JOIN_MIN &&
+                        pendingCopy.requestedParent != newId)
+                           ? pendingCopy.requestedParent
+                           : MSCB_GATEWAY_NODE_ID;
+  newPole.primaryParent = priParent;
   newPole.backupParent = MSCB_GATEWAY_NODE_ID;
-  newPole.rank = 1;
-  newPole.sessionToken = pending[pIdx].sessionToken;
+  if (priParent == MSCB_GATEWAY_NODE_ID) {
+    newPole.rank = 1;
+  } else {
+    RegisteredPole* par = findPoleById(priParent);
+    newPole.rank = (par && par->rank > 0 && par->rank < 254) ? (uint8_t)(par->rank + 1) : 2;
+  }
+  newPole.sessionToken = pendingCopy.sessionToken;
+  newPole.lastReqNonce = pendingCopy.lastReqNonce;
+  newPole.firstHopAddress = pendingCopy.firstHopAddress ? pendingCopy.firstHopAddress : MSCB_GATEWAY_NODE_ID;
+  newPole.regResponseAttempts = 0;
+  newPole.lastRegResponseMs = 0;
+  newPole.regDeliveryState = 0;
+  newPole.handshakeNotifiedAdmin = false;
+  newPole.lastHeartbeatSeq = 0;
+  newPole.lastUptimeSec = 0;
   newPole.registeredTimestamp = millis() / 1000;
   newPole.lastSeenTimestamp = newPole.registeredTimestamp;
-  newPole.lastRssi = pending[pIdx].rssi;
-  newPole.lastSnr = pending[pIdx].snr;
+  newPole.lastRssi = pendingCopy.rssi;
+  newPole.lastSnr = pendingCopy.snr;
   newPole.feederStateMask = 0;
   newPole.auxFeedbackMask = 0;
   newPole.mcbStatusMask = 0;
@@ -484,6 +933,16 @@ bool GwNodeRegistry::setPendingWizardAreaLandmark(const uint8_t mac[6],
   return saveRegistry();
 }
 
+bool GwNodeRegistry::setPendingWizardGps(const uint8_t mac[6], float lat, float lon) {
+  int idx = findPendingIndex(mac);
+  if (idx < 0)
+    return false;
+  pending[idx].draftLatitude = lat;
+  pending[idx].draftLongitude = lon;
+  pending[idx].draftHasGps = true;
+  return saveRegistry();
+}
+
 bool GwNodeRegistry::setPendingWizardFeederName(const uint8_t mac[6],
                                                 uint8_t feederId,
                                                 const char *name) {
@@ -512,6 +971,204 @@ bool GwNodeRegistry::rejectPending(const uint8_t mac[6]) {
   return true;
 }
 
+#if !defined(ARDUINO)
+struct SimDetachedStore {
+  bool initialized;
+  uint32_t magic;
+  uint8_t count;
+  DetachedPoleHistory items[GwNodeRegistry::GW_MAX_DETACHED_POLES];
+  uint32_t crc;
+};
+static SimDetachedStore s_simDetached = {false, 0, 0, {}, 0};
+#endif
+
+bool GwNodeRegistry::saveDetachedHistory() {
+  uint32_t crc = (detachedCount > 0)
+                     ? mscbStorageCrc32((const uint8_t*)detachedHistory,
+                                         detachedCount * sizeof(DetachedPoleHistory))
+                     : 0xFFFFFFFFUL;
+#if !defined(ARDUINO)
+  s_simDetached.initialized = true;
+  s_simDetached.magic = MSCB_SLOT_MAGIC;
+  s_simDetached.count = detachedCount;
+  memcpy(s_simDetached.items, detachedHistory, sizeof(detachedHistory));
+  s_simDetached.crc = crc;
+  return true;
+#else
+  Preferences pDet;
+  if (!pDet.begin("mscb_detached", false)) return false;
+  pDet.putUInt("magic", MSCB_SLOT_MAGIC);
+  pDet.putUChar("cnt", detachedCount);
+  bool ok = true;
+  if (detachedCount > 0) {
+    size_t sz = detachedCount * sizeof(DetachedPoleHistory);
+    ok = (pDet.putBytes("items", detachedHistory, sz) == sz);
+  }
+  pDet.putUInt("crc", crc);
+  pDet.end();
+  return ok;
+#endif
+}
+
+bool GwNodeRegistry::loadDetachedHistory() {
+  memset(detachedHistory, 0, sizeof(detachedHistory));
+  detachedCount = 0;
+#if !defined(ARDUINO)
+  if (!s_simDetached.initialized || s_simDetached.magic != MSCB_SLOT_MAGIC ||
+      s_simDetached.count > GW_MAX_DETACHED_POLES) {
+    return false;
+  }
+  if (s_simDetached.count > 0) {
+    uint32_t expected = mscbStorageCrc32((const uint8_t*)s_simDetached.items,
+                                          s_simDetached.count * sizeof(DetachedPoleHistory));
+    if (expected != s_simDetached.crc) return false;
+    detachedCount = s_simDetached.count;
+    memcpy(detachedHistory, s_simDetached.items, sizeof(detachedHistory));
+  }
+  return true;
+#else
+  Preferences pDet;
+  if (!pDet.begin("mscb_detached", true)) return false;
+  uint32_t magic = pDet.getUInt("magic", 0);
+  uint8_t cnt = pDet.getUChar("cnt", 0);
+  uint32_t storedCrc = pDet.getUInt("crc", 0);
+  DetachedPoleHistory temp[GW_MAX_DETACHED_POLES];
+  memset(temp, 0, sizeof(temp));
+  bool ok = (magic == MSCB_SLOT_MAGIC && cnt <= GW_MAX_DETACHED_POLES);
+  if (ok && cnt > 0) {
+    size_t sz = cnt * sizeof(DetachedPoleHistory);
+    ok = (pDet.getBytes("items", temp, sz) == sz);
+    if (ok) {
+      ok = (mscbStorageCrc32((const uint8_t*)temp, sz) == storedCrc);
+    }
+  }
+  pDet.end();
+  if (!ok) return false;
+  detachedCount = cnt;
+  memcpy(detachedHistory, temp, sizeof(temp));
+  return true;
+#endif
+}
+
+const DetachedPoleHistory* GwNodeRegistry::getDetachedByIndex(uint8_t idx) const {
+  if (idx >= detachedCount) return nullptr;
+  return &detachedHistory[idx];
+}
+
+const DetachedPoleHistory* GwNodeRegistry::findDetachedByMac(const uint8_t mac[6]) const {
+  if (!mac) return nullptr;
+  for (int i = (int)detachedCount - 1; i >= 0; i--) {
+    if (memcmp(detachedHistory[i].mac, mac, 6) == 0) {
+      return &detachedHistory[i];
+    }
+  }
+  return nullptr;
+}
+
+PoleDeleteResult GwNodeRegistry::removePoleTemporarily(uint16_t poleId, const char* adminId,
+                                                       const char* reason,
+                                                       uint16_t* outFormerFirstHop,
+                                                       uint16_t* outFormerParent,
+                                                       uint8_t outFormerMac[6]) {
+  int targetIdx = -1;
+  for (uint8_t i = 0; i < activeCount; i++) {
+    if (poles[i].poleId == poleId &&
+        (poles[i].status == POLE_STATUS_ACTIVE ||
+         poles[i].status == POLE_STATUS_PENDING_ACK)) {
+      targetIdx = (int)i;
+      break;
+    }
+  }
+  if (targetIdx < 0) return DELETE_ERR_POLE_NOT_FOUND;
+
+  RegisteredPole removedCopy = poles[targetIdx];
+  if (outFormerFirstHop) *outFormerFirstHop = removedCopy.firstHopAddress;
+  if (outFormerParent) *outFormerParent = removedCopy.primaryParent;
+  if (outFormerMac) memcpy(outFormerMac, removedCopy.mac, 6);
+
+  int slot = -1;
+  for (uint8_t i = 0; i < detachedCount; i++) {
+    if (memcmp(detachedHistory[i].mac, removedCopy.mac, 6) == 0) {
+      slot = (int)i;
+      break;
+    }
+  }
+  if (slot < 0) {
+    if (detachedCount < GW_MAX_DETACHED_POLES) {
+      slot = (int)detachedCount++;
+    } else {
+      for (uint8_t i = 0; i + 1 < detachedCount; i++) {
+        detachedHistory[i] = detachedHistory[i + 1];
+      }
+      slot = (int)(detachedCount - 1);
+    }
+  }
+  DetachedPoleHistory &d = detachedHistory[slot];
+  memset(&d, 0, sizeof(d));
+  memcpy(d.mac, removedCopy.mac, 6);
+  d.formerPoleId = removedCopy.poleId;
+  strncpy(d.formerStringId, removedCopy.stringId, sizeof(d.formerStringId) - 1);
+  strncpy(d.displayName, removedCopy.displayName, sizeof(d.displayName) - 1);
+  strncpy(d.location, removedCopy.location, sizeof(d.location) - 1);
+  strncpy(d.area, removedCopy.area, sizeof(d.area) - 1);
+  strncpy(d.landmark, removedCopy.landmark, sizeof(d.landmark) - 1);
+  d.latitude = removedCopy.latitude;
+  d.longitude = removedCopy.longitude;
+  d.hasGps = removedCopy.hasGps;
+  memcpy(d.feederNames, removedCopy.feederNames, sizeof(d.feederNames));
+  strncpy(d.removedBy, adminId ? adminId : "TELEGRAM_ADMIN", sizeof(d.removedBy) - 1);
+  strncpy(d.reason, reason ? reason : "ADMIN_TEMP_REMOVE", sizeof(d.reason) - 1);
+  d.removedTimestamp = millis() / 1000UL;
+  d.detachStatus = DETACH_DELIVERY_PENDING;
+  d.sessionToken = removedCopy.sessionToken;
+  d.reAdded = false;
+
+  RegisteredPole polesBackup[GW_MAX_MANAGED_POLES];
+  uint8_t activeCountBackup = activeCount;
+  memcpy(polesBackup, poles, sizeof(poles));
+
+  for (uint8_t i = 0; i < activeCount; i++) {
+    if (i == (uint8_t)targetIdx) continue;
+    if (poles[i].primaryParent == poleId) {
+      poles[i].primaryParent = (removedCopy.primaryParent != 0 && removedCopy.primaryParent != poleId)
+                                   ? removedCopy.primaryParent
+                                   : MSCB_GATEWAY_NODE_ID;
+      poles[i].rank = (poles[i].primaryParent == MSCB_GATEWAY_NODE_ID) ? 1 : poles[i].rank;
+    }
+    if (poles[i].backupParent == poleId) {
+      poles[i].backupParent = MSCB_GATEWAY_NODE_ID;
+    }
+  }
+
+  for (uint8_t i = (uint8_t)targetIdx; i + 1 < activeCount; i++) {
+    poles[i] = poles[i + 1];
+  }
+  activeCount--;
+  memset(&poles[activeCount], 0, sizeof(RegisteredPole));
+
+  if (!saveRegistry()) {
+    memcpy(poles, polesBackup, sizeof(poles));
+    activeCount = activeCountBackup;
+    return DELETE_ERR_REGISTRY_SAVE_FAILED;
+  }
+  saveDetachedHistory();
+
+  Serial.printf("[REGISTRY] 🔄 Pole 0x%04X temporarily detached (NOT blacklisted). Re-enrolment permitted.\n", poleId);
+  return DELETE_SUCCESS;
+}
+
+void GwNodeRegistry::confirmDetachDelivery(const uint8_t mac[6], uint16_t poleId) {
+  bool changed = false;
+  for (uint8_t i = 0; i < detachedCount; i++) {
+    if ((mac && memcmp(detachedHistory[i].mac, mac, 6) == 0) ||
+        (poleId != 0 && detachedHistory[i].formerPoleId == poleId)) {
+      detachedHistory[i].detachStatus = DETACH_DELIVERY_CONFIRMED;
+      changed = true;
+    }
+  }
+  if (changed) saveDetachedHistory();
+}
+
 PoleDeleteResult GwNodeRegistry::deleteAndRevokePoleEx(uint16_t poleId,
                                                        const char *adminId,
                                                        const char *reason) {
@@ -527,19 +1184,16 @@ PoleDeleteResult GwNodeRegistry::deleteAndRevokePoleEx(uint16_t poleId,
   if (targetIdx < 0)
     return DELETE_ERR_POLE_NOT_FOUND;
 
-  // Verify whether MAC is already revoked
   if (isMacRevoked(poles[targetIdx].mac)) {
     return DELETE_ERR_ALREADY_REVOKED;
   }
 
-  // Verify revocation capacity
   if (revokedCount >= MSCB_MAX_REVOCATION_RECORDS) {
     Serial.println(F(
         "[REGISTRY] ❌ Revocation list full! Rejecting pole deletion safely."));
     return DELETE_ERR_REVOCATION_FULL;
   }
 
-  // Backup state for rollback
   RegisteredPole polesBackup[GW_MAX_MANAGED_POLES];
   uint8_t activeCountBackup = activeCount;
   PermanentRevocationRecord revokedBackup[MSCB_MAX_REVOCATION_RECORDS];
@@ -550,8 +1204,8 @@ PoleDeleteResult GwNodeRegistry::deleteAndRevokePoleEx(uint16_t poleId,
   memcpy(revokedBackup, revoked, sizeof(revoked));
   memcpy(pendingBackup, pending, sizeof(pending));
 
-  // 1. Stage permanent revocation record with delivery pending
   PermanentRevocationRecord &r = revoked[revokedCount++];
+  memset(&r, 0, sizeof(PermanentRevocationRecord));
   char macHex[13];
   snprintf(macHex, sizeof(macHex), "%02X%02X%02X%02X%02X%02X",
            poles[targetIdx].mac[0], poles[targetIdx].mac[1],
@@ -570,16 +1224,18 @@ PoleDeleteResult GwNodeRegistry::deleteAndRevokePoleEx(uint16_t poleId,
   r.adminId[sizeof(r.adminId) - 1] = '\0';
   r.timestamp = millis() / 1000;
   r.deliveryStatus = REVOKE_DELIVERY_PENDING;
-  r.unrevokeAdmin[0] = '\0';
-  r.unrevokeReason[0] = '\0';
-  r.unrevokeTimestamp = 0;
+  r.formerPoleId = poleId;
+  r.restoreStatus = RESTORE_STATUS_NONE;
+  r.restoreIdentityPolicy = RESTORE_POLICY_ALLOCATE_NEW_ID;
+  r.restoreSessionToken = 0;
+  r.restoreChallengeNonce = 0;
+  r.restoreRequestedEpoch = 0;
+  r.restoreExpiryEpoch = 0;
+  r.revokeRetries = 0;
   r.crc32 = calculateRevocationCrc(r);
 
-  // 2. Mark pole status as REVOKED in registry (preserve route until delivery confirmed/acked)
   poles[targetIdx].status = POLE_STATUS_REVOKED;
 
-  // 3. Child Route Migration: If any pole had deleted pole as primary/backup
-  // parent, re-route to Gateway
   for (uint8_t i = 0; i < activeCount; i++) {
     if (poles[i].primaryParent == poleId) {
       poles[i].primaryParent = MSCB_GATEWAY_NODE_ID;
@@ -590,11 +1246,9 @@ PoleDeleteResult GwNodeRegistry::deleteAndRevokePoleEx(uint16_t poleId,
     }
   }
 
-  // 4. Two-Phase Commit Persistence
   if (!saveRegistry()) {
     Serial.println(F("[REGISTRY] ❌ saveRegistry() failed! Rolling back delete "
                      "transaction."));
-    // ROLLBACK!
     memcpy(poles, polesBackup, sizeof(poles));
     activeCount = activeCountBackup;
     memcpy(revoked, revokedBackup, sizeof(revoked));
@@ -610,9 +1264,192 @@ PoleDeleteResult GwNodeRegistry::deleteAndRevokePoleEx(uint16_t poleId,
   return DELETE_SUCCESS;
 }
 
+void GwNodeRegistry::markRevokeSent(const uint8_t mac[6], uint16_t poleId) {
+  char macHex[13] = {0};
+  if (mac) snprintf(macHex, sizeof(macHex), "%02X%02X%02X%02X%02X%02X", mac[0], mac[1], mac[2], mac[3], mac[4], mac[5]);
+  for (uint8_t i = 0; i < revokedCount; i++) {
+    bool match = (mac && strncmp(revoked[i].hwId, macHex, 12) == 0) ||
+                 (poleId != 0 && revoked[i].formerPoleId == poleId);
+    if (match && (revoked[i].deliveryStatus == REVOKE_DELIVERY_PENDING ||
+                  revoked[i].deliveryStatus == REVOKE_DELIVERY_SENT)) {
+      revoked[i].deliveryStatus = REVOKE_DELIVERY_SENT;
+      revoked[i].revokeRetries++;
+      revoked[i].crc32 = calculateRevocationCrc(revoked[i]);
+      saveRegistry();
+      return;
+    }
+  }
+}
+
+void GwNodeRegistry::markRevokeUnreachable(const uint8_t mac[6], uint16_t poleId) {
+  char macHex[13] = {0};
+  if (mac) snprintf(macHex, sizeof(macHex), "%02X%02X%02X%02X%02X%02X", mac[0], mac[1], mac[2], mac[3], mac[4], mac[5]);
+  for (uint8_t i = 0; i < revokedCount; i++) {
+    bool match = (mac && strncmp(revoked[i].hwId, macHex, 12) == 0) ||
+                 (poleId != 0 && revoked[i].formerPoleId == poleId);
+    if (match && (revoked[i].deliveryStatus == REVOKE_DELIVERY_PENDING ||
+                  revoked[i].deliveryStatus == REVOKE_DELIVERY_SENT)) {
+      revoked[i].deliveryStatus = REVOKE_DELIVERY_UNREACHABLE;
+      revoked[i].crc32 = calculateRevocationCrc(revoked[i]);
+      saveRegistry();
+      return;
+    }
+  }
+}
+
 bool GwNodeRegistry::deleteAndRevokePole(uint16_t poleId, const char *adminId,
                                          const char *reason) {
   return (deleteAndRevokePoleEx(poleId, adminId, reason) == DELETE_SUCCESS);
+}
+
+static uint32_t mscbGenerateRestoreRandom32(const uint8_t mac[6], uint32_t salt) {
+  static uint32_t s_counter = 0;
+  s_counter++;
+  uint32_t v = ((uint32_t)mac[2] << 24) ^ ((uint32_t)mac[3] << 16) ^
+               ((uint32_t)mac[4] << 8) ^ (uint32_t)mac[5] ^
+               ((uint32_t)millis() * 2654435761UL) ^ (s_counter * 0x9E3779B9UL) ^ salt;
+#if defined(ARDUINO) && defined(ESP32)
+  v ^= esp_random();
+#endif
+  return (v == 0) ? (0x5A000001UL + s_counter) : v;
+}
+
+bool GwNodeRegistry::initiatePoleRestore(const uint8_t mac[6], const char *adminId,
+                                         const char *reason,
+                                         GwRestoreIdentityPolicy idPolicy,
+                                         uint32_t ttlSec,
+                                         uint32_t nowEpochOverride) {
+  if (!mac) return false;
+  char macHex[13];
+  snprintf(macHex, sizeof(macHex), "%02X%02X%02X%02X%02X%02X",
+           mac[0], mac[1], mac[2], mac[3], mac[4], mac[5]);
+
+  int targetIdx = -1;
+  for (uint8_t i = 0; i < revokedCount; i++) {
+    if (strncmp(revoked[i].hwId, macHex, 12) == 0 &&
+        revoked[i].deliveryStatus != REVOKE_STATUS_UNREVOKED) {
+      targetIdx = (int)i;
+      break;
+    }
+  }
+  if (targetIdx < 0) return false;
+
+  uint32_t nowEp = (nowEpochOverride > 0) ? nowEpochOverride : (uint32_t)(millis() / 1000UL);
+  if (ttlSec == 0) ttlSec = 300;
+
+  revoked[targetIdx].deliveryStatus = REVOKE_RESTORE_PENDING;
+  revoked[targetIdx].restoreStatus = RESTORE_STATUS_PENDING_REAPPEAR;
+  revoked[targetIdx].restoreIdentityPolicy = (uint8_t)idPolicy;
+  revoked[targetIdx].restoreSessionToken = mscbGenerateRestoreRandom32(mac, 0x13572468UL);
+  revoked[targetIdx].restoreChallengeNonce = mscbGenerateRestoreRandom32(mac, 0x2468ACE1UL);
+  revoked[targetIdx].restoreRequestedEpoch = nowEp;
+  revoked[targetIdx].restoreExpiryEpoch = nowEp + ttlSec;
+  strncpy(revoked[targetIdx].unrevokeAdmin, adminId ? adminId : "TELEGRAM_ADMIN",
+          sizeof(revoked[targetIdx].unrevokeAdmin) - 1);
+  revoked[targetIdx].unrevokeAdmin[sizeof(revoked[targetIdx].unrevokeAdmin) - 1] = '\0';
+  strncpy(revoked[targetIdx].unrevokeReason, reason ? reason : "ADMIN_RESTORE_AUTHORIZED",
+          sizeof(revoked[targetIdx].unrevokeReason) - 1);
+  revoked[targetIdx].unrevokeReason[sizeof(revoked[targetIdx].unrevokeReason) - 1] = '\0';
+  revoked[targetIdx].crc32 = calculateRevocationCrc(revoked[targetIdx]);
+
+  return saveRegistry();
+}
+
+bool GwNodeRegistry::setRestoreIdentityPolicy(const uint8_t mac[6], GwRestoreIdentityPolicy policy) {
+  if (!mac) return false;
+  char macHex[13];
+  snprintf(macHex, sizeof(macHex), "%02X%02X%02X%02X%02X%02X",
+           mac[0], mac[1], mac[2], mac[3], mac[4], mac[5]);
+  for (uint8_t i = 0; i < revokedCount; i++) {
+    if (strncmp(revoked[i].hwId, macHex, 12) == 0 &&
+        revoked[i].deliveryStatus == REVOKE_RESTORE_PENDING) {
+      revoked[i].restoreIdentityPolicy = (uint8_t)policy;
+      revoked[i].crc32 = calculateRevocationCrc(revoked[i]);
+      return saveRegistry();
+    }
+  }
+  return false;
+}
+
+bool GwNodeRegistry::markRestoreChallengeSent(const uint8_t mac[6], uint32_t nowEpoch) {
+  if (!mac) return false;
+  char macHex[13];
+  snprintf(macHex, sizeof(macHex), "%02X%02X%02X%02X%02X%02X",
+           mac[0], mac[1], mac[2], mac[3], mac[4], mac[5]);
+  for (uint8_t i = 0; i < revokedCount; i++) {
+    if (strncmp(revoked[i].hwId, macHex, 12) == 0 &&
+        revoked[i].deliveryStatus == REVOKE_RESTORE_PENDING) {
+      if (revoked[i].restoreExpiryEpoch > 0 && nowEpoch > revoked[i].restoreExpiryEpoch) {
+        revoked[i].restoreStatus = RESTORE_STATUS_EXPIRED;
+        revoked[i].crc32 = calculateRevocationCrc(revoked[i]);
+        saveRegistry();
+        return false;
+      }
+      revoked[i].restoreStatus = RESTORE_STATUS_CHALLENGE_SENT;
+      revoked[i].crc32 = calculateRevocationCrc(revoked[i]);
+      return saveRegistry();
+    }
+  }
+  return false;
+}
+
+bool GwNodeRegistry::completePoleRestore(const uint8_t mac[6], uint32_t sessTok,
+                                         uint32_t challengeNonce, uint32_t nowEpoch,
+                                         GwRestoreIdentityPolicy &outPolicy,
+                                         uint16_t &outFormerId) {
+  if (!mac || sessTok == 0 || challengeNonce == 0) return false;
+  char macHex[13];
+  snprintf(macHex, sizeof(macHex), "%02X%02X%02X%02X%02X%02X",
+           mac[0], mac[1], mac[2], mac[3], mac[4], mac[5]);
+
+  for (uint8_t i = 0; i < revokedCount; i++) {
+    if (strncmp(revoked[i].hwId, macHex, 12) == 0 &&
+        revoked[i].deliveryStatus == REVOKE_RESTORE_PENDING) {
+      if (revoked[i].restoreSessionToken != sessTok ||
+          revoked[i].restoreChallengeNonce != challengeNonce) {
+        revoked[i].restoreStatus = RESTORE_STATUS_REJECTED;
+        revoked[i].crc32 = calculateRevocationCrc(revoked[i]);
+        saveRegistry();
+        return false;
+      }
+      if (revoked[i].restoreExpiryEpoch > 0 && nowEpoch > revoked[i].restoreExpiryEpoch) {
+        revoked[i].restoreStatus = RESTORE_STATUS_EXPIRED;
+        revoked[i].restoreChallengeNonce = 0;
+        revoked[i].crc32 = calculateRevocationCrc(revoked[i]);
+        saveRegistry();
+        return false;
+      }
+      outPolicy = (GwRestoreIdentityPolicy)revoked[i].restoreIdentityPolicy;
+      outFormerId = revoked[i].formerPoleId;
+      revoked[i].deliveryStatus = REVOKE_STATUS_UNREVOKED;
+      revoked[i].restoreStatus = RESTORE_STATUS_AUTHENTICATED;
+      revoked[i].unrevokeTimestamp = (nowEpoch > 0) ? nowEpoch : (millis() / 1000UL);
+      revoked[i].restoreChallengeNonce = 0;
+      revoked[i].crc32 = calculateRevocationCrc(revoked[i]);
+      resetRevokedIncidentDeduplication(mac);
+      return saveRegistry();
+    }
+  }
+  return false;
+}
+
+uint8_t GwNodeRegistry::getPendingRestoreCount() const {
+  uint8_t cnt = 0;
+  for (uint8_t i = 0; i < revokedCount; i++) {
+    if (revoked[i].deliveryStatus == REVOKE_RESTORE_PENDING) {
+      cnt++;
+    }
+  }
+  return cnt;
+}
+
+void GwNodeRegistry::getLastJoinRejectInfo(uint8_t outMac[6], char* outReason, size_t maxLen, uint32_t &outTs) const {
+  if (outMac) memcpy(outMac, lastRejectedMac, 6);
+  if (outReason && maxLen > 0) {
+    strncpy(outReason, lastRejectedReason, maxLen - 1);
+    outReason[maxLen - 1] = '\0';
+  }
+  outTs = lastRejectedTimestamp;
 }
 
 bool GwNodeRegistry::unrevokePole(const uint8_t mac[6], const char *adminId,
@@ -641,6 +1478,8 @@ bool GwNodeRegistry::unrevokePole(const uint8_t mac[6], const char *adminId,
 
   // Retain record in audit trail: mark un-revoked with admin, reason, timestamp
   revoked[targetIdx].deliveryStatus = REVOKE_STATUS_UNREVOKED;
+  revoked[targetIdx].restoreStatus = RESTORE_STATUS_AUTHENTICATED;
+  revoked[targetIdx].restoreChallengeNonce = 0;
   revoked[targetIdx].unrevokeTimestamp = millis() / 1000;
   strncpy(revoked[targetIdx].unrevokeAdmin, adminId ? adminId : "ADMIN",
           sizeof(revoked[targetIdx].unrevokeAdmin) - 1);
@@ -667,6 +1506,8 @@ void GwNodeRegistry::confirmPoleHandshake(uint16_t poleId) {
   for (uint8_t i = 0; i < activeCount; i++) {
     if (poles[i].poleId == poleId && poles[i].status == POLE_STATUS_PENDING_ACK) {
       poles[i].status = POLE_STATUS_ACTIVE;
+      poles[i].regDeliveryState = 3; // HANDSHAKE_CONFIRMED
+      poles[i].handshakeNotifiedAdmin = false;
       Serial.printf("[REGISTRY] 🤝 Pole 0x%04X handshake confirmed -> POLE_STATUS_ACTIVE\n", poleId);
       saveRegistry();
       break;
@@ -721,7 +1562,8 @@ void GwNodeRegistry::updateNodeTelemetry(uint16_t poleId, uint16_t priParent,
                                          uint8_t feederMask, uint8_t auxMask,
                                          uint8_t mcbMask, float busVolt,
                                          float current, int16_t rssi,
-                                         int8_t snr) {
+                                         int8_t snr,
+                                         uint8_t auxValid, uint8_t mcbValid) {
   RegisteredPole *pole = findPoleById(poleId);
   if (!pole)
     return;
@@ -736,6 +1578,10 @@ void GwNodeRegistry::updateNodeTelemetry(uint16_t poleId, uint16_t priParent,
   pole->feederStateMask = feederMask;
   pole->auxFeedbackMask = auxMask;
   pole->mcbStatusMask = mcbMask;
+  pole->auxFeedbackValid = auxValid;
+  pole->mcbStatusValid = mcbValid;
+  pole->voltageValid = (!std::isnan(busVolt) && busVolt > 50.0f) ? MEAS_VALID : MEAS_SENSOR_UNAVAILABLE;
+  pole->currentValid = (std::isnan(current) || current < 0.0f) ? MEAS_SENSOR_UNAVAILABLE : MEAS_VALID;
   pole->lastBusVoltage = busVolt;
   pole->lastCurrent = current;
   pole->lastRssi = rssi;
@@ -796,11 +1642,20 @@ void GwNodeRegistry::resetStorageToDefault() {
   currentGeneration = 0;
   activeSlot = 0;
   simulateInterruptedWrite = false;
-  reappearedAlertPending = false;
-  reappearedAlertBuf[0] = '\0';
+  memset(revokedAlertQueue, 0, sizeof(revokedAlertQueue));
+  revokedAlertHead = 0;
+  revokedAlertTail = 0;
+  revokedAlertCount = 0;
+  memset(revokedIncidents, 0, sizeof(revokedIncidents));
+  revokedIncidentCount = 0;
   memset(poles, 0, sizeof(poles));
   memset(pending, 0, sizeof(pending));
   memset(revoked, 0, sizeof(revoked));
+  memset(detachedHistory, 0, sizeof(detachedHistory));
+  detachedCount = 0;
+  memset(lastRejectedMac, 0, sizeof(lastRejectedMac));
+  lastRejectedTimestamp = 0;
+  strncpy(lastRejectedReason, "NONE", sizeof(lastRejectedReason) - 1);
 
 #if !defined(ARDUINO)
   initSimSlotsOnce();
@@ -808,8 +1663,10 @@ void GwNodeRegistry::resetStorageToDefault() {
   s_simSlotB.valid = false;
   memset(&s_simSlotA, 0, sizeof(s_simSlotA));
   memset(&s_simSlotB, 0, sizeof(s_simSlotB));
+  memset(&s_simRevokedIncidents, 0, sizeof(s_simRevokedIncidents));
+  memset(&s_simDetached, 0, sizeof(s_simDetached));
 #else
-  Preferences pA, pB;
+  Preferences pA, pB, pInc;
   if (pA.begin("mscb_reg_a", false)) {
     pA.clear();
     pA.end();
@@ -817,6 +1674,10 @@ void GwNodeRegistry::resetStorageToDefault() {
   if (pB.begin("mscb_reg_b", false)) {
     pB.clear();
     pB.end();
+  }
+  if (pInc.begin("mscb_rev_inc", false)) {
+    pInc.clear();
+    pInc.end();
   }
 #endif
 }
@@ -879,22 +1740,23 @@ bool GwNodeRegistry::saveRegistry() {
   p.putUChar("pending_cnt", pendingCount);
   p.putUInt("reg_crc", payloadCrc);
 
-  // 3. Write payload data
+  // 3. Write payload data & verify exact byte counts
+  bool writeOk = true;
   if (activeCount > 0) {
     size_t sz = activeCount * sizeof(RegisteredPole);
-    p.putBytes("poles", poles, sz);
+    if (p.putBytes("poles", poles, sz) != sz) writeOk = false;
   }
   if (revokedCount > 0) {
     size_t sz = revokedCount * sizeof(PermanentRevocationRecord);
-    p.putBytes("revoked", revoked, sz);
+    if (p.putBytes("revoked", revoked, sz) != sz) writeOk = false;
   }
   if (pendingCount > 0) {
     size_t sz = pendingCount * sizeof(PendingRegistration);
-    p.putBytes("pending", pending, sz);
+    if (p.putBytes("pending", pending, sz) != sz) writeOk = false;
   }
 
-  // 4. Test hook for power loss
-  if (simulateInterruptedWrite) {
+  // 4. Test hook for power loss or NVS write truncation
+  if (simulateInterruptedWrite || !writeOk) {
     p.end();
     return false;
   }

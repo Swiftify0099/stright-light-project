@@ -94,6 +94,8 @@ private:
 
   uint32_t         connectStartTimeMs;
   uint32_t         lastReconnectAttemptMs;
+  uint32_t         lastReachabilityCheckMs;
+  uint32_t         fallbackApStartMs;
   uint8_t          reconnectFailures;
   bool             internetVerified;
 
