@@ -8,6 +8,16 @@
 #include "GwNodeRegistry.h"
 #include <stdio.h>
 #include <string.h>
+#include <new>
+#include <memory>
+
+namespace {
+struct RegistrySlotScratch {
+  RegisteredPole poles[GW_MAX_MANAGED_POLES];
+  PermanentRevocationRecord revoked[MSCB_MAX_REVOCATION_RECORDS];
+  PendingRegistration pending[GW_MAX_PENDING_REGISTRATIONS];
+};
+} // namespace
 
 GwNodeRegistry gwRegistry;
 
@@ -50,7 +60,11 @@ GwNodeRegistry::GwNodeRegistry()
     : activeCount(0), pendingCount(0), revokedCount(0),
       currentGeneration(0), activeSlot(0), simulateInterruptedWrite(false),
       revokedAlertHead(0), revokedAlertTail(0), revokedAlertCount(0),
-      revokedIncidentCount(0), detachedCount(0), lastRejectedTimestamp(0) {
+      revokedIncidentCount(0), detachedCount(0), lastRejectedTimestamp(0)
+#if defined(ARDUINO)
+      , ffatReady(false)
+#endif
+{
   memset(poles, 0, sizeof(poles));
   memset(pending, 0, sizeof(pending));
   memset(revoked, 0, sizeof(revoked));
@@ -62,7 +76,29 @@ GwNodeRegistry::GwNodeRegistry()
   lastRejectedReason[sizeof(lastRejectedReason) - 1] = '\0';
 }
 
+#if defined(ARDUINO)
+bool GwNodeRegistry::initStorageBackend() {
+#if defined(MSCB_HAS_FFAT)
+  if (!ffatReady) {
+    ffatReady = FFat.begin(true);
+    if (ffatReady) {
+      Serial.println(F("[REGISTRY] ✅ Mounted FFat durable registry partition (9.9MB)."));
+    } else {
+      Serial.println(F("[REGISTRY] ⚠️ FFat unavailable; falling back to NVS Preferences."));
+    }
+  }
+  return ffatReady;
+#else
+  ffatReady = false;
+  return false;
+#endif
+}
+#endif
+
 bool GwNodeRegistry::begin() {
+#if defined(ARDUINO)
+  initStorageBackend();
+#endif
   bool regOk = loadRegistry();
   loadRevokedIncidents();
   loadDetachedHistory();
@@ -182,20 +218,24 @@ bool GwNodeRegistry::loadRevokedIncidents() {
   uint32_t magic = pInc.getUInt("magic", 0);
   uint8_t cnt = pInc.getUChar("cnt", 0);
   uint32_t storedCrc = pInc.getUInt("crc", 0);
-  RevokedIncidentTracker temp[GW_MAX_REVOKED_INCIDENTS];
-  memset(temp, 0, sizeof(temp));
+  std::unique_ptr<RevokedIncidentTracker[]> temp(new (std::nothrow) RevokedIncidentTracker[GW_MAX_REVOKED_INCIDENTS]);
+  if (!temp) {
+    pInc.end();
+    return false;
+  }
+  memset(temp.get(), 0, sizeof(RevokedIncidentTracker) * GW_MAX_REVOKED_INCIDENTS);
   bool ok = (magic == MSCB_SLOT_MAGIC && cnt <= GW_MAX_REVOKED_INCIDENTS);
   if (ok && cnt > 0) {
     size_t sz = cnt * sizeof(RevokedIncidentTracker);
-    ok = (pInc.getBytes("items", temp, sz) == sz);
+    ok = (pInc.getBytes("items", temp.get(), sz) == sz);
   }
   pInc.end();
   if (!ok) return false;
-  if (mscbStorageCrc32((const uint8_t*)temp, cnt * sizeof(RevokedIncidentTracker)) != storedCrc) {
+  if (mscbStorageCrc32((const uint8_t*)temp.get(), cnt * sizeof(RevokedIncidentTracker)) != storedCrc) {
     return false;
   }
   revokedIncidentCount = cnt;
-  memcpy(revokedIncidents, temp, sizeof(temp));
+  memcpy(revokedIncidents, temp.get(), sizeof(RevokedIncidentTracker) * GW_MAX_REVOKED_INCIDENTS);
 #endif
   uint32_t bootNow = millis() / 1000UL;
   for (uint8_t i = 0; i < revokedIncidentCount; i++) {
@@ -631,10 +671,15 @@ void GwNodeRegistry::setPendingSourceRoute(const uint8_t mac[6], uint32_t reqNon
   if (!mac) return;
   int pIdx = findPendingIndex(mac);
   if (pIdx >= 0) {
+    bool changed = (pending[pIdx].lastReqNonce != reqNonce) ||
+                   (pending[pIdx].firstHopAddress != firstHop) ||
+                   (pending[pIdx].lastSrcAddress != srcAddr);
     pending[pIdx].lastReqNonce = reqNonce;
     pending[pIdx].firstHopAddress = firstHop;
     pending[pIdx].lastSrcAddress = srcAddr;
-    saveRegistry();
+    if (changed) {
+      saveRegistry();
+    }
   }
   RegisteredPole* rp = findPoleByMac(mac);
   if (rp) {
@@ -745,21 +790,9 @@ bool GwNodeRegistry::approvePending(const uint8_t mac[6],
   if (newId == 0xFFFF)
     return false;
 
-  // Mark any previous detached history for this MAC as re-added
-  for (uint8_t d = 0; d < detachedCount; d++) {
-    if (memcmp(detachedHistory[d].mac, pendingCopy.mac, 6) == 0 && !detachedHistory[d].reAdded) {
-      detachedHistory[d].reAdded = true;
-      saveDetachedHistory();
-    }
-  }
-
-  // Staged backup for rollback
-  RegisteredPole polesBackup[GW_MAX_MANAGED_POLES];
+  // Snapshot counts only (no giant 26 KB array backups on 8 KB/16 KB loopTask stack!)
   uint8_t activeCountBackup = activeCount;
-  PendingRegistration pendingBackup[GW_MAX_PENDING_REGISTRATIONS];
   uint8_t pendingCountBackup = pendingCount;
-  memcpy(polesBackup, poles, sizeof(poles));
-  memcpy(pendingBackup, pending, sizeof(pending));
 
   RegisteredPole &newPole = poles[activeCount++];
   memset(&newPole, 0, sizeof(RegisteredPole));
@@ -835,18 +868,30 @@ bool GwNodeRegistry::approvePending(const uint8_t mac[6],
   outAssignedId = newId;
 
   // Remove from pending
-  for (uint8_t i = pIdx; i < pendingCount - 1; i++) {
+  for (uint8_t i = pIdx; i + 1 < pendingCount; i++) {
     pending[i] = pending[i + 1];
   }
   pendingCount--;
+  memset(&pending[pendingCount], 0, sizeof(PendingRegistration));
 
   if (!saveRegistry()) {
-    // Rollback on write failure
-    memcpy(poles, polesBackup, sizeof(poles));
+    // In-place O(1)-stack rollback on storage failure
     activeCount = activeCountBackup;
-    memcpy(pending, pendingBackup, sizeof(pending));
+    memset(&poles[activeCount], 0, sizeof(RegisteredPole));
+    for (uint8_t i = pendingCountBackup - 1; i > (uint8_t)pIdx; i--) {
+      pending[i] = pending[i - 1];
+    }
+    pending[pIdx] = pendingCopy;
     pendingCount = pendingCountBackup;
     return false;
+  }
+
+  // Mark any previous detached history for this MAC as re-added only after commit succeeds
+  for (uint8_t d = 0; d < detachedCount; d++) {
+    if (memcmp(detachedHistory[d].mac, pendingCopy.mac, 6) == 0 && !detachedHistory[d].reAdded) {
+      detachedHistory[d].reAdded = true;
+      saveDetachedHistory();
+    }
   }
   return true;
 }

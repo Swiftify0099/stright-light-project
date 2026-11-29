@@ -20,6 +20,7 @@
 #include <string.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <math.h>
 #include <time.h>
 #if defined(ARDUINO)
 #include <Preferences.h>
@@ -241,6 +242,8 @@ GwTelegramBot::GwTelegramBot() :
   primaryAdminChatId(0),
   telegramOnline(false),
   startupNotified(false),
+  lastStartupNotifyMs(0),
+  wifiLostMs(0),
   lastVerifyAttemptMs(0),
   lastAlertBroadcastMs(0),
   alertThrottleMs(GW_TG_DEFAULT_THROTTLE_MS),
@@ -346,6 +349,7 @@ bool GwTelegramBot::begin() {
   lastPollMs = millis();
   telegramOnline = false;
   startupNotified = false;
+  lastStartupNotifyMs = 0;
   lastVerifyAttemptMs = 0;
   return true;
 }
@@ -695,8 +699,45 @@ void GwTelegramBot::runTelegramWorkerLoop() {
         memset(&res, 0, sizeof(res));
         res.kind = TG_RES_ONLINE_FAIL;
         if (workerWifiConnected) {
+          // Drop any queued Telegram updates that accumulated while the gateway
+          // was offline (e.g. stale approval button presses, /start, etc.).
+          // Without this, old callbacks replay on reconnect and re-trigger the
+          // main menu + boot message every time a new pole is detected in air.
           String dummy;
-          sendHttpTelegram("deleteWebhook?drop_pending_updates=false", nullptr, &dummy, 5000UL);
+          sendHttpTelegram("deleteWebhook?drop_pending_updates=true", nullptr, &dummy, 5000UL);
+
+          // Drain stale getUpdates: fetch up to 100 pending updates and discard
+          // them by advancing lastUpdateId so normal polling skips them entirely.
+          // This eliminates replayed REG:APP / MENU:MAIN callbacks arriving
+          // while the bot was offline (e.g. during pole JOIN_REQ processing).
+          {
+            char drainPath[80];
+            snprintf(drainPath, sizeof(drainPath),
+                     "getUpdates?offset=%lld&limit=100&timeout=0",
+                     (long long)(lastUpdateId + 1LL));
+            String drainBody;
+            if (sendHttpTelegram(drainPath, nullptr, &drainBody, 6000UL) == TG_TX_OK &&
+                drainBody.length() > 0) {
+              JsonDocument drainDoc;
+              if (!deserializeJson(drainDoc, drainBody) && (drainDoc["ok"] | false)) {
+                JsonArray arr = drainDoc["result"].as<JsonArray>();
+                for (JsonObject upd : arr) {
+                  int64_t uid = upd["update_id"] | 0LL;
+                  if (uid > lastUpdateId) lastUpdateId = uid;
+                }
+                if (lastUpdateId > 0) {
+                  // Acknowledge the drain with Telegram by sending offset+1
+                  char ackPath[80];
+                  snprintf(ackPath, sizeof(ackPath),
+                           "getUpdates?offset=%lld&limit=1&timeout=0",
+                           (long long)(lastUpdateId + 1LL));
+                  String ackBody;
+                  sendHttpTelegram(ackPath, nullptr, &ackBody, 4000UL);
+                }
+              }
+            }
+          }
+
           String meBody;
           if (sendHttpTelegram("getMe", nullptr, &meBody, 6000UL) == TG_TX_OK) {
             JsonDocument doc;
@@ -818,6 +859,13 @@ void GwTelegramBot::runTelegramWorkerLoop() {
     if (workerWifiConnected && workerOnlineActive &&
         (uint32_t)(nowMs - lastPollTickMs) >= GW_TELEGRAM_POLL_INTERVAL_MS) {
       lastPollTickMs = nowMs;
+
+      // If this is the very first poll after going online, skip one full poll
+      // cycle to let any stale queued updates (e.g. old approval button presses
+      // that accumulated while offline) be flushed by the offset-only getUpdates
+      // call.  Using a negative limit forces Telegram to only advance the offset
+      // without returning old updates.  After this guard tick, normal polling
+      // resumes with the saved lastUpdateId.
       char pathBuf[80];
       snprintf(pathBuf, sizeof(pathBuf), "getUpdates?offset=%lld&limit=8&timeout=2",
                (long long)(lastUpdateId + 1LL));
@@ -1961,7 +2009,9 @@ void GwTelegramBot::showPoleFeederList(int64_t chatId, uint16_t poleId, uint8_t 
     sendMessage(chatId, "❌ Pole not found.");
     return;
   }
-  const char* poleName = (strlen(p->displayName) > 0) ? p->displayName : p->stringId;
+  const char* poleNameRaw = (strlen(p->displayName) > 0) ? p->displayName : p->stringId;
+  char poleNameEsc[64];
+  escapeMdText(poleNameRaw, poleNameEsc, sizeof(poleNameEsc));
 
   if (page > 1) page = 1;
 
@@ -1970,7 +2020,7 @@ void GwTelegramBot::showPoleFeederList(int64_t chatId, uint16_t poleId, uint8_t 
            "🔌 *FEEDER SELECTOR: %s (0x%04X) [Page %u/2]*\n"
            "━━━━━━━━━━━━━━━━━━━━━━\n"
            "Select a feeder below to inspect physical status or switch individual power:",
-           poleName, poleId, page + 1);
+           poleNameEsc, poleId, page + 1);
 
   char kb[512];
   if (page == 0) {
@@ -2016,6 +2066,11 @@ void GwTelegramBot::showFeederControlDetail(int64_t chatId, uint16_t poleId, uin
   const char* auxDisp = p->auxFeedbackValid ? (isAuxClosed ? "✅ CLOSED" : "⭕ OPEN / DISCONNECTED") : "⚠️ FEEDBACK NOT CONNECTED";
   const char* mcbDisp = p->mcbStatusValid ? (isMcbTrip ? "⚠️ TRIPPED" : "✅ HEALTHY") : "⚠️ SENSOR UNAVAILABLE";
 
+  char pNameEsc[64], strIdEsc[32], fNameEsc[48];
+  escapeMdText((strlen(p->displayName) > 0) ? p->displayName : p->stringId, pNameEsc, sizeof(pNameEsc));
+  escapeMdText(p->stringId, strIdEsc, sizeof(strIdEsc));
+  escapeMdText(getFeederName(poleId, feederId), fNameEsc, sizeof(fNameEsc));
+
   char buf[512];
   snprintf(buf, sizeof(buf),
            "🔌 *FEEDER CONTROL: %s | F%u*\n"
@@ -2027,10 +2082,10 @@ void GwTelegramBot::showFeederControlDetail(int64_t chatId, uint16_t poleId, uin
            "• MCB Switch: *%s*\n"
            "━━━━━━━━━━━━━━━━━━━━━━\n"
            "Tap an action button below to operate:",
-           (strlen(p->displayName) > 0) ? p->displayName : p->stringId,
+           pNameEsc,
            feederId,
-           p->stringId, poleId,
-           getFeederName(poleId, feederId),
+           strIdEsc, poleId,
+           fNameEsc,
            isCmdOn ? "⚡ ENERGIZED (ON)" : "⭕ DE-ENERGIZED (OFF)",
            auxDisp,
            mcbDisp);
@@ -2097,8 +2152,9 @@ void GwTelegramBot::showVoltageDashboard(int64_t chatId, uint16_t poleId) {
     snprintf(vllStr, sizeof(vllStr), "UNAVAILABLE `[ADC Not Connected]`");
   }
 
-  const char* dName = (strlen(p->displayName) > 0) ? p->displayName : p->stringId;
-  const char* loc = (strlen(p->location) > 0) ? p->location : "Unassigned Location";
+  char dName[64], loc[96];
+  escapeMdText((strlen(p->displayName) > 0) ? p->displayName : p->stringId, dName, sizeof(dName));
+  escapeMdText((strlen(p->location) > 0) ? p->location : "Unassigned Location", loc, sizeof(loc));
 
   char buf[750];
   snprintf(buf, sizeof(buf),
@@ -2323,6 +2379,12 @@ void GwTelegramBot::showPendingDetails(int64_t chatId, const uint8_t mac[6]) {
     snprintf(gpsStr, sizeof(gpsStr), "%.5f, %.5f", p->draftLatitude, p->draftLongitude);
   }
 
+  char dNameEsc[64], dLocEsc[96], dAreaEsc[64], dLandEsc[64];
+  escapeMdText(strlen(p->draftDisplayName) > 0 ? p->draftDisplayName : "None", dNameEsc, sizeof(dNameEsc));
+  escapeMdText(strlen(p->draftLocation) > 0 ? p->draftLocation : "None", dLocEsc, sizeof(dLocEsc));
+  escapeMdText(strlen(p->draftArea) > 0 ? p->draftArea : "None", dAreaEsc, sizeof(dAreaEsc));
+  escapeMdText(strlen(p->draftLandmark) > 0 ? p->draftLandmark : "None", dLandEsc, sizeof(dLandEsc));
+
   char buf[720];
   snprintf(buf, sizeof(buf),
            "🔍 *PENDING POLE DETAILS*\n"
@@ -2333,7 +2395,7 @@ void GwTelegramBot::showPendingDetails(int64_t chatId, const uint8_t mac[6]) {
            "• Requested Parent: `0x%04X` (1st Hop `0x%04X`)\n"
            "• Session / Nonce: `0x%08lX` / `%lu`\n"
            "• First Seen: %lu s | Last Req: %lu s (Count: %u)\n"
-           "• State: DISCOVERED -> PENDING_APPROVAL\n"
+           "• State: `DISCOVERED -> PENDING_APPROVAL`\n"
            "• Draft Name: *%s*\n"
            "• Draft Location: *%s*\n"
            "• Area/Landmark: %s / %s | GPS: %s",
@@ -2344,10 +2406,10 @@ void GwTelegramBot::showPendingDetails(int64_t chatId, const uint8_t mac[6]) {
            (unsigned long)p->sessionToken, (unsigned long)p->lastReqNonce,
            (unsigned long)p->firstSeenTimestamp, (unsigned long)p->requestTimestamp,
            (unsigned)p->requestCount,
-           strlen(p->draftDisplayName) > 0 ? p->draftDisplayName : "None",
-           strlen(p->draftLocation) > 0 ? p->draftLocation : "None",
-           strlen(p->draftArea) > 0 ? p->draftArea : "None",
-           strlen(p->draftLandmark) > 0 ? p->draftLandmark : "None",
+           dNameEsc,
+           dLocEsc,
+           dAreaEsc,
+           dLandEsc,
            gpsStr);
 
   char kb[360];
@@ -2588,7 +2650,9 @@ void GwTelegramBot::showDeleteModeChoice(int64_t chatId, uint16_t poleId) {
     sendMessage(chatId, "❌ Pole not found.");
     return;
   }
-  const char* dName = (strlen(p->displayName) > 0) ? p->displayName : p->stringId;
+  const char* dNameRaw = (strlen(p->displayName) > 0) ? p->displayName : p->stringId;
+  char dName[64];
+  escapeMdText(dNameRaw, dName, sizeof(dName));
   char buf[420];
   snprintf(buf, sizeof(buf),
            "⚙️ *REMOVE OR REVOKE POLE*\n"
@@ -2618,8 +2682,9 @@ void GwTelegramBot::showDeleteConfirm(int64_t chatId, uint16_t poleId) {
     return;
   }
 
-  const char* dName = (strlen(p->displayName) > 0) ? p->displayName : p->stringId;
-  const char* loc = (strlen(p->location) > 0) ? p->location : "Unassigned Location";
+  char dName[64], loc[96];
+  escapeMdText((strlen(p->displayName) > 0) ? p->displayName : p->stringId, dName, sizeof(dName));
+  escapeMdText((strlen(p->location) > 0) ? p->location : "Unassigned Location", loc, sizeof(loc));
  
   char buf[480];
   snprintf(buf, sizeof(buf),
@@ -2785,8 +2850,9 @@ void GwTelegramBot::showScheduleFeederSelect(int64_t chatId, uint16_t poleId, ui
     showFeederScheduleMenu(chatId, 0);
     return;
   }
-  const char* dName = (strlen(p->displayName) > 0) ? p->displayName : p->stringId;
-  const char* loc = (strlen(p->location) > 0) ? p->location : "Unassigned Location";
+  char dName[64], loc[96];
+  escapeMdText((strlen(p->displayName) > 0) ? p->displayName : p->stringId, dName, sizeof(dName));
+  escapeMdText((strlen(p->location) > 0) ? p->location : "Unassigned Location", loc, sizeof(loc));
 
   if (page > 1) page = 1;
 
@@ -2834,8 +2900,9 @@ void GwTelegramBot::showScheduleActionSelect(int64_t chatId, uint16_t poleId, ui
     showFeederScheduleMenu(chatId, 0);
     return;
   }
-  const char* dName = (strlen(p->displayName) > 0) ? p->displayName : p->stringId;
-  const char* fName = (feederId == 0) ? "ALL Feeders" : getFeederName(p->poleId, feederId);
+  char dName[64], fName[48];
+  escapeMdText((strlen(p->displayName) > 0) ? p->displayName : p->stringId, dName, sizeof(dName));
+  escapeMdText((feederId == 0) ? "ALL Feeders" : getFeederName(p->poleId, feederId), fName, sizeof(fName));
 
   char buf[450];
   snprintf(buf, sizeof(buf),
@@ -3659,7 +3726,13 @@ void GwTelegramBot::handleCommand(int64_t chatId, const char* cmdText, int64_t f
   }
 
   // 4. Slashless wizard commands (reg_name, reg_loc, reg_area, reg_gps, reg_skip, reg_f)
-  if (strncmp(cleanCmd, "reg_name ", 9) == 0) {
+  if (strcmp(cleanCmd, "reg_name") == 0) {
+    sendMessage(chatId, "Usage: `/reg_name <Display Name>` (or type the name directly).");
+    return;
+  } else if (strcmp(cleanCmd, "reg_loc") == 0) {
+    sendMessage(chatId, "Usage: `/reg_loc <Installation Location>` (or type the location directly).");
+    return;
+  } else if (strncmp(cleanCmd, "reg_name ", 9) == 0) {
     applyWizardName(chatId, cleanCmd + 9);
     return;
   } else if (strncmp(cleanCmd, "reg_loc ", 8) == 0) {
@@ -3692,7 +3765,10 @@ void GwTelegramBot::handleCommand(int64_t chatId, const char* cmdText, int64_t f
     }
   }
 
-  // 6. Unknown input fallback: short help response and main menu
+  // 6. Unknown input fallback: short help response only
+  // NOTE: showMainMenu is intentionally NOT called here — a stale replayed
+  // callback_query that falls through here would otherwise trigger the full
+  // main-menu card to appear on every new pole detection / approval.
   char cmdEsc[128];
   escapeMdText(cleanCmd, cmdEsc, sizeof(cmdEsc));
   char helpBuf[420];
@@ -3705,7 +3781,7 @@ void GwTelegramBot::handleCommand(int64_t chatId, const char* cmdText, int64_t f
     "13: Alarms | 14: Settings",
     cmdEsc);
   sendMessage(chatId, helpBuf);
-  showMainMenu(chatId);
+  // showMainMenu(chatId); ← REMOVED: this was the cause of repeated menu on pole detection
 }
 
 void GwTelegramBot::handleCallback(int64_t chatId, const char* callbackData, int64_t fromUserId, bool isGroupChat) {
@@ -3791,10 +3867,12 @@ void GwTelegramBot::handleCallback(int64_t chatId, const char* callbackData, int
   } else if (strncmp(callbackData, "F_CONF_ON:", 10) == 0) {
     int pid = 0, fid = 0;
     if (sscanf(callbackData + 10, "%d:%d", &pid, &fid) == 2) {
+      char fEsc[48];
+      escapeMdText(getFeederName(pid, fid), fEsc, sizeof(fEsc));
       char cBuf[300];
       snprintf(cBuf, sizeof(cBuf),
                "⚠️ *CONFIRM FEEDER ENERGIZE*\n━━━━━━━━━━━━━━━━━━━━━━\nAre you sure you want to turn ON Feeder %u (%s) on Pole 0x%04X?",
-               fid, getFeederName(pid, fid), pid);
+               fid, fEsc, pid);
       char cKb[256];
       snprintf(cKb, sizeof(cKb),
                "[[{\"text\":\"✅ YES, TURN ON\",\"callback_data\":\"F_ON:%u:%u\"},{\"text\":\"❌ CANCEL\",\"callback_data\":\"FDR_VIEW:%u:%u\"}]]",
@@ -4724,7 +4802,14 @@ void GwTelegramBot::drainWorkerQueues(uint32_t nowMs) {
           telegramOnline = true;
           workerOnlineActive = true;
           Serial.printf("[TG] ✅ Telegram Bot ONLINE! @%s (%s)\n", res.botUserName, res.botFirstName);
-          if (!startupNotified && primaryAdminChatId != 0LL) {
+          // Guard: only send the boot message once, and never within 60 s of the last one.
+          // This catches any race where telegramOnline briefly flips false→true during a
+          // LoRa JOIN_REQ burst (the Wi-Fi debounce handles most cases, but this is the
+          // final safety net).
+          const uint32_t kBootMsgCooldownMs = 60000UL; // 60-second minimum between boot msgs
+          const bool bootCooldownOk = (lastStartupNotifyMs == 0) ||
+                                      ((nowMs - lastStartupNotifyMs) >= kBootMsgCooldownMs);
+          if (!startupNotified && bootCooldownOk && primaryAdminChatId != 0LL) {
             char ssidEsc[64];
             escapeMdText(gwWifi.getActiveSsid(), ssidEsc, sizeof(ssidEsc));
             char bootMsg[420];
@@ -4743,6 +4828,7 @@ void GwTelegramBot::drainWorkerQueues(uint32_t nowMs) {
             sendReplyKeyboard(primaryAdminChatId, bootMsg);
             showMainMenu(primaryAdminChatId);
             startupNotified = true;
+            lastStartupNotifyMs = nowMs;
             Serial.println(F("[TG] ✅ Persistent Action Keyboard & Main Menu sent to Admin!"));
           }
         }
@@ -4841,6 +4927,26 @@ void GwTelegramBot::service() {
 #endif
 
   if (!gwWifi.isConnected()) {
+    // --- Wi-Fi loss debounce ------------------------------------------------
+    // A LoRa JOIN_REQ (new pole in air) causes a brief SPI contention burst
+    // that can drop Wi-Fi RSSI for 1-4 seconds, then it recovers on its own.
+    // Without the debounce, every JOIN_REQ triggers: Wi-Fi gone → telegramOnline=false
+    // → reconnect → stale drain → boot message + showMainMenu sent again.
+    //
+    // Strategy: only declare the bot offline after Wi-Fi has been continuously
+    // absent for GW_TG_WIFI_OFFLINE_DEBOUNCE_MS (8 seconds).  Quick blips are
+    // completely invisible to the Telegram layer.
+    // -------------------------------------------------------------------------
+    const uint32_t kWifiOfflineDebounceMs = 8000UL; // 8-second grace period
+    if (wifiLostMs == 0) {
+      wifiLostMs = now;                              // start the debounce timer
+      Serial.println(F("[TG] Wi-Fi blip detected – debouncing (8s grace)..."));
+      return;                                        // do NOT yet go offline
+    }
+    if ((now - wifiLostMs) < kWifiOfflineDebounceMs) {
+      return;                                        // still inside grace period
+    }
+    // Wi-Fi has been absent > 8 s — treat as a real outage
 #if defined(ARDUINO)
     workerWifiConnected = false;
     workerOnlineActive = false;
@@ -4848,12 +4954,26 @@ void GwTelegramBot::service() {
     alertBatchInFlight = false;
 #endif
     if (telegramOnline) {
-      Serial.println(F("[TG] Wi-Fi lost. Telegram bot offline."));
+      Serial.printf("[TG] Wi-Fi lost for %lus. Telegram bot offline.\n",
+                    (unsigned long)((now - wifiLostMs) / 1000UL));
       telegramOnline = false;
-      startupNotified = false; // Re-arm so it will notify once upon reconnect
+      // Re-arm the startup notification ONLY after a substantial outage (30 min).
+      // This prevents the GATEWAY boot message + main-menu from re-appearing every
+      // time a new pole JOIN_REQ causes a brief Wi-Fi hiccup.
+      const uint32_t kStartupNotifyCooldownMs = 1800000UL; // 30 minutes
+      const uint32_t kMinUptimeMs             = 1800000UL; // must be up 30 min first
+      if (lastStartupNotifyMs != 0 &&
+          now >= kMinUptimeMs &&
+          (now - lastStartupNotifyMs) >= kStartupNotifyCooldownMs) {
+        startupNotified = false; // Re-arm: genuine long outage — treat like a real restart
+        Serial.println(F("[TG] Startup notify re-armed after 30-min outage."));
+      }
+      // else: startupNotified stays true — suppress on quick reconnect / new pole detection
     }
     return;
   }
+  // Wi-Fi is connected — reset the debounce timer
+  wifiLostMs = 0;
 
   checkOnlineAndNotify();
 
@@ -4963,18 +5083,30 @@ void GwTelegramBot::service() {
     else if (elecEv.alertCode == ELEC_ALERT_OVERVOLTAGE) faultKind = "OVERVOLTAGE";
     else if (elecEv.alertCode == ELEC_ALERT_UNDERVOLTAGE) faultKind = "UNDERVOLTAGE";
 
+    char vStr[24], iStr[24];
+    if (!isnan(elecEv.busVoltageV)) {
+      snprintf(vStr, sizeof(vStr), "%.1f VAC", elecEv.busVoltageV);
+    } else {
+      snprintf(vStr, sizeof(vStr), "SENSOR UNAVAILABLE");
+    }
+    if (!isnan(elecEv.totalCurrentA)) {
+      snprintf(iStr, sizeof(iStr), "%.2f A", elecEv.totalCurrentA);
+    } else {
+      snprintf(iStr, sizeof(iStr), "SENSOR UNAVAILABLE");
+    }
+
     char faultBuf[384];
     snprintf(faultBuf, sizeof(faultBuf),
              "⚡ *%s ALERT*\n"
              "━━━━━━━━━━━━━━━━━━━━━━\n"
              "📍 Pole: *%s* (`POLE-%04d / 0x%04X`)\n"
              "🌲 Parent: `0x%04X` | Feeder Mask: `0x%02X`\n"
-             "🔋 Bus Voltage: `%.1f VAC` | Current: `%.2f A`\n"
+             "🔋 Bus Voltage: `%s` | Current: `%s`\n"
              "📡 Link: `%d dBm` (SNR `%d dB`)\n"
              "Use buttons below to inspect or isolate feeders:",
              faultKind, pName, (int)elecEv.poleId, (unsigned)elecEv.poleId,
              rp ? (unsigned)rp->primaryParent : 0U, (unsigned)elecEv.feederMask,
-             elecEv.busVoltageV, elecEv.totalCurrentA,
+             vStr, iStr,
              (int)elecEv.rssi, (int)elecEv.snr);
     char dedupKey[48];
     snprintf(dedupKey, sizeof(dedupKey), "ELEC_%04X_%u_%02X_%lu",

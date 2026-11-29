@@ -426,10 +426,12 @@ bool GwMeshCoordinator::processIncomingWireFrame(const MeshWireFrame &frame,
         }
 
         // Enforce: unregistered or revoked nodes cannot relay JOIN_REQ for other nodes
-        bool relayedByChild =
-            (frame.header.previousHopAddress != frame.header.srcAddress) &&
-            (frame.header.previousHopAddress != MSCB_GATEWAY_NODE_ID);
-        if (relayedByChild &&
+        bool isRelayedHop =
+            (frame.header.hopCount > 0) ||
+            (frame.header.previousHopAddress < MSCB_EPHEMERAL_JOIN_MIN &&
+             frame.header.previousHopAddress != frame.header.srcAddress &&
+             frame.header.previousHopAddress != MSCB_GATEWAY_NODE_ID);
+        if (isRelayedHop &&
             gwRegistry.findPoleById(frame.header.previousHopAddress) == nullptr) {
           invalidPacketsCount++;
           Serial.printf("[SECURITY] ❌ Blocked PKT_REGISTER_REQUEST relayed by unregistered/revoked hop 0x%04X\n",

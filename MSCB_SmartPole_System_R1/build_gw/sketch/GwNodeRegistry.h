@@ -183,6 +183,7 @@ public:
   bool rejectPending(const uint8_t mac[6]);
 
   // Pole Metadata & Feeder Naming
+  bool isDisplayNameDuplicate(const char* name, const uint8_t excludeMac[6] = nullptr) const;
   bool updatePoleMetadata(uint16_t poleId, const char* displayName, const char* location, const char* area = nullptr, const char* landmark = nullptr);
   bool setPoleFeederName(uint16_t poleId, uint8_t feederId, const char* name);
   const char* getPoleFeederName(uint16_t poleId, uint8_t feederId) const;

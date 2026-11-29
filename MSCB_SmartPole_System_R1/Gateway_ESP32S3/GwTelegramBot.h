@@ -258,6 +258,8 @@ private:
   int64_t  primaryAdminChatId;
   bool     telegramOnline;
   bool     startupNotified;
+  uint32_t lastStartupNotifyMs;    // Timestamp of last startup/reconnect notification sent
+  uint32_t wifiLostMs;             // millis() when Wi-Fi first dropped; 0 = currently connected
   uint32_t lastVerifyAttemptMs;
   uint32_t lastAlertBroadcastMs;
   uint32_t alertThrottleMs;

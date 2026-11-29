@@ -49,13 +49,19 @@ GwMeshCoordinator::GwMeshCoordinator()
       restoreNoticePending(false), restoreNoticeFormerId(0), dupCacheIdx(0),
       feederAckPending(false), pendingAckSeq(0), pendingAckPole(0),
       pendingAckFeeder(0), pendingAckStartMs(0), lastAckState(0),
-      lastAckPole(0) {
+      lastAckPole(0), faultAlertHead(0), faultAlertTail(0), faultAlertCount(0),
+      pongHead(0), pongTail(0), pongCount(0), lastAutoPingSweepMs(0) {
   memset(dupCache, 0, sizeof(dupCache));
   memset(trackedCommands, 0, sizeof(trackedCommands));
   memset(pendingRejections, 0, sizeof(pendingRejections));
   memset(recoveryRoutes, 0, sizeof(recoveryRoutes));
   memset(pendingControls, 0, sizeof(pendingControls));
   memset(restoreNoticeMac, 0, sizeof(restoreNoticeMac));
+  memset(faultAlerts, 0, sizeof(faultAlerts));
+  memset(pendingPings, 0, sizeof(pendingPings));
+  memset(completedPongs, 0, sizeof(completedPongs));
+  memset(lastPoleAutoPingId, 0, sizeof(lastPoleAutoPingId));
+  memset(lastPoleAutoPingMs, 0, sizeof(lastPoleAutoPingMs));
 }
 
 bool GwMeshCoordinator::begin() {
@@ -67,8 +73,16 @@ bool GwMeshCoordinator::begin() {
   regResponseRetryCount = 0;
   handshakeTimeoutCount = 0;
   restoreNoticePending = false;
+  faultAlertHead = faultAlertTail = faultAlertCount = 0;
+  pongHead = pongTail = pongCount = 0;
+  lastAutoPingSweepMs = 0;
   memset(pendingControls, 0, sizeof(pendingControls));
   memset(recoveryRoutes, 0, sizeof(recoveryRoutes));
+  memset(faultAlerts, 0, sizeof(faultAlerts));
+  memset(pendingPings, 0, sizeof(pendingPings));
+  memset(completedPongs, 0, sizeof(completedPongs));
+  memset(lastPoleAutoPingId, 0, sizeof(lastPoleAutoPingId));
+  memset(lastPoleAutoPingMs, 0, sizeof(lastPoleAutoPingMs));
 #if defined(ARDUINO) && defined(ESP32)
   seqCounter = (uint16_t)((esp_random() & 0x7FFFU) | 1U);
 #endif
@@ -84,10 +98,22 @@ bool GwMeshCoordinator::begin() {
   return true;
 }
 
-bool GwMeshCoordinator::isDuplicate(uint16_t src, uint16_t seq) {
+static uint32_t gwMacDupHash(const uint8_t mac[6]) {
+  if (!mac) return 0;
+  uint32_t h = 2166136261UL;
+  for (uint8_t i = 0; i < 6; i++) {
+    h ^= mac[i];
+    h *= 16777619UL;
+  }
+  return (h == 0) ? 1UL : h;
+}
+
+bool GwMeshCoordinator::isDuplicate(uint16_t src, uint16_t seq, uint32_t macHash) {
   uint32_t now = millis();
   for (uint8_t i = 0; i < GW_DUP_CACHE_SIZE; i++) {
-    if (dupCache[i].srcAddress == src && dupCache[i].seqNumber == seq) {
+    if (dupCache[i].srcAddress == src &&
+        dupCache[i].seqNumber == seq &&
+        dupCache[i].macHash == macHash) {
       if ((uint32_t)(now - dupCache[i].timestampMs) <= 10000UL) {
         return true;
       }
@@ -97,9 +123,10 @@ bool GwMeshCoordinator::isDuplicate(uint16_t src, uint16_t seq) {
   return false;
 }
 
-void GwMeshCoordinator::addDuplicate(uint16_t src, uint16_t seq) {
+void GwMeshCoordinator::addDuplicate(uint16_t src, uint16_t seq, uint32_t macHash) {
   dupCache[dupCacheIdx].srcAddress = src;
   dupCache[dupCacheIdx].seqNumber = seq;
+  dupCache[dupCacheIdx].macHash = macHash;
   dupCache[dupCacheIdx].timestampMs = millis();
   dupCacheIdx = (dupCacheIdx + 1) % GW_DUP_CACHE_SIZE;
 }
@@ -190,6 +217,7 @@ void GwMeshCoordinator::service() {
   // 4. Bounded retry loop for registration approval responses, rejections, revoke & detach commands
   serviceRegistrationRetries();
   serviceControlRetries();
+  serviceDownPoleAutoPing();
 
   // 5. Service Network-Wide Command Queue
   gwNetworkQueue.service();
@@ -355,12 +383,26 @@ bool GwMeshCoordinator::processIncomingWireFrame(const MeshWireFrame &frame,
     return false;
   }
 
-  // Check Duplicate Suppression
-  if (isDuplicate(frame.header.srcAddress, frame.header.seqNumber)) {
+  // Check Duplicate Suppression (disambiguate unassigned ephemeral 0xFE.. sources by MAC hash)
+  uint32_t dupMacHash = 0;
+  if (frame.header.srcAddress >= MSCB_EPHEMERAL_JOIN_MIN) {
+    if (frame.header.type == PKT_REGISTER_REQUEST &&
+        frame.header.payloadLen >= sizeof(PktRegisterRequestPayload)) {
+      const PktRegisterRequestPayload *reqPtr =
+          (const PktRegisterRequestPayload *)frame.payload;
+      dupMacHash = gwMacDupHash(reqPtr->macAddress);
+    } else if (frame.header.type == PKT_ALERT_REVOKED_REAPPEAR &&
+               frame.header.payloadLen >= sizeof(PktRevokedReappearPayload)) {
+      const PktRevokedReappearPayload *revPtr =
+          (const PktRevokedReappearPayload *)frame.payload;
+      dupMacHash = gwMacDupHash(revPtr->macAddress);
+    }
+  }
+  if (isDuplicate(frame.header.srcAddress, frame.header.seqNumber, dupMacHash)) {
     duplicatesSuppressed++;
     return false;
   }
-  addDuplicate(frame.header.srcAddress, frame.header.seqNumber);
+  addDuplicate(frame.header.srcAddress, frame.header.seqNumber, dupMacHash);
   validPacketsCount++;
 
   // If packet is addressed to Gateway (0x0001) or Broadcast
@@ -381,6 +423,20 @@ bool GwMeshCoordinator::processIncomingWireFrame(const MeshWireFrame &frame,
         if (!mscbIsValidMac(req.macAddress, false)) {
           Serial.println(F("[SECURITY] ❌ Registration request dropped: "
                            "Invalid MAC address"));
+          break;
+        }
+
+        // Enforce: unregistered or revoked nodes cannot relay JOIN_REQ for other nodes
+        bool isRelayedHop =
+            (frame.header.hopCount > 0) ||
+            (frame.header.previousHopAddress < MSCB_EPHEMERAL_JOIN_MIN &&
+             frame.header.previousHopAddress != frame.header.srcAddress &&
+             frame.header.previousHopAddress != MSCB_GATEWAY_NODE_ID);
+        if (isRelayedHop &&
+            gwRegistry.findPoleById(frame.header.previousHopAddress) == nullptr) {
+          invalidPacketsCount++;
+          Serial.printf("[SECURITY] ❌ Blocked PKT_REGISTER_REQUEST relayed by unregistered/revoked hop 0x%04X\n",
+                        frame.header.previousHopAddress);
           break;
         }
 
@@ -570,13 +626,20 @@ bool GwMeshCoordinator::processIncomingWireFrame(const MeshWireFrame &frame,
 
         // Active registered pole: Confirm handshake & update node telemetry +
         // monitor
-        if (p->status == POLE_STATUS_PENDING_ACK) {
+        bool firstConfirm = (p->status == POLE_STATUS_PENDING_ACK);
+        if (firstConfirm) {
           gwRegistry.confirmPoleHandshake(hb.poleId);
         }
+        PoleHealthStateMonitor prevHealth = gwHeartbeat.getPoleState(hb.poleId);
+        bool wasDown = (prevHealth == POLE_STATE_OFFLINE ||
+                        prevHealth == POLE_STATE_UNREACHABLE_VIA_PARENT);
         uint32_t gwEpoch = gwSchedule.isTimeSynced()
                                ? gwSchedule.getEpoch()
                                : (uint32_t)(millis() / 1000UL);
         gwHeartbeat.onHeartbeatReceived(hb.poleId, gwEpoch);
+        if (firstConfirm || wasDown) {
+          gwSchedule.requestMeshTimeSyncSoon(800UL);
+        }
         gwRegistry.updateNodeTelemetry(
             hb.poleId, hb.primaryParent, hb.backupParent, hb.rank,
             hb.feederStateMask, hb.auxFeedbackMask, hb.mcbStatusMask,
@@ -973,9 +1036,44 @@ bool GwMeshCoordinator::processIncomingWireFrame(const MeshWireFrame &frame,
         p->lastRssi = rssi;
         p->lastSnr = snr;
       }
-      Serial.printf("[ALERT] Telemetry fault packet type 0x%02X from Pole 0x%04X (len=%u)\n",
-                    frame.header.type, frame.header.srcAddress,
-                    (unsigned int)frame.header.payloadLen);
+      GwElectricalFaultAlert ev;
+      memset(&ev, 0, sizeof(ev));
+      ev.inUse = true;
+      ev.poleId = frame.header.srcAddress;
+      ev.packetType = frame.header.type;
+      ev.rssi = rssi;
+      ev.snr = snr;
+      if (frame.header.payloadLen >= sizeof(PktElectricalAlertPayload)) {
+        PktElectricalAlertPayload ap;
+        memcpy(&ap, frame.payload, sizeof(PktElectricalAlertPayload));
+        if (mscbIsValidAssignedPoleId(ap.poleId) && ap.poleId == frame.header.srcAddress) {
+          ev.alertCode = ap.alertCode;
+          ev.feederMask = ap.feederMask;
+          ev.busVoltageV = ap.busVoltageV;
+          ev.totalCurrentA = ap.peakCurrentA;
+          ev.timestamp = ap.timestampSec;
+        } else {
+          ev.alertCode = (frame.header.type == PKT_ALERT_OVERCURRENT)
+                             ? ELEC_ALERT_OVERCURRENT
+                             : ELEC_ALERT_OVERVOLTAGE;
+          ev.feederMask = p ? p->mcbStatusMask : 0;
+          ev.busVoltageV = p ? p->lastBusVoltage : 0.0f;
+          ev.totalCurrentA = p ? p->lastCurrent : 0.0f;
+        }
+      } else {
+        ev.alertCode = (frame.header.type == PKT_ALERT_OVERCURRENT)
+                           ? ELEC_ALERT_OVERCURRENT
+                           : ELEC_ALERT_OVERVOLTAGE;
+        ev.feederMask = p ? p->mcbStatusMask : 0;
+        ev.busVoltageV = p ? p->lastBusVoltage : 0.0f;
+        ev.totalCurrentA = p ? p->lastCurrent : 0.0f;
+      }
+      if (p) {
+        pushElectricalFaultAlert(ev);
+      }
+      Serial.printf("[ALERT] Electrical fault pkt=0x%02X code=%u pole=0x%04X V=%.1f I=%.2f (len=%u)\n",
+                    frame.header.type, (unsigned)ev.alertCode, frame.header.srcAddress,
+                    ev.busVoltageV, ev.totalCurrentA, (unsigned)frame.header.payloadLen);
       break;
     }
 
@@ -990,8 +1088,59 @@ bool GwMeshCoordinator::processIncomingWireFrame(const MeshWireFrame &frame,
     }
 
     case PKT_DIAG_PONG: {
-      Serial.printf("[DIAG] PONG from Pole 0x%04X (RSSI=%d dBm, SNR=%d dB)\n",
-                    frame.header.srcAddress, (int)rssi, (int)snr);
+      int16_t poleRxRssi = 0;
+      int8_t poleRxSnr = 0;
+      if (frame.header.payloadLen >= 2) {
+        poleRxRssi = (int16_t)((uint16_t)frame.payload[0] | ((uint16_t)frame.payload[1] << 8));
+      }
+      if (frame.header.payloadLen >= 3) {
+        poleRxSnr = (int8_t)frame.payload[2];
+      }
+      RegisteredPole *p = gwRegistry.findPoleById(frame.header.srcAddress);
+      if (p) {
+        p->lastSeenTimestamp = millis() / 1000;
+        p->lastRssi = rssi;
+        p->lastSnr = snr;
+        uint32_t gwEpoch = gwSchedule.isTimeSynced()
+                               ? gwSchedule.getEpoch()
+                               : (uint32_t)(millis() / 1000UL);
+        PoleHealthStateMonitor prevHealth = gwHeartbeat.getPoleState(p->poleId);
+        gwHeartbeat.onHeartbeatReceived(p->poleId, gwEpoch);
+        if (prevHealth == POLE_STATE_OFFLINE ||
+            prevHealth == POLE_STATE_UNREACHABLE_VIA_PARENT) {
+          gwSchedule.requestMeshTimeSyncSoon(800UL);
+        }
+      }
+      uint32_t nowMs = millis();
+      int matchedIdx = -1;
+      for (uint8_t pi = 0; pi < GW_MAX_PENDING_PINGS; pi++) {
+        if (pendingPings[pi].inUse && pendingPings[pi].poleId == frame.header.srcAddress) {
+          matchedIdx = (int)pi;
+          break;
+        }
+      }
+      GwDiagPongNotice notice;
+      memset(&notice, 0, sizeof(notice));
+      notice.inUse = true;
+      notice.poleId = frame.header.srcAddress;
+      notice.poleRxRssi = poleRxRssi;
+      notice.poleRxSnr = poleRxSnr;
+      notice.gwRxRssi = rssi;
+      notice.gwRxSnr = snr;
+      if (matchedIdx >= 0) {
+        notice.adminChatId = pendingPings[matchedIdx].adminChatId;
+        notice.rttMs = (uint32_t)(nowMs - pendingPings[matchedIdx].sentMs);
+        notice.isAuto = pendingPings[matchedIdx].isAuto;
+        pendingPings[matchedIdx].inUse = false;
+      } else {
+        notice.isAuto = true;
+      }
+      if (!notice.isAuto) {
+        pushCompletedPong(notice);
+      }
+      Serial.printf("[DIAG] PONG from Pole 0x%04X (GW RX RSSI=%d SNR=%d, Pole RX RSSI=%d SNR=%d)\n",
+                    frame.header.srcAddress, (int)rssi, (int)snr,
+                    (int)poleRxRssi, (int)poleRxSnr);
       break;
     }
 
@@ -1382,6 +1531,118 @@ bool GwMeshCoordinator::pollCompletedCommand(GwTrackedCommand &outCmd) {
     }
   }
   return false;
+}
+
+void GwMeshCoordinator::pushElectricalFaultAlert(const GwElectricalFaultAlert &ev) {
+  for (uint8_t off = 0; off < faultAlertCount; off++) {
+    uint8_t pos = (faultAlertHead + off) % GW_MAX_FAULT_ALERTS;
+    if (faultAlerts[pos].poleId == ev.poleId &&
+        faultAlerts[pos].alertCode == ev.alertCode) {
+      faultAlerts[pos] = ev;
+      return;
+    }
+  }
+  if (faultAlertCount >= GW_MAX_FAULT_ALERTS) {
+    faultAlertHead = (faultAlertHead + 1) % GW_MAX_FAULT_ALERTS;
+    faultAlertCount--;
+  }
+  faultAlerts[faultAlertTail] = ev;
+  faultAlertTail = (faultAlertTail + 1) % GW_MAX_FAULT_ALERTS;
+  faultAlertCount++;
+}
+
+bool GwMeshCoordinator::pollElectricalFaultAlert(GwElectricalFaultAlert &outAlert) {
+  if (faultAlertCount == 0) return false;
+  outAlert = faultAlerts[faultAlertHead];
+  faultAlertHead = (faultAlertHead + 1) % GW_MAX_FAULT_ALERTS;
+  faultAlertCount--;
+  return true;
+}
+
+void GwMeshCoordinator::pushCompletedPong(const GwDiagPongNotice &pong) {
+  if (pongCount >= GW_MAX_COMPLETED_PONGS) {
+    pongHead = (pongHead + 1) % GW_MAX_COMPLETED_PONGS;
+    pongCount--;
+  }
+  completedPongs[pongTail] = pong;
+  pongTail = (pongTail + 1) % GW_MAX_COMPLETED_PONGS;
+  pongCount++;
+}
+
+bool GwMeshCoordinator::pollCompletedPong(GwDiagPongNotice &outPong) {
+  if (pongCount == 0) return false;
+  outPong = completedPongs[pongHead];
+  pongHead = (pongHead + 1) % GW_MAX_COMPLETED_PONGS;
+  pongCount--;
+  return true;
+}
+
+bool GwMeshCoordinator::sendPingToPole(uint16_t poleId, int64_t adminChatId, bool isAuto) {
+  RegisteredPole *p = gwRegistry.findPoleById(poleId);
+  if (!p) return false;
+
+  uint32_t now = millis();
+  if (!isAuto) {
+    int slot = -1;
+    for (uint8_t i = 0; i < GW_MAX_PENDING_PINGS; i++) {
+      if (pendingPings[i].inUse && pendingPings[i].poleId == poleId) {
+        slot = (int)i;
+        break;
+      }
+      if (!pendingPings[i].inUse && slot < 0) {
+        slot = (int)i;
+      }
+    }
+    if (slot < 0) slot = 0;
+    pendingPings[slot].inUse = true;
+    pendingPings[slot].poleId = poleId;
+    pendingPings[slot].adminChatId = adminChatId;
+    pendingPings[slot].sentMs = now;
+    pendingPings[slot].isAuto = false;
+  }
+
+  // Expire stale pending pings > 15s
+  for (uint8_t i = 0; i < GW_MAX_PENDING_PINGS; i++) {
+    if (pendingPings[i].inUse && (uint32_t)(now - pendingPings[i].sentMs) > 15000UL) {
+      pendingPings[i].inUse = false;
+    }
+  }
+
+  return sendDownlinkPacket(poleId, PKT_DIAG_PING, nullptr, 0, PRIO_COMMAND);
+}
+
+void GwMeshCoordinator::serviceDownPoleAutoPing() {
+  uint32_t now = millis();
+  if ((uint32_t)(now - lastAutoPingSweepMs) < 5000UL) return;
+  lastAutoPingSweepMs = now;
+  if (!gwRadio.isDetected()) return;
+
+  uint8_t cnt = gwRegistry.getActiveCount();
+  for (uint8_t i = 0; i < cnt && i < GW_MAX_MANAGED_POLES; i++) {
+    const RegisteredPole *p = gwRegistry.getPoleByIndex(i);
+    if (!p || p->status != POLE_STATUS_ACTIVE) continue;
+    PoleHealthStateMonitor st = gwHeartbeat.getPoleState(p->poleId);
+    if (st != POLE_STATE_OFFLINE && st != POLE_STATE_UNREACHABLE_VIA_PARENT) {
+      continue;
+    }
+    int slot = -1;
+    for (uint8_t s = 0; s < GW_MAX_MANAGED_POLES; s++) {
+      if (lastPoleAutoPingId[s] == p->poleId) {
+        slot = (int)s;
+        break;
+      }
+      if (lastPoleAutoPingId[s] == 0 && slot < 0) slot = (int)s;
+    }
+    if (slot < 0) continue;
+    if (lastPoleAutoPingId[slot] == p->poleId &&
+        (uint32_t)(now - lastPoleAutoPingMs[slot]) < 60000UL) {
+      continue;
+    }
+    lastPoleAutoPingId[slot] = p->poleId;
+    lastPoleAutoPingMs[slot] = now;
+    sendPingToPole(p->poleId, 0, true);
+    break; // At most 1 auto-ping per 5s sweep to avoid TX collisions
+  }
 }
 
 void GwMeshCoordinator::resetFeederAckTracking() {

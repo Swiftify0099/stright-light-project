@@ -329,13 +329,11 @@ Gateway_ESP32S3.ino.cpp.o: \
  C:\Users\panka\AppData\Local\Arduino15\packages\esp32\tools\esp32s3-libs\4.0.0/include/mbedtls/mbedtls/include/mbedtls/error.h \
  C:\Users\panka\AppData\Local\Arduino15\packages\esp32\tools\esp32s3-libs\4.0.0/include/mbedtls/mbedtls/tf-psa-crypto/drivers/builtin/include/mbedtls/private/error_common.h \
  C:\Users\panka\AppData\Local\Arduino15\packages\esp32\tools\esp32s3-libs\4.0.0/include/mbedtls/mbedtls/include/mbedtls/version.h \
- C:\Users\panka\Documents\Arduino\libraries\UniversalTelegramBot\src/UniversalTelegramBot.h \
- C:\Users\panka\Documents\Arduino\libraries\ArduinoJson\src/ArduinoJson.h \
- C:\Users\panka\Documents\Arduino\libraries\ArduinoJson\src/ArduinoJson.hpp \
- C:\Users\panka\Documents\Arduino\libraries\ArduinoJson\src/ArduinoJson/Configuration.hpp \
- C:\Users\panka\Documents\Arduino\libraries\UniversalTelegramBot\src/TelegramCertificate.h \
+ c:\Users\panka\Documents\Arduino\libraries\ArduinoJson\src/ArduinoJson.h \
+ c:\Users\panka\Documents\Arduino\libraries\ArduinoJson\src/ArduinoJson.hpp \
+ c:\Users\panka\Documents\Arduino\libraries\ArduinoJson\src/ArduinoJson/Configuration.hpp \
  C:\Users\panka\OneDrive\Desktop\PS\MSCB_SmartPole_System_R1\build_gw\sketch\GwFirmwareManager.h \
  C:\Users\panka\OneDrive\Desktop\PS\MSCB_SmartPole_System_R1\build_gw\sketch\GwScheduleManager.h \
  C:\Users\panka\OneDrive\Desktop\PS\MSCB_SmartPole_System_R1\build_gw\sketch\GwTelegramCert.h \
  C:\Users\panka\OneDrive\Desktop\PS\MSCB_SmartPole_System_R1\build_gw\sketch\GwNetworkQueue.h \
- C:\Users\panka\Documents\Arduino\libraries\MSCBShared/CommandSecurity.h
+ c:\Users\panka\Documents\Arduino\libraries\MSCBShared/CommandSecurity.h

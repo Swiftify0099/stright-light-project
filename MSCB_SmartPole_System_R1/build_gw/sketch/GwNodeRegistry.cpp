@@ -511,6 +511,16 @@ uint8_t GwNodeRegistry::handleJoinRequest(const PktRegisterRequestPayload &req,
     existing->lastRssi = rssi;
     existing->lastSnr = snr;
     existing->lastSeenTimestamp = millis() / 1000;
+    if (existing->status == POLE_STATUS_PENDING_ACK) {
+      // Reset delivery retry budget when unconfirmed pole retries JOIN or roams parent
+      existing->regResponseAttempts = 0;
+      existing->regDeliveryState = 0;
+      if (req.candidateParent1 != 0 && req.candidateParent1 != existing->poleId &&
+          req.candidateParent1 < MSCB_EPHEMERAL_JOIN_MIN &&
+          (req.candidateParent1 == MSCB_GATEWAY_NODE_ID || findPoleById(req.candidateParent1) != nullptr)) {
+        existing->primaryParent = req.candidateParent1;
+      }
+    }
     saveRegistry();
 
     outResp.status = REG_RESP_APPROVED;
@@ -629,8 +639,12 @@ void GwNodeRegistry::setPendingSourceRoute(const uint8_t mac[6], uint32_t reqNon
   }
   RegisteredPole* rp = findPoleByMac(mac);
   if (rp) {
+    bool changed = (rp->lastReqNonce != reqNonce) || (rp->firstHopAddress != firstHop);
     rp->lastReqNonce = reqNonce;
     rp->firstHopAddress = firstHop;
+    if (changed) {
+      saveRegistry();
+    }
   }
 }
 
@@ -709,11 +723,15 @@ bool GwNodeRegistry::approvePending(const uint8_t mac[6],
                              ? location
                              : pendingCopy.draftLocation;
 
-  // Enforce mandatory non-empty Display Name and Installation Location!
+  // Enforce mandatory non-empty, non-duplicate Display Name and Installation Location!
   if (!nameToUse || strlen(nameToUse) == 0 || !locToUse ||
       strlen(locToUse) == 0) {
     Serial.println(F("[REGISTRY] ❌ Cannot approve pole: Mandatory Display "
                      "Name and Installation Location required!"));
+    return false;
+  }
+  if (isDisplayNameDuplicate(nameToUse, pendingCopy.mac)) {
+    Serial.printf("[REGISTRY] ❌ Cannot approve pole: Duplicate Display Name '%s'\n", nameToUse);
     return false;
   }
 
@@ -777,11 +795,17 @@ bool GwNodeRegistry::approvePending(const uint8_t mac[6],
 
   newPole.status = POLE_STATUS_PENDING_ACK; // Handshake pending until confirmed over mesh
   newPole.firmwareVersion = pendingCopy.firmwareVersion;
-  uint16_t priParent = (pendingCopy.requestedParent != 0 &&
-                        pendingCopy.requestedParent < MSCB_EPHEMERAL_JOIN_MIN &&
-                        pendingCopy.requestedParent != newId)
-                           ? pendingCopy.requestedParent
-                           : MSCB_GATEWAY_NODE_ID;
+  auto isValidParentCandidate = [this, newId](uint16_t cand) -> bool {
+    if (cand == MSCB_GATEWAY_NODE_ID) return true;
+    if (!mscbIsValidAssignedPoleId(cand) || cand == newId) return false;
+    return findPoleById(cand) != nullptr;
+  };
+  uint16_t priParent = MSCB_GATEWAY_NODE_ID;
+  if (isValidParentCandidate(pendingCopy.requestedParent)) {
+    priParent = pendingCopy.requestedParent;
+  } else if (isValidParentCandidate(pendingCopy.firstHopAddress)) {
+    priParent = pendingCopy.firstHopAddress;
+  }
   newPole.primaryParent = priParent;
   newPole.backupParent = MSCB_GATEWAY_NODE_ID;
   if (priParent == MSCB_GATEWAY_NODE_ID) {
@@ -828,6 +852,51 @@ bool GwNodeRegistry::approvePending(const uint8_t mac[6],
   return true;
 }
 
+static bool equalsTrimmedCaseInsensitive(const char *a, const char *b) {
+  if (!a || !b) return false;
+  while (*a == ' ' || *a == '\t' || *a == '\r' || *a == '\n') a++;
+  while (*b == ' ' || *b == '\t' || *b == '\r' || *b == '\n') b++;
+  size_t lenA = strlen(a);
+  size_t lenB = strlen(b);
+  while (lenA > 0 && (a[lenA - 1] == ' ' || a[lenA - 1] == '\t' || a[lenA - 1] == '\r' || a[lenA - 1] == '\n')) lenA--;
+  while (lenB > 0 && (b[lenB - 1] == ' ' || b[lenB - 1] == '\t' || b[lenB - 1] == '\r' || b[lenB - 1] == '\n')) lenB--;
+  if (lenA == 0 || lenA != lenB) return false;
+  for (size_t i = 0; i < lenA; i++) {
+    char ca = a[i];
+    char cb = b[i];
+    if (ca >= 'A' && ca <= 'Z') ca = (char)(ca - 'A' + 'a');
+    if (cb >= 'A' && cb <= 'Z') cb = (char)(cb - 'A' + 'a');
+    if (ca != cb) return false;
+  }
+  return true;
+}
+
+bool GwNodeRegistry::isDisplayNameDuplicate(const char *name, const uint8_t excludeMac[6]) const {
+  if (!name || strlen(name) == 0) return false;
+  for (uint8_t i = 0; i < activeCount; i++) {
+    if (poles[i].status != POLE_STATUS_ACTIVE &&
+        poles[i].status != POLE_STATUS_PENDING_ACK) {
+      continue;
+    }
+    if (excludeMac && memcmp(poles[i].mac, excludeMac, 6) == 0) {
+      continue;
+    }
+    if (equalsTrimmedCaseInsensitive(poles[i].displayName, name)) {
+      return true;
+    }
+  }
+  for (uint8_t j = 0; j < pendingCount; j++) {
+    if (excludeMac && memcmp(pending[j].mac, excludeMac, 6) == 0) {
+      continue;
+    }
+    if (strlen(pending[j].draftDisplayName) > 0 &&
+        equalsTrimmedCaseInsensitive(pending[j].draftDisplayName, name)) {
+      return true;
+    }
+  }
+  return false;
+}
+
 bool GwNodeRegistry::updatePoleMetadata(uint16_t poleId,
                                         const char *displayName,
                                         const char *location, const char *area,
@@ -836,6 +905,9 @@ bool GwNodeRegistry::updatePoleMetadata(uint16_t poleId,
   if (!p)
     return false;
   if (displayName && strlen(displayName) > 0) {
+    if (isDisplayNameDuplicate(displayName, p->mac)) {
+      return false;
+    }
     strncpy(p->displayName, displayName, sizeof(p->displayName) - 1);
   }
   if (location && strlen(location) > 0) {
@@ -894,6 +966,9 @@ bool GwNodeRegistry::setPendingWizardName(const uint8_t mac[6],
   int idx = findPendingIndex(mac);
   if (idx < 0 || !name || strlen(name) == 0)
     return false;
+  if (isDisplayNameDuplicate(name, mac)) {
+    return false;
+  }
   strncpy(pending[idx].draftDisplayName, name,
           sizeof(pending[idx].draftDisplayName) - 1);
   pending[idx].draftDisplayName[sizeof(pending[idx].draftDisplayName) - 1] =

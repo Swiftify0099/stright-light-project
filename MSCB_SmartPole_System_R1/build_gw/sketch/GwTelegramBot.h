@@ -22,7 +22,10 @@
 #if defined(ARDUINO)
   #include <Arduino.h>
   #include <WiFiClientSecure.h>
-  #include <UniversalTelegramBot.h>
+  #include <ArduinoJson.h>
+  #include <freertos/FreeRTOS.h>
+  #include <freertos/task.h>
+  #include <freertos/queue.h>
 #else
   #include "../Tests/ArduinoMock.h"
 #endif
@@ -145,7 +148,8 @@ public:
   bool broadcastAdminAlert(const char* alertText);
   bool broadcastAdminAlertDetailed(const char* alertText, TgBroadcastSummary &outSummary,
                                    uint16_t alreadyConfirmedMask = 0,
-                                   uint16_t alreadyPermanentMask = 0);
+                                   uint16_t alreadyPermanentMask = 0,
+                                   const char* keyboardJson = nullptr);
 
   // Bounded Reliable Notification Queue (R3.2.2 P0)
   bool enqueueNotification(TgNotifyEventType type, const char* dedupKey, const char* text,
@@ -255,6 +259,7 @@ private:
   int64_t  primaryAdminChatId;
   bool     telegramOnline;
   bool     startupNotified;
+  uint32_t lastStartupNotifyMs;    // Timestamp of last startup/reconnect notification sent
   uint32_t lastVerifyAttemptMs;
   uint32_t lastAlertBroadcastMs;
   uint32_t alertThrottleMs;
@@ -325,9 +330,29 @@ private:
   char lastSentMessageText[2048];
 
 private:
+  void applyBroadcastOutcomeToSlot(uint8_t slot, uint32_t nowMs, const TgBroadcastSummary &summary);
+  void showApprovedPoleCard(int64_t chatId, uint16_t poleId, const char* displayName,
+                            const char* location, uint16_t parentId, bool txOk);
+  void buildDownPoleControlKeyboard(uint16_t poleId, char* outKb, size_t maxLen) const;
+
 #if defined(ARDUINO)
   WiFiClientSecure client;
-  UniversalTelegramBot bot;
+  TaskHandle_t     workerTaskHandle;
+  QueueHandle_t    txQueue;
+  QueueHandle_t    rxQueue;
+  QueueHandle_t    txResultQueue;
+  volatile bool    workerOnlineActive;
+  volatile bool    workerWifiConnected;
+  bool             onlineCheckInFlight;
+  bool             alertBatchInFlight;
+  uint8_t          inflightSlots[GW_TG_GROUP_BATCH_MAX];
+  uint8_t          inflightSlotCount;
+  static void      telegramWorkerTaskTrampoline(void* param);
+  void             runTelegramWorkerLoop();
+  void             startWorkerIfNeeded();
+  void             drainWorkerQueues(uint32_t nowMs);
+  TgTransportOutcome sendHttpTelegram(const char* method, const char* jsonBody,
+                                      String* outRespBody, uint32_t readTimeoutMs);
 #endif
 };
 

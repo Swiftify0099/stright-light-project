@@ -16,8 +16,14 @@
 #include <Arduino.h>
 #include <SPI.h>
 #include <WiFi.h>
+#if __has_include(<FFat.h>)
+  #include <FFat.h>
+#endif
 #include <esp_chip_info.h>
 #include "GwConfig.h"
+
+// Increase loopTask stack from default 8192 to 16384 bytes for Telegram JSON + LoRa + NVS/FFat safety margin
+SET_LOOP_TASK_STACK_SIZE(16384);
 #include "GwBoardPins.h"
 #include "GwRadioDriver.h"
 #include "GwNodeRegistry.h"

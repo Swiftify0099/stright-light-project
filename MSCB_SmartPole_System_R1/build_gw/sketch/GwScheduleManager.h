@@ -60,6 +60,7 @@ public:
   uint32_t getEpoch() const;
   void getIstTimeStr(char* outBuf, size_t maxLen) const;
   void broadcastMeshTimeSync();
+  void requestMeshTimeSyncSoon(uint32_t delayMs = 800UL);
 
   // Schedule Management
   bool addSchedule(uint16_t poleId, uint8_t feederId,
@@ -86,6 +87,9 @@ private:
   uint32_t           lastServiceMs;
   uint32_t           lastMeshSyncMs;
   uint32_t           lastNtpCheckMs;
+  bool               initialSyncSent;
+  bool               pendingImmediateSync;
+  uint32_t           pendingSyncAtMs;
 
 #if defined(ARDUINO)
   Preferences        prefs;

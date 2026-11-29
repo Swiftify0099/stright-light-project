@@ -17,7 +17,10 @@ GwScheduleManager::GwScheduleManager() :
   ruleCount(0),
   lastServiceMs(0),
   lastMeshSyncMs(0),
-  lastNtpCheckMs(0)
+  lastNtpCheckMs(0),
+  initialSyncSent(false),
+  pendingImmediateSync(false),
+  pendingSyncAtMs(0)
 {
   memset(rules, 0, sizeof(rules));
 }
@@ -32,7 +35,19 @@ bool GwScheduleManager::begin() {
   loadSchedules();
   lastServiceMs = millis();
   lastMeshSyncMs = millis();
+  initialSyncSent = false;
+  pendingImmediateSync = false;
+  pendingSyncAtMs = 0;
   return true;
+}
+
+void GwScheduleManager::requestMeshTimeSyncSoon(uint32_t delayMs) {
+  if (!isTimeSynced()) return;
+  uint32_t target = millis() + delayMs;
+  if (!pendingImmediateSync || (int32_t)(target - pendingSyncAtMs) < 0) {
+    pendingImmediateSync = true;
+    pendingSyncAtMs = target;
+  }
 }
 
 bool GwScheduleManager::isTimeSynced() const {
@@ -297,10 +312,25 @@ void GwScheduleManager::service() {
     evaluateSchedules(getEpoch());
   }
 
+  // Send initial time-sync as soon as NTP locks, or when a node confirms/recovers
+  if (isTimeSynced()) {
+    if (!initialSyncSent) {
+      initialSyncSent = true;
+      lastMeshSyncMs = nowMs;
+      pendingImmediateSync = false;
+      broadcastMeshTimeSync();
+    } else if (pendingImmediateSync && (int32_t)(nowMs - pendingSyncAtMs) >= 0) {
+      pendingImmediateSync = false;
+      lastMeshSyncMs = nowMs;
+      broadcastMeshTimeSync();
+    }
+  }
+
   // Periodic Mesh Time Synchronization broadcast (every 10 minutes)
   if (nowMs - lastMeshSyncMs >= 600000UL) {
     lastMeshSyncMs = nowMs;
     if (isTimeSynced()) {
+      initialSyncSent = true;
       broadcastMeshTimeSync();
     }
   }

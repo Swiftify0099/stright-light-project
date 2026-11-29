@@ -6,6 +6,7 @@
  */
 
 #include "GwHeartbeatMonitor.h"
+#include "GwNodeRegistry.h"
 #include <string.h>
 #include <stdio.h>
 
@@ -316,7 +317,24 @@ bool GwHeartbeatMonitor::queueAlert(uint16_t poleId, PoleHealthStateMonitor newS
 
 void GwHeartbeatMonitor::recordChildOfflineFromParent(uint16_t childPoleId, uint16_t parentPoleId, uint32_t eventEpoch, const char* reason) {
   if (eventEpoch > lastEpochSec) lastEpochSec = eventEpoch;
+
+  // Suppress false offline alerts when child has already roamed to a different primary parent
+  // or sent a newer heartbeat in the same epoch domain.
+  RegisteredPole* regChild = gwRegistry.findPoleById(childPoleId);
+  if (regChild && regChild->primaryParent != 0 && regChild->primaryParent != parentPoleId) {
+    return;
+  }
+
   int idx = findIndex(childPoleId);
+  if (idx >= 0 && statuses[idx].currentState == POLE_STATE_ONLINE) {
+    bool sameUnixSpace = (statuses[idx].lastSeenEpoch > 1700000000UL) && (eventEpoch > 1700000000UL);
+    bool sameUptimeSpace = (statuses[idx].lastSeenEpoch > 0 && statuses[idx].lastSeenEpoch < 1700000000UL) &&
+                           (eventEpoch > 0 && eventEpoch < 1700000000UL);
+    if ((sameUnixSpace || sameUptimeSpace) && statuses[idx].lastSeenEpoch >= eventEpoch) {
+      return;
+    }
+  }
+
   if (idx < 0) {
     if (statusCount < GW_MAX_MANAGED_POLES) {
       idx = statusCount++;

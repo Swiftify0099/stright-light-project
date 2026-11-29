@@ -20,6 +20,10 @@
 #if defined(ARDUINO)
   #include <Arduino.h>
   #include <Preferences.h>
+  #if __has_include(<FFat.h>)
+    #include <FFat.h>
+    #define MSCB_HAS_FFAT 1
+  #endif
 #else
   #include "../Tests/ArduinoMock.h"
 #endif
@@ -326,6 +330,8 @@ private:
 #if defined(ARDUINO)
   Preferences         prefsA;
   Preferences         prefsB;
+  bool                ffatReady;
+  bool initStorageBackend();
 #endif
 };
 
