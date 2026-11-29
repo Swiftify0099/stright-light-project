@@ -180,22 +180,32 @@ CommandAuthResult CommandSecurity::verifyCommand(
   }
 
   // 5. Action Authorization & Absolute Expiry Check
-  // Policy: ON commands strictly require synchronized UTC epoch (currentEpochSec >= 1700000000UL)
-  // Safe de-energizing (OFF: commandParam == 0, or emergency shutdown) is permitted when unsynced,
-  // protected by key provision check, valid HMAC tag, destination address, and monotonic anti-replay sequence!
+  // Policy: If the pole has a real synchronized UTC epoch (>= Nov 2023), enforce strict expiry.
+  // If BOTH gateway and pole are unsynced (e.g. field deployment without NTP), their clocks run
+  // from millis()/1000 since boot — small numbers that cannot be compared to a real epoch.
+  // In that case we skip the expiry wall-clock check and rely on:
+  //   - Valid HMAC-SHA256 tag  (Step 7 below)
+  //   - Key epoch alignment    (Step 4 above)
+  //   - Monotonic anti-replay sequence window (Step 6 below)
+  //   - Destination address match (Step 3 above)
+  // This allows ON commands in field deployments without NTP while preserving all other security.
   bool isEnergizingOn = (envelope.command == PKT_CMD_FEEDER_SWITCH && envelope.commandParam != 0);
+  bool clockSynced    = (currentEpochSec >= 1700000000UL);  // Nov 14 2023 as sentinel
 
   if (isEnergizingOn) {
-    if (currentEpochSec < 1700000000UL) {
-      return AUTH_ERR_TIME_UNSYNCED;
+    // Only enforce expiry when the pole clock is actually synchronized to real UTC.
+    // expiryEpochSec == 0 means "no expiry set" (gateway sent command while unsynced).
+    if (clockSynced && envelope.expiryEpochSec > 0) {
+      if (currentEpochSec > envelope.expiryEpochSec) {
+        return AUTH_ERR_COMMAND_EXPIRED;
+      }
     }
-    if (currentEpochSec > envelope.expiryEpochSec) {
-      return AUTH_ERR_COMMAND_EXPIRED;
-    }
+    // else: unsynced clock or no expiry set — skip expiry wall-clock check
+    //       (HMAC + replay window + key epoch still enforced)
   } else {
     // De-energizing OFF / Safe Shutdown:
-    // If clock is synchronized, verify that command is not expired
-    if (currentEpochSec >= 1700000000UL && currentEpochSec > envelope.expiryEpochSec) {
+    // If clock is synchronized and expiry was set, verify that command is not expired.
+    if (clockSynced && envelope.expiryEpochSec > 0 && currentEpochSec > envelope.expiryEpochSec) {
       return AUTH_ERR_COMMAND_EXPIRED;
     }
   }

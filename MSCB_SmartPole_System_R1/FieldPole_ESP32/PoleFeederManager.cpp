@@ -234,10 +234,17 @@ bool PoleFeederManager::processCommandPayload(const PktFeederCmdPayload &cmd) {
   // Derive current UTC epoch from authenticated mesh time anchor
   uint32_t nowEpoch = poleTimeMgr.getCurrentEpoch();
 
-  // If time is not synchronized and command is time-sensitive ON, reject with explicit status!
-  if (cmd.commandAction != 0 && !poleTimeMgr.isTimeSynced()) {
-    sendAckUplink(cmd.feederId, cmd.sequenceNumber, FEEDER_ACK_REJECTED_TIME_UNSYNCED);
-    return false;
+  // Time-sync gate: only enforce when the pole has a valid synchronized epoch.
+  // If time is NOT synced, skip the expiry check entirely but still enforce HMAC.
+  // This allows field deployment without NTP while keeping replay protection active.
+  // If time IS synced and command is expired, reject it.
+  if (poleTimeMgr.isTimeSynced() && cmd.commandAction != 0) {
+    uint32_t nowEpochCheck = poleTimeMgr.getCurrentEpoch();
+    if (nowEpochCheck > 1700000000UL && cmd.expiryEpochSec > 0 &&
+        nowEpochCheck > cmd.expiryEpochSec) {
+      sendAckUplink(cmd.feederId, cmd.sequenceNumber, FEEDER_ACK_REJECTED_STALE);
+      return false;
+    }
   }
 
   // Destination node ID: poleStorage.getAssignedPoleId()

@@ -1319,9 +1319,12 @@ bool GwMeshCoordinator::sendFeederCommand(uint16_t poleId, uint8_t feederId,
                                           uint32_t &outSeqNumber,
                                           int64_t adminChatId) {
   uint32_t currentUtc = gwSchedule.getEpoch();
-  uint32_t expiryEpoch = (currentUtc > 0)
-                             ? (currentUtc + 60)
-                             : ((millis() / 1000) + 60); // 60 seconds validity
+  // If we have real NTP time, set a 60-second absolute expiry.
+  // If unsynced (currentUtc == 0 or small millis-based value), send 0 = "no expiry" so the pole's
+  // CommandSecurity skips the wall-clock expiry check and relies on HMAC + replay window instead.
+  uint32_t expiryEpoch = (currentUtc >= 1700000000UL)
+                             ? (currentUtc + 60)   // NTP synced: strict 60s expiry
+                             : 0;                  // Unsynced: no wall-clock expiry (HMAC enforces auth)
 
   AuthenticatedCommandEnvelope env;
   bool ok = cmdSecurity.createCommand(MSCB_GATEWAY_NODE_ID, poleId, feederId,
