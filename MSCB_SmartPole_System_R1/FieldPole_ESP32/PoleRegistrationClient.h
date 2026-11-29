@@ -104,6 +104,11 @@ public:
 private:
   void readHardwareMac();
   uint32_t generateSessionToken();
+  void clearPendingNonceRing();
+  void recordPendingNonce(uint32_t nonce);
+  bool isKnownPendingNonce(uint32_t nonce) const;
+
+  static const uint8_t REG_PENDING_NONCE_RING = 4;
 
   NodeRegClientState state;
   NodeRegFailReason  lastError;
@@ -111,6 +116,8 @@ private:
   uint32_t           sessionToken;
   uint32_t           reqNonceCounter;
   uint32_t           lastReqNonce;
+  uint32_t           pendingNonceRing[REG_PENDING_NONCE_RING];
+  uint8_t            pendingNonceIdx;
   uint32_t           lastAcceptedRespNonce;
   uint8_t            lastAcceptedRespStatus;
   uint32_t           lastRequestMs;

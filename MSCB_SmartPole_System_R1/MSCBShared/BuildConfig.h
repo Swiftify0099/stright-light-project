@@ -64,6 +64,20 @@
 //  SAFETY LOCKS & HARDWARE EXECUTION ENFORCEMENT
 // =====================================================================
 #define MSCB_SAFE_BOOT_MODE               1     // 1 = Safe startup mode enabled
+#if defined(MSCB_BENCH_RELAY_UNLOCK) && (MSCB_BENCH_RELAY_UNLOCK == 1)
+  #ifdef MSCB_RELAYS_LOCKED_DISABLED
+    #undef MSCB_RELAYS_LOCKED_DISABLED
+  #endif
+  #define MSCB_RELAYS_LOCKED_DISABLED     0
+  #ifdef MSCB_COMMISSIONING_LVDC_PROFILE
+    #undef MSCB_COMMISSIONING_LVDC_PROFILE
+  #endif
+  #define MSCB_COMMISSIONING_LVDC_PROFILE 1
+  #ifdef MSCB_BENCH_TEST_PROFILE_ENABLED
+    #undef MSCB_BENCH_TEST_PROFILE_ENABLED
+  #endif
+  #define MSCB_BENCH_TEST_PROFILE_ENABLED 1
+#endif
 #ifndef MSCB_RELAYS_LOCKED_DISABLED
 #define MSCB_RELAYS_LOCKED_DISABLED       1     // 1 = Production relay drive strictly prohibited (isolated DC bench test ONLY in dedicated LVDC build)
 #endif
@@ -73,7 +87,9 @@
 #ifndef MSCB_BENCH_TEST_PROFILE_ENABLED
   #define MSCB_BENCH_TEST_PROFILE_ENABLED   0     // 0 = Production locked (default fail-closed)
 #endif
-#if (MSCB_RELAYS_LOCKED_DISABLED == 0) && (MSCB_COMMISSIONING_LVDC_PROFILE == 1) && (MSCB_BENCH_TEST_PROFILE_ENABLED == 1)
+#if defined(MSCB_BENCH_RELAY_UNLOCK) && (MSCB_BENCH_RELAY_UNLOCK == 1)
+  #define MSCB_SAFETY_PROFILE_NAME        "BENCH_RELAY_UNLOCK_DEV_ONLY"
+#elif (MSCB_RELAYS_LOCKED_DISABLED == 0) && (MSCB_COMMISSIONING_LVDC_PROFILE == 1) && (MSCB_BENCH_TEST_PROFILE_ENABLED == 1)
   #define MSCB_SAFETY_PROFILE_NAME        "LVDC_COMMISSIONING_BENCH_ONLY"
 #else
   #define MSCB_SAFETY_PROFILE_NAME        "PRODUCTION_LOCKED_PERMANENT"

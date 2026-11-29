@@ -17,11 +17,14 @@ PoleStorageManager::PoleStorageManager() :
   assignedPoleId(POLE_UNASSIGNED_NODE_ADDRESS),
   lastRevokedPoleId(0),
   sessionToken(0),
+  lastReqNonce(0),
   primaryParent(0),
   backupParent(0),
   networkRank(255),
   heartbeatIntervalSec(30),
-  consumedRestoreIdx(0)
+  consumedRestoreIdx(0),
+  persistedChildOwnerId(0),
+  persistedChildCount(0)
 {
   strncpy(stringId, POLE_DEFAULT_STRING_ID, sizeof(stringId) - 1);
   stringId[sizeof(stringId) - 1] = '\0';
@@ -29,6 +32,7 @@ PoleStorageManager::PoleStorageManager() :
   revocationReason[sizeof(revocationReason) - 1] = '\0';
   memset(consumedRestores, 0, sizeof(consumedRestores));
   memset(switchCounts, 0, sizeof(switchCounts));
+  memset(persistedChildIds, 0, sizeof(persistedChildIds));
 }
 
 bool PoleStorageManager::begin() {
@@ -40,6 +44,7 @@ bool PoleStorageManager::begin() {
   assignedPoleId = prefs.getUShort("pole_id", POLE_UNASSIGNED_NODE_ADDRESS);
   lastRevokedPoleId = prefs.getUShort("rev_pid", 0);
   sessionToken = prefs.getULong("sess_tok", 0);
+  lastReqNonce = prefs.getULong("req_n_lst", 0);
   String sid = prefs.getString("str_id", POLE_DEFAULT_STRING_ID);
   strncpy(stringId, sid.c_str(), sizeof(stringId) - 1);
   stringId[sizeof(stringId) - 1] = '\0';
@@ -53,6 +58,15 @@ bool PoleStorageManager::begin() {
   consumedRestoreIdx = prefs.getUChar("rst_idx", 0) % POLE_CONSUMED_RESTORE_CAP;
   prefs.getBytes("rst_ring", consumedRestores, sizeof(consumedRestores));
   prefs.getBytes("sw_cnt", switchCounts, sizeof(switchCounts));
+  persistedChildOwnerId = prefs.getUShort("ch_own", 0);
+  persistedChildCount = prefs.getUChar("ch_cnt", 0);
+  if (persistedChildCount > 12) persistedChildCount = 0;
+  if (persistedChildCount > 0) {
+    if (prefs.getBytes("ch_ids", persistedChildIds, persistedChildCount * sizeof(uint16_t)) !=
+        persistedChildCount * sizeof(uint16_t)) {
+      persistedChildCount = 0;
+    }
+  }
   prefs.end();
 
   if (isRevoked || st == REG_CLIENT_REVOKED_LOCKED) {
@@ -228,6 +242,10 @@ void PoleStorageManager::clearRegistration(bool preserveRecoveryRoute) {
   }
   assignedPoleId = POLE_UNASSIGNED_NODE_ADDRESS;
   sessionToken = 0;
+  lastReqNonce = 0;
+  persistedChildOwnerId = 0;
+  persistedChildCount = 0;
+  memset(persistedChildIds, 0, sizeof(persistedChildIds));
   strncpy(stringId, POLE_DEFAULT_STRING_ID, sizeof(stringId) - 1);
   stringId[sizeof(stringId) - 1] = '\0';
   if (!preserveRecoveryRoute) {
@@ -242,6 +260,9 @@ void PoleStorageManager::clearRegistration(bool preserveRecoveryRoute) {
   prefs.putUChar("reg_st", (uint8_t)regState);
   prefs.putUShort("pole_id", assignedPoleId);
   prefs.putULong("sess_tok", 0);
+  prefs.putULong("req_n_lst", 0);
+  prefs.putUShort("ch_own", 0);
+  prefs.putUChar("ch_cnt", 0);
   prefs.putString("str_id", stringId);
   prefs.putUShort("rev_pid", lastRevokedPoleId);
   if (!preserveRecoveryRoute) {
@@ -259,6 +280,10 @@ void PoleStorageManager::clearRevokedLock() {
   regState = REG_CLIENT_UNREGISTERED;
   assignedPoleId = POLE_UNASSIGNED_NODE_ADDRESS;
   sessionToken = 0;
+  lastReqNonce = 0;
+  persistedChildOwnerId = 0;
+  persistedChildCount = 0;
+  memset(persistedChildIds, 0, sizeof(persistedChildIds));
   primaryParent = 0;
   backupParent = 0;
   networkRank = 255;
@@ -274,6 +299,9 @@ void PoleStorageManager::clearRevokedLock() {
   prefs.putUChar("reg_st", REG_CLIENT_UNREGISTERED);
   prefs.putUShort("pole_id", POLE_UNASSIGNED_NODE_ADDRESS);
   prefs.putULong("sess_tok", 0);
+  prefs.putULong("req_n_lst", 0);
+  prefs.putUShort("ch_own", 0);
+  prefs.putUChar("ch_cnt", 0);
   prefs.putString("str_id", stringId);
   prefs.putString("rev_rsn", revocationReason);
   prefs.putUShort("pri_p", 0);
@@ -307,6 +335,48 @@ uint32_t PoleStorageManager::nextReqNonceBase() {
   s_mockReqBase += 256UL;
   return ret;
 #endif
+}
+
+void PoleStorageManager::setLastReqNonce(uint32_t nonce) {
+  lastReqNonce = nonce;
+#if defined(ARDUINO)
+  prefs.begin("mscb_pole", false);
+  prefs.putULong("req_n_lst", lastReqNonce);
+  prefs.end();
+#endif
+}
+
+bool PoleStorageManager::saveTrackedChildIds(uint16_t ownerPoleId, const uint16_t* ids, uint8_t count) {
+  if (ownerPoleId < 0x0002 || ownerPoleId >= 0xFE00) return false;
+  if (count > 12) count = 12;
+  persistedChildOwnerId = ownerPoleId;
+  persistedChildCount = count;
+  memset(persistedChildIds, 0, sizeof(persistedChildIds));
+  if (count > 0 && ids) {
+    memcpy(persistedChildIds, ids, count * sizeof(uint16_t));
+  }
+#if defined(ARDUINO)
+  prefs.begin("mscb_pole", false);
+  prefs.putUShort("ch_own", persistedChildOwnerId);
+  prefs.putUChar("ch_cnt", persistedChildCount);
+  if (persistedChildCount > 0) {
+    prefs.putBytes("ch_ids", persistedChildIds, persistedChildCount * sizeof(uint16_t));
+  }
+  prefs.end();
+#endif
+  return true;
+}
+
+uint8_t PoleStorageManager::loadTrackedChildIds(uint16_t expectedOwnerPoleId, uint16_t* outIds, uint8_t maxCount) const {
+  if (!outIds || maxCount == 0 || expectedOwnerPoleId < 0x0002 || expectedOwnerPoleId >= 0xFE00) {
+    return 0;
+  }
+  if (persistedChildOwnerId != expectedOwnerPoleId || persistedChildCount == 0) {
+    return 0;
+  }
+  uint8_t n = (persistedChildCount < maxCount) ? persistedChildCount : maxCount;
+  memcpy(outIds, persistedChildIds, n * sizeof(uint16_t));
+  return n;
 }
 
 bool PoleStorageManager::isRestoreChallengeConsumed(uint32_t sessTok, uint32_t nonce) const {

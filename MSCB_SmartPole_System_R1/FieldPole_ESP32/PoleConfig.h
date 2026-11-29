@@ -11,6 +11,9 @@
 #define POLE_CONFIG_H
 
 #include <Arduino.h>
+#if defined(ARDUINO) && __has_include("PoleSecrets.h")
+  #include "PoleSecrets.h"
+#endif
 #include "PoleBoardPins.h"
 
 // =====================================================================

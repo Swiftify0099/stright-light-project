@@ -31,6 +31,7 @@ PoleRegistrationClient::PoleRegistrationClient() :
   sessionToken(0),
   reqNonceCounter(0),
   lastReqNonce(0),
+  pendingNonceIdx(0),
   lastAcceptedRespNonce(0),
   lastAcceptedRespStatus(0xFF),
   lastRequestMs(0),
@@ -53,8 +54,31 @@ PoleRegistrationClient::PoleRegistrationClient() :
   lastHmacMatchOk(false)
 {
   memset(myMac, 0, sizeof(myMac));
+  memset(pendingNonceRing, 0, sizeof(pendingNonceRing));
   strncpy(lastRespResultStr, "NONE", sizeof(lastRespResultStr) - 1);
   lastRespResultStr[sizeof(lastRespResultStr) - 1] = '\0';
+}
+
+void PoleRegistrationClient::clearPendingNonceRing() {
+  memset(pendingNonceRing, 0, sizeof(pendingNonceRing));
+  pendingNonceIdx = 0;
+}
+
+void PoleRegistrationClient::recordPendingNonce(uint32_t nonce) {
+  if (nonce == 0) return;
+  for (uint8_t i = 0; i < REG_PENDING_NONCE_RING; i++) {
+    if (pendingNonceRing[i] == nonce) return;
+  }
+  pendingNonceRing[pendingNonceIdx % REG_PENDING_NONCE_RING] = nonce;
+  pendingNonceIdx = (pendingNonceIdx + 1) % REG_PENDING_NONCE_RING;
+}
+
+bool PoleRegistrationClient::isKnownPendingNonce(uint32_t nonce) const {
+  if (nonce == 0) return false;
+  for (uint8_t i = 0; i < REG_PENDING_NONCE_RING; i++) {
+    if (pendingNonceRing[i] == nonce) return true;
+  }
+  return false;
 }
 
 void PoleRegistrationClient::readHardwareMac() {
@@ -91,6 +115,7 @@ void PoleRegistrationClient::clearRegistration(bool preserveRecoveryRoute) {
   lastAcceptedRespNonce = 0;
   lastAcceptedRespStatus = 0xFF;
   lastReqNonce = 0;
+  clearPendingNonceRing();
   sessionStartMs = 0;
   handshakeStartMs = 0;
   lastDiscoveryMs = millis();
@@ -150,11 +175,16 @@ bool PoleRegistrationClient::begin() {
   } else if (poleStorage.getRegState() == REG_CLIENT_PENDING_APPROVAL) {
     state = REG_CLIENT_PENDING_APPROVAL;
     sessionToken = (poleStorage.getSessionToken() != 0) ? poleStorage.getSessionToken() : generateSessionToken();
+    lastReqNonce = poleStorage.getLastReqNonce();
+    clearPendingNonceRing();
+    if (lastReqNonce != 0) {
+      recordPendingNonce(lastReqNonce);
+    }
     retryIntervalMs = 60000;
     hasPendingSession = true;
     lastRequestMs = millis();
     poleMesh.resetToUnassignedIdentity(myMac, false);
-    Serial.println(F("[REG_CLIENT] ⏳ Resuming PENDING_APPROVAL with 60s status interval."));
+    Serial.println(F("[REG_CLIENT] ⏳ Resuming PENDING_APPROVAL with persisted session/nonce."));
   } else if (!poleRadio.isDetected()) {
     state = REG_CLIENT_RADIO_UNAVAILABLE;
     lastError = REG_ERR_RADIO_UNAVAILABLE;
@@ -289,6 +319,7 @@ bool PoleRegistrationClient::triggerRegistrationRequest() {
     sessionToken = generateSessionToken();
     sessionStartMs = 0;
     lastAcceptedRespNonce = 0;
+    clearPendingNonceRing();
   }
 
   // Preserve active registration session while pending; never rotate session unnecessarily mid-flow
@@ -328,6 +359,10 @@ bool PoleRegistrationClient::triggerRegistrationRequest() {
   if (reqNonceCounter == 0) reqNonceCounter = 1;
   req.nonce = reqNonceCounter;
   lastReqNonce = req.nonce;
+  recordPendingNonce(req.nonce);
+  if (wasPendingApproval) {
+    poleStorage.setLastReqNonce(req.nonce);
+  }
 
   // Compute cryptographic HMAC-SHA256 authentication tag (never all-zero)
   if (!cmdSecurity.computeRegisterRequestAuth(req, req.authTag)) {
@@ -384,6 +419,8 @@ bool PoleRegistrationClient::confirmHandshakeComplete() {
   state = REG_CLIENT_REGISTERED;
   lastError = REG_ERR_NONE;
   hasPendingSession = false;
+  clearPendingNonceRing();
+  poleMesh.requestImmediateBeacon();
   return true;
 }
 
@@ -425,9 +462,11 @@ bool PoleRegistrationClient::handleRegisterResponse(const PktRegisterResponsePay
   }
   lastSessionMatchOk = true;
 
-  // Validate the response nonce against the newest transmitted request.
-  // Retries intentionally mint new nonces; only the latest request is valid.
-  if (resp.nonce == 0 || lastReqNonce == 0 || resp.nonce != lastReqNonce) {
+  // Validate response nonce against latest request (or current-session transmitted nonces when PENDING_APPROVAL)
+  bool nonceOk = (resp.nonce != 0) &&
+                 ((lastReqNonce != 0 && resp.nonce == lastReqNonce) ||
+                  (state == REG_CLIENT_PENDING_APPROVAL && isKnownPendingNonce(resp.nonce)));
+  if (!nonceOk) {
     Serial.println(F("[REG_CLIENT] ❌ Registration response rejected: Stale or unrelated nonce!"));
     lastError = REG_ERR_NONCE_MISMATCH;
     strncpy(lastRespResultStr, "NONCE_MISMATCH", sizeof(lastRespResultStr) - 1);
@@ -519,6 +558,7 @@ bool PoleRegistrationClient::handleRegisterResponse(const PktRegisterResponsePay
     strncpy(lastRespResultStr, "PENDING_APPROVAL", sizeof(lastRespResultStr) - 1);
     state = REG_CLIENT_PENDING_APPROVAL;
     poleStorage.setSessionToken(sessionToken);
+    poleStorage.setLastReqNonce(lastReqNonce);
     poleStorage.setRegistrationState(REG_CLIENT_PENDING_APPROVAL);
     lastError = REG_ERR_NONE;
     retryIntervalMs = 60000; // Stop rapid 12s requests! Back off to 60s
@@ -713,6 +753,7 @@ bool PoleRegistrationClient::handleRestoreComplete(const PktRestoreCompletePaylo
   lastAcceptedRespNonce = 0;
   lastAcceptedRespStatus = 0xFF;
   lastReqNonce = 0;
+  clearPendingNonceRing();
   sessionStartMs = 0;
   handshakeStartMs = 0;
   hasPendingSession = false;

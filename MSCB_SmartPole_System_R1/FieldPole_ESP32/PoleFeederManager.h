@@ -87,6 +87,7 @@ public:
 private:
   bool detectMcp23s17();
   void sendAckUplink(uint8_t feederId, uint32_t seqNumber, FeederCommandAckState ackState);
+  void checkMcbFaults();
 
   bool    benchTestMode;
   bool    auxHardwareDetected;
@@ -96,6 +97,8 @@ private:
   uint8_t pendingStaggerAction;
   uint32_t lastStaggerStepMs;
   uint32_t activeCommandSeq;
+  uint8_t  lastMcbAlertMask;
+  uint32_t lastMcbAlertMs;
 };
 
 extern PoleFeederManager poleFeederMgr;

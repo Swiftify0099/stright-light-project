@@ -129,6 +129,7 @@ struct MeshNeighbor {
 struct DupCacheEntry {
   uint16_t srcAddress;
   uint16_t seqNumber;
+  uint32_t macHash;
   uint32_t timestampMs;
 };
 
@@ -172,12 +173,18 @@ public:
   bool getLastPropagatedChildEventFrame(MeshWireFrame &outFrame) const;
   void flushPendingChildEvents();
 
-  // Gateway Reachability Verification
+  // Gateway Reachability Verification (requires approved pole ID & non-revoked state)
   bool isGatewayReachable() const {
-    return (state == ROUTING_CONNECTED || state == ROUTING_FAILOVER) &&
+    return !poleStorage.isRevokedLocked() &&
+           mscbIsValidAssignedPoleId(myNodeId) &&
+           (state == ROUTING_CONNECTED || state == ROUTING_FAILOVER) &&
            (primaryParent != 0) && (primaryParent != myNodeId) &&
            (myRank >= 1) && (myRank <= MESH_MAX_HOPS);
   }
+
+  // Trigger prompt beacon broadcast after confirmation/boot & immediate HB after route change
+  void requestImmediateBeacon();
+  bool consumeHeartbeatTrigger();
 
   // Runtime Identity & Reinitialization without Reboot (R3.2.2 P0)
   bool setNodeIdentity(uint16_t newId, uint16_t newParent = 0,
@@ -212,8 +219,8 @@ public:
   uint32_t getPacketsDroppedAuth() const { return packetsDroppedAuth; }
 
 private:
-  bool isDuplicate(uint16_t src, uint16_t seq);
-  void addDuplicate(uint16_t src, uint16_t seq);
+  bool isDuplicate(uint16_t src, uint16_t seq, uint32_t macHash = 0);
+  void addDuplicate(uint16_t src, uint16_t seq, uint32_t macHash = 0);
   int findNeighborIndex(uint16_t nodeAddr) const;
   void removeNeighbor(uint16_t nodeAddr);
   int16_t calculateLinkScore(int16_t rssi, int8_t snr, uint8_t rank) const;
@@ -232,6 +239,10 @@ private:
   uint32_t lastParentPacketMs;
   uint32_t lastBeaconMs;
   uint32_t lastBeaconRxMs;
+  bool initialBeaconSent;
+  uint32_t lastPrimaryBeaconTs;
+  bool routeChangeHeartbeatPending;
+  uint32_t lastRouteChangeHeartbeatMs;
   uint32_t packetsForwarded;
   uint32_t packetsDropped;
   uint32_t packetsDroppedSelfLoop;

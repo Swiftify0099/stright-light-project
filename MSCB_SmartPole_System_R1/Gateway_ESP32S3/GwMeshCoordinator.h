@@ -50,6 +50,7 @@
 struct SeqCacheEntry {
   uint16_t srcAddress;
   uint16_t seqNumber;
+  uint32_t macHash;
   uint32_t timestampMs;
 };
 
@@ -81,6 +82,31 @@ struct GwTrackedCommand {
   bool partialFailure; // True if some feeders failed or timed out
   bool timedOut;       // True if overall timeout was reached
   bool notified;
+};
+
+struct GwElectricalFaultAlert {
+  bool     inUse;
+  uint16_t poleId;
+  uint8_t  packetType; // PKT_ALERT_OVERCURRENT or PKT_ALERT_VOLTAGE_FAULT
+  uint8_t  alertCode;  // ElectricalAlertCode
+  uint8_t  feederMask;
+  float    busVoltageV;
+  float    totalCurrentA;
+  uint32_t timestamp;
+  int16_t  rssi;
+  int8_t   snr;
+};
+
+struct GwDiagPongNotice {
+  bool     inUse;
+  uint16_t poleId;
+  int64_t  adminChatId;
+  int16_t  poleRxRssi;
+  int8_t   poleRxSnr;
+  int16_t  gwRxRssi;
+  int8_t   gwRxSnr;
+  uint32_t rttMs;
+  bool     isAuto;
 };
 
 class GwMeshCoordinator {
@@ -136,10 +162,16 @@ public:
 
   // Multi-command Non-blocking Tracking
   bool pollCompletedCommand(GwTrackedCommand &outCmd);
+  bool pollElectricalFaultAlert(GwElectricalFaultAlert &outAlert);
+  bool sendPingToPole(uint16_t poleId, int64_t adminChatId = 0, bool isAuto = false);
+  bool pollCompletedPong(GwDiagPongNotice &outPong);
+  void serviceDownPoleAutoPing();
 
 private:
-  bool isDuplicate(uint16_t src, uint16_t seq);
-  void addDuplicate(uint16_t src, uint16_t seq);
+  bool isDuplicate(uint16_t src, uint16_t seq, uint32_t macHash = 0);
+  void addDuplicate(uint16_t src, uint16_t seq, uint32_t macHash = 0);
+  void pushElectricalFaultAlert(const GwElectricalFaultAlert &ev);
+  void pushCompletedPong(const GwDiagPongNotice &pong);
   void broadcastBeacon();
   bool sendRegisterResponseFrame(const PktRegisterResponsePayload &resp,
                                  uint16_t nextHop, uint16_t dstAddress);
@@ -213,6 +245,32 @@ private:
     uint32_t lastAttemptMs;
   };
   PendingControlRetry pendingControls[GW_MAX_PENDING_CTRL];
+
+  static const uint8_t GW_MAX_FAULT_ALERTS = 12;
+  GwElectricalFaultAlert faultAlerts[GW_MAX_FAULT_ALERTS];
+  uint8_t faultAlertHead;
+  uint8_t faultAlertTail;
+  uint8_t faultAlertCount;
+
+  static const uint8_t GW_MAX_PENDING_PINGS = 8;
+  struct PendingPingEntry {
+    bool inUse;
+    uint16_t poleId;
+    int64_t adminChatId;
+    uint32_t sentMs;
+    bool isAuto;
+  };
+  PendingPingEntry pendingPings[GW_MAX_PENDING_PINGS];
+
+  static const uint8_t GW_MAX_COMPLETED_PONGS = 8;
+  GwDiagPongNotice completedPongs[GW_MAX_COMPLETED_PONGS];
+  uint8_t pongHead;
+  uint8_t pongTail;
+  uint8_t pongCount;
+
+  uint32_t lastAutoPingSweepMs;
+  uint16_t lastPoleAutoPingId[GW_MAX_MANAGED_POLES];
+  uint32_t lastPoleAutoPingMs[GW_MAX_MANAGED_POLES];
 };
 
 extern GwMeshCoordinator gwMesh;

@@ -1,14 +1,16 @@
-# MSCB Smart Pole System R1 - Host Test Build Script
+﻿# MSCB Smart Pole System R1 - Host Test Build Script
 # Usage: cd MSCB_SmartPole_System_R1 && .\Tests\build_and_test.ps1
-# Compiles test_r3_2_2_registration_telegram.cpp on Windows with MinGW g++
+# Compiles and runs both R3.2.2 and R4 (6-node mesh) test suites on Windows with MinGW g++
 
 $ErrorActionPreference = "Stop"
 $root = Split-Path -Parent $PSScriptRoot
 
 Set-Location $root
 
-$sources = @(
-    "Tests/test_r3_2_2_registration_telegram.cpp",
+# ─────────────────────────────────────────────────
+# Shared source list (Gateway + FieldPole + Shared)
+# ─────────────────────────────────────────────────
+$commonSources = @(
     "Gateway_ESP32S3/GwTelegramBot.cpp",
     "Gateway_ESP32S3/GwMeshCoordinator.cpp",
     "Gateway_ESP32S3/GwNodeRegistry.cpp",
@@ -32,15 +34,56 @@ $sources = @(
     "MSCBShared/ReplayProtection.cpp"
 )
 
-$output = "Tests/test_r3.exe"
+$includes = @("-I.", "-ITests", "-IGateway_ESP32S3", "-IFieldPole_ESP32", "-IMSCBShared")
+$cxxFlags = @("-std=c++14", "-w")
 
-Write-Host "Building $output ..." -ForegroundColor Cyan
-$result = & g++ -std=c++14 -I. -ITests -IGateway_ESP32S3 -IFieldPole_ESP32 -IMSCBShared @sources -o $output 2>&1
-if ($LASTEXITCODE -ne 0) {
-    Write-Host "BUILD FAILED:" -ForegroundColor Red
-    $result | Write-Host
-    exit 1
+# ─────────────────────────────────────────────────
+# Test suite definitions: (label, test-cpp, exe)
+# ─────────────────────────────────────────────────
+$testSuites = @(
+    @{ Label = "R3.2.2 — Registration & Telegram Verification (96 tests)";
+       Source = "Tests/test_r3_2_2_registration_telegram.cpp";
+       Output = "Tests/test_r3.exe" },
+    @{ Label = "R4 — 6-Node Mesh, Sub-Gateways, Anti-Dup & Telegram Control (30 tests)";
+       Source = "Tests/test_r4_6node_mesh_telegram.cpp";
+       Output = "Tests/test_r4.exe" }
+)
+
+$totalPassed = 0
+$totalFailed = 0
+$anyBuildFailed = $false
+
+foreach ($suite in $testSuites) {
+    Write-Host ""
+    Write-Host "══════════════════════════════════════════════════════" -ForegroundColor Cyan
+    Write-Host "  BUILD: $($suite.Label)" -ForegroundColor Cyan
+    Write-Host "══════════════════════════════════════════════════════" -ForegroundColor Cyan
+
+    $sources = @($suite.Source) + $commonSources
+
+    $buildOut = & g++ @cxxFlags @includes @sources -o $suite.Output 2>&1
+    if ($LASTEXITCODE -ne 0) {
+        Write-Host "BUILD FAILED for $($suite.Label):" -ForegroundColor Red
+        $buildOut | Write-Host
+        $anyBuildFailed = $true
+        continue
+    }
+    Write-Host "Build OK. Running..." -ForegroundColor Green
+
+    $runOut = & ".\$($suite.Output)" 2>&1
+    $runOut | Write-Host
+
+    # Parse PASSED / FAILED counts from summary line
+    $summary = $runOut | Where-Object { $_ -match '(\d+) PASSED.*?(\d+) FAILED' } | Select-Object -Last 1
+    if ($summary -match '(\d+) PASSED.*?(\d+) FAILED') {
+        $p = [int]$Matches[1]; $f = [int]$Matches[2]
+        $totalPassed += $p; $totalFailed += $f
+    }
 }
-Write-Host "Build OK. Running tests..." -ForegroundColor Green
-& ".\$output"
-exit $LASTEXITCODE
+
+Write-Host ""
+Write-Host "══════════════════════════════════════════════════════" -ForegroundColor $(if ($totalFailed -eq 0 -and -not $anyBuildFailed) { 'Green' } else { 'Red' })
+Write-Host "  ALL SUITES COMPLETE: $totalPassed PASSED, $totalFailed FAILED" -ForegroundColor $(if ($totalFailed -eq 0 -and -not $anyBuildFailed) { 'Green' } else { 'Red' })
+Write-Host "══════════════════════════════════════════════════════"
+
+if ($anyBuildFailed -or $totalFailed -gt 0) { exit 1 } else { exit 0 }

@@ -15,7 +15,8 @@ PoleMeshRouter::PoleMeshRouter()
     : state(ROUTING_UNINITIALIZED), myNodeId(POLE_UNASSIGNED_NODE_ADDRESS),
       primaryParent(0), backupParent(0),
       myRank(255), seqCounter(1), lastParentPacketMs(0), lastBeaconMs(0),
-      lastBeaconRxMs(0),
+      lastBeaconRxMs(0), initialBeaconSent(false), lastPrimaryBeaconTs(0),
+      routeChangeHeartbeatPending(false), lastRouteChangeHeartbeatMs(0),
       packetsForwarded(0), packetsDropped(0),
       packetsDroppedSelfLoop(0), packetsDroppedHopLimit(0),
       packetsDroppedMalformed(0), packetsDroppedDuplicate(0),
@@ -59,6 +60,12 @@ bool PoleMeshRouter::setNodeIdentity(uint16_t newId, uint16_t newParent, uint8_t
   // Flush duplicate cache to prevent suppressing packets for or from new ID
   memset(dupCache, 0, sizeof(dupCache));
   dupCacheIdx = 0;
+  initialBeaconSent = false;
+  lastPrimaryBeaconTs = 0;
+  lastParentPacketMs = millis();
+  if (state == ROUTING_CONNECTED && primaryParent != 0) {
+    requestImmediateBeacon();
+  }
 
   Serial.printf("[MESH] Runtime Node Identity updated: 0x%04X -> 0x%04X (Parent: 0x%04X, Rank: %u)\n",
                 oldId, myNodeId, primaryParent, myRank);
@@ -84,6 +91,11 @@ void PoleMeshRouter::resetToUnassignedIdentity(const uint8_t mac[6], bool preser
     myRank = 255;
     state = ROUTING_SEARCHING;
   }
+  childCount = 0;
+  memset(trackedChildren, 0, sizeof(trackedChildren));
+  initialBeaconSent = false;
+  lastPrimaryBeaconTs = 0;
+  routeChangeHeartbeatPending = false;
   memset(dupCache, 0, sizeof(dupCache));
   dupCacheIdx = 0;
 }
@@ -147,6 +159,52 @@ bool PoleMeshRouter::begin() {
   lastParentPacketMs = millis();
   lastBeaconMs = millis();
   lastBeaconRxMs = 0;
+  initialBeaconSent = false;
+  lastPrimaryBeaconTs = 0;
+  routeChangeHeartbeatPending = false;
+  lastRouteChangeHeartbeatMs = 0;
+
+  // Restore direct child routes across Sub-Gateway reboots only for the singleton global router
+  if (this == &poleMesh && hasAssignedRole && !isRevokedRecovery && mscbIsValidAssignedPoleId(myNodeId)) {
+    uint16_t restoredIds[MESH_MAX_TRACKED_CHILDREN];
+    uint8_t restoredCount = poleStorage.loadTrackedChildIds(myNodeId, restoredIds, MESH_MAX_TRACKED_CHILDREN);
+    for (uint8_t i = 0; i < restoredCount && childCount < MESH_MAX_TRACKED_CHILDREN; i++) {
+      uint16_t cid = restoredIds[i];
+      if (!mscbIsValidAssignedPoleId(cid) || cid == myNodeId || cid == primaryParent) {
+        continue;
+      }
+      if (findTrackedChild(cid) != nullptr) {
+        continue;
+      }
+      uint8_t idx = childCount++;
+      trackedChildren[idx].childPoleId = cid;
+      trackedChildren[idx].lastSeenMs = lastParentPacketMs;
+      trackedChildren[idx].lastHeartbeatEpoch = 0;
+      trackedChildren[idx].lastSeqNumber = 0;
+      trackedChildren[idx].lastRssi = 0;
+      trackedChildren[idx].lastSnr = 0;
+      trackedChildren[idx].state = CHILD_STATE_ONLINE;
+      trackedChildren[idx].missedPings = 0;
+      trackedChildren[idx].reportedFault = false;
+    }
+  }
+  return true;
+}
+
+void PoleMeshRouter::requestImmediateBeacon() {
+  uint32_t now = millis();
+  initialBeaconSent = false;
+  lastBeaconMs = (now >= 1500UL) ? (now - 1500UL) : 0;
+}
+
+bool PoleMeshRouter::consumeHeartbeatTrigger() {
+  if (!routeChangeHeartbeatPending) return false;
+  uint32_t now = millis();
+  if (lastRouteChangeHeartbeatMs != 0 && (uint32_t)(now - lastRouteChangeHeartbeatMs) < 300UL) {
+    return false;
+  }
+  routeChangeHeartbeatPending = false;
+  lastRouteChangeHeartbeatMs = now;
   return true;
 }
 
@@ -433,6 +491,7 @@ bool PoleMeshRouter::selectBestParents() {
   }
 
   if (bestIdx >= 0) {
+    uint16_t prevParent = primaryParent;
     primaryParent = neighbors[bestIdx].nodeAddress;
     myRank = (uint8_t)(neighbors[bestIdx].rank + 1U);
     state = ROUTING_CONNECTED;
@@ -454,6 +513,12 @@ bool PoleMeshRouter::selectBestParents() {
     state = ROUTING_CONNECTED;
     poleStorage.saveRouting(primaryParent, backupParent, myRank);
     lastParentPacketMs = now;
+    if (primaryParent != prevParent) {
+      lastPrimaryBeaconTs = 0;
+      if (prevParent != 0 && mscbIsValidAssignedPoleId(myNodeId)) {
+        routeChangeHeartbeatPending = true;
+      }
+    }
     return true;
   }
 
@@ -463,7 +528,21 @@ bool PoleMeshRouter::selectBestParents() {
 void PoleMeshRouter::triggerFailover() {
   uint32_t now = millis();
   uint16_t failedPrimary = primaryParent;
-  if (backupParent != 0 && backupParent != primaryParent && backupParent != myNodeId) {
+  uint32_t prevParentPacketMs = lastParentPacketMs;
+  bool primaryTimedOut = (failedPrimary != 0) &&
+                         ((uint32_t)(now - prevParentPacketMs) > MESH_PARENT_TIMEOUT_MS);
+
+  if (failedPrimary != 0) {
+    int fIdx = findNeighborIndex(failedPrimary);
+    if (fIdx >= 0 && (uint32_t)(now - neighbors[fIdx].lastSeenMs) > MESH_PARENT_TIMEOUT_MS) {
+      primaryTimedOut = true;
+      removeNeighbor(failedPrimary);
+    } else if (primaryTimedOut) {
+      removeNeighbor(failedPrimary);
+    }
+  }
+
+  if (backupParent != 0 && backupParent != failedPrimary && backupParent != myNodeId) {
     int bIdx = findNeighborIndex(backupParent);
     if (bIdx >= 0 &&
         (uint32_t)(now - neighbors[bIdx].lastSeenMs) <= MESH_PARENT_TIMEOUT_MS &&
@@ -478,18 +557,23 @@ void PoleMeshRouter::triggerFailover() {
       myRank = (uint8_t)(neighbors[bIdx].rank + 1U);
       state = ROUTING_FAILOVER;
       lastParentPacketMs = now;
-      if (failedPrimary != 0 && (now - lastParentPacketMs) > MESH_PARENT_TIMEOUT_MS) {
-        removeNeighbor(failedPrimary);
+      lastPrimaryBeaconTs = 0;
+      if (mscbIsValidAssignedPoleId(myNodeId)) {
+        routeChangeHeartbeatPending = true;
       }
       poleStorage.saveRouting(primaryParent, backupParent, myRank);
       return;
     }
   }
+
   declareOrphan();
-  if (failedPrimary != 0) {
-    int fIdx = findNeighborIndex(failedPrimary);
-    if (fIdx >= 0 && (uint32_t)(now - neighbors[fIdx].lastSeenMs) > MESH_PARENT_TIMEOUT_MS) {
-      removeNeighbor(failedPrimary);
+  lastPrimaryBeaconTs = 0;
+
+  // If the primary parent genuinely timed out and a fresh valid alternate neighbor exists, switch immediately
+  if (primaryTimedOut && selectBestParents()) {
+    state = ROUTING_FAILOVER;
+    if (mscbIsValidAssignedPoleId(myNodeId)) {
+      routeChangeHeartbeatPending = true;
     }
   }
 }
@@ -501,10 +585,22 @@ void PoleMeshRouter::declareOrphan() {
   myRank = 255; // Unreachable rank
 }
 
-bool PoleMeshRouter::isDuplicate(uint16_t src, uint16_t seq) {
+static uint32_t computeMacDupHash(const uint8_t mac[6]) {
+  if (!mac) return 0;
+  uint32_t h = 2166136261UL;
+  for (uint8_t i = 0; i < 6; i++) {
+    h ^= mac[i];
+    h *= 16777619UL;
+  }
+  return (h == 0) ? 1UL : h;
+}
+
+bool PoleMeshRouter::isDuplicate(uint16_t src, uint16_t seq, uint32_t macHash) {
   uint32_t now = millis();
   for (uint8_t i = 0; i < MESH_DUP_CACHE_SIZE; i++) {
-    if (dupCache[i].srcAddress == src && dupCache[i].seqNumber == seq) {
+    if (dupCache[i].srcAddress == src &&
+        dupCache[i].seqNumber == seq &&
+        dupCache[i].macHash == macHash) {
       if ((uint32_t)(now - dupCache[i].timestampMs) <= 10000UL) {
         return true;
       }
@@ -514,9 +610,10 @@ bool PoleMeshRouter::isDuplicate(uint16_t src, uint16_t seq) {
   return false;
 }
 
-void PoleMeshRouter::addDuplicate(uint16_t src, uint16_t seq) {
+void PoleMeshRouter::addDuplicate(uint16_t src, uint16_t seq, uint32_t macHash) {
   dupCache[dupCacheIdx].srcAddress = src;
   dupCache[dupCacheIdx].seqNumber = seq;
+  dupCache[dupCacheIdx].macHash = macHash;
   dupCache[dupCacheIdx].timestampMs = millis();
   dupCacheIdx = (dupCacheIdx + 1) % MESH_DUP_CACHE_SIZE;
 }
@@ -770,13 +867,16 @@ bool PoleMeshRouter::handleReceivedWireFrame(const MeshWireFrame &frame,
     return false;
   }
 
-  // Duplicate Suppression
-  if (isDuplicate(frame.header.srcAddress, frame.header.seqNumber)) {
+  // Duplicate Suppression (use MAC hash for unassigned ephemeral 0xFE.. sources so distinct poles never collide)
+  uint32_t dupMacHash = (frame.header.srcAddress >= MSCB_EPHEMERAL_JOIN_MIN && hasPayloadMac)
+                            ? computeMacDupHash(payloadMac)
+                            : 0;
+  if (isDuplicate(frame.header.srcAddress, frame.header.seqNumber, dupMacHash)) {
     packetsDropped++;
     packetsDroppedDuplicate++;
     return false;
   }
-  addDuplicate(frame.header.srcAddress, frame.header.seqNumber);
+  addDuplicate(frame.header.srcAddress, frame.header.seqNumber, dupMacHash);
 
   // If authenticated immediate hop was our primary parent, update activity timer
   if (frame.header.previousHopAddress == primaryParent) {
@@ -786,12 +886,21 @@ bool PoleMeshRouter::handleReceivedWireFrame(const MeshWireFrame &frame,
     }
   }
 
+  // Only confirmed registered (non-pending, non-revoked) nodes act as Sub-Gateways for children/JOIN relay
+  bool handshakeBlocksSubGw =
+      (this == &poleMesh) &&
+      (poleRegClient.getState() == REG_CLIENT_PENDING_APPROVAL ||
+       poleRegClient.getState() == REG_CLIENT_APPROVAL_RECEIVED ||
+       poleRegClient.getState() == REG_CLIENT_WAITING_FOR_HANDSHAKE);
+  bool canServeAsSubGateway = isGatewayReachable() && !handshakeBlocksSubGw;
+
   // Child Packet Tracking & Reverse Route Recording (R3.2.2 P0 + R3.3.1 Recovery Reverse Routes):
   uint16_t prevHop = frame.header.previousHopAddress;
   bool isUplinkForUsOrBcastDiscovery =
+      canServeAsSubGateway &&
       (frame.header.dstAddress == MSCB_GATEWAY_NODE_ID) &&
       (frame.header.nextHop == myNodeId ||
-       (frame.header.nextHop == MSCB_BROADCAST_NODE_ID && frame.header.hopCount == 0 && isGatewayReachable()));
+       (frame.header.nextHop == MSCB_BROADCAST_NODE_ID && frame.header.hopCount == 0));
   if (isUplinkForUsOrBcastDiscovery) {
     if (hasPayloadMac && prevHop != 0 && prevHop != myNodeId) {
       recordReverseRoute(frame.header.srcAddress, prevHop, payloadMac);
@@ -821,6 +930,15 @@ bool PoleMeshRouter::handleReceivedWireFrame(const MeshWireFrame &frame,
       lastBeaconRxMs = millis();
       PktBeaconAnnouncePayload beacon;
       memcpy(&beacon, frame.payload, sizeof(PktBeaconAnnouncePayload));
+      if (beacon.senderId == primaryParent && primaryParent != 0) {
+        // Detect parent reboot from uptime timestamp rollback and prompt immediate heartbeat re-sync
+        if (lastPrimaryBeaconTs != 0 && (beacon.beaconTimestamp + 5UL) < lastPrimaryBeaconTs) {
+          if (mscbIsValidAssignedPoleId(myNodeId)) {
+            routeChangeHeartbeatPending = true;
+          }
+        }
+        lastPrimaryBeaconTs = beacon.beaconTimestamp;
+      }
       updateNeighborsFromBeacon(beacon.senderId, beacon.rank,
                                 beacon.primaryParent, rssi, snr);
     }
@@ -828,12 +946,32 @@ bool PoleMeshRouter::handleReceivedWireFrame(const MeshWireFrame &frame,
   }
 
   if (isForMe) {
+    // Also forward critical broadcast downlinks (Time Sync / Emergency Shutdown) down the mesh from upstream
+    if ((frame.header.type == PKT_CMD_TIME_SYNC ||
+         frame.header.type == PKT_CMD_EMERGENCY_SHUTDOWN) &&
+        frame.header.dstAddress == MSCB_BROADCAST_NODE_ID &&
+        canServeAsSubGateway &&
+        myRank < MESH_MAX_HOPS &&
+        (prevHop == primaryParent || prevHop == MSCB_GATEWAY_NODE_ID)) {
+      uint8_t nextBcastHop = (uint8_t)(frame.header.hopCount + 1U);
+      if (nextBcastHop > frame.header.hopCount &&
+          nextBcastHop <= frame.header.maxHops &&
+          nextBcastHop <= MESH_MAX_HOPS) {
+        outActionFrame = frame;
+        outActionFrame.header.hopCount = nextBcastHop;
+        outActionFrame.header.nextHop = MSCB_BROADCAST_NODE_ID;
+        outActionFrame.header.previousHopAddress = myNodeId;
+        outActionFrame.header.hopAuthToken = cmdSecurity.computeFrameHopAuthToken(outActionFrame);
+        outSendAction = true;
+        packetsForwarded++;
+      }
+    }
     // Deliver to local node services (registration, feeder command, restore, etc.)
     return true;
   }
 
-  // Prevent unregistered/revoked nodes from relaying mesh traffic for others
-  if (controlledBcastRelay && (!isGatewayReachable() || poleStorage.isRevokedLocked())) {
+  // Prevent unregistered/pending/revoked nodes from relaying mesh traffic for others
+  if (!canServeAsSubGateway) {
     packetsDropped++;
     packetsDroppedRouting++;
     return false;
@@ -979,17 +1117,21 @@ void PoleMeshRouter::onChildPacketReceived(uint16_t srcAddress, uint32_t seq,
   }
 
   if (foundIdx >= 0) {
-    // Sequence replay / staleness guard (RFC 1982 for 16-bit sequences)
+    // Sequence replay / staleness guard (RFC 1982 for 16-bit sequences), with reboot resync support
     uint32_t prevSeq = trackedChildren[foundIdx].lastSeqNumber;
     bool seqIsNewer = false;
-    if (seq > 0xFFFFUL || prevSeq > 0xFFFFUL) {
+    if (prevSeq == 0) {
+      seqIsNewer = true;
+    } else if (seq > 0xFFFFUL || prevSeq > 0xFFFFUL) {
       seqIsNewer = (seq > prevSeq);
     } else {
       uint16_t s16 = (uint16_t)seq;
       uint16_t p16 = (uint16_t)prevSeq;
       seqIsNewer = (s16 != p16) && (((uint16_t)(s16 - p16)) < 0x8000U);
     }
-    if (!seqIsNewer) {
+    bool allowRebootResync = (trackedChildren[foundIdx].state == CHILD_STATE_OFFLINE) ||
+                             ((uint32_t)(now - trackedChildren[foundIdx].lastSeenMs) >= 15000UL);
+    if (!seqIsNewer && !allowRebootResync) {
       return;
     }
 
@@ -1009,6 +1151,7 @@ void PoleMeshRouter::onChildPacketReceived(uint16_t srcAddress, uint32_t seq,
     }
   } else {
     // New child node: add if capacity allows (never overwrite active child!)
+    bool childAddedOrUpdated = false;
     if (childCount < MESH_MAX_TRACKED_CHILDREN) {
       uint8_t idx = childCount++;
       trackedChildren[idx].childPoleId = directChildId;
@@ -1020,6 +1163,7 @@ void PoleMeshRouter::onChildPacketReceived(uint16_t srcAddress, uint32_t seq,
       trackedChildren[idx].state = CHILD_STATE_ONLINE;
       trackedChildren[idx].missedPings = 0;
       trackedChildren[idx].reportedFault = false;
+      childAddedOrUpdated = true;
     } else {
       // Table full: safely evict oldest offline child if available
       int offlineIdx = -1;
@@ -1040,7 +1184,15 @@ void PoleMeshRouter::onChildPacketReceived(uint16_t srcAddress, uint32_t seq,
         trackedChildren[offlineIdx].state = CHILD_STATE_ONLINE;
         trackedChildren[offlineIdx].missedPings = 0;
         trackedChildren[offlineIdx].reportedFault = false;
+        childAddedOrUpdated = true;
       }
+    }
+    if (childAddedOrUpdated && this == &poleMesh && mscbIsValidAssignedPoleId(myNodeId)) {
+      uint16_t ids[MESH_MAX_TRACKED_CHILDREN];
+      for (uint8_t k = 0; k < childCount; k++) {
+        ids[k] = trackedChildren[k].childPoleId;
+      }
+      poleStorage.saveTrackedChildIds(myNodeId, ids, childCount);
     }
   }
 }
@@ -1164,14 +1316,18 @@ void PoleMeshRouter::service() {
   checkChildTimeouts(now);
   flushPendingChildEvents();
 
-  // 3. Periodic Beacon Broadcast (every 30s) ONLY when registered (not unassigned/revoked!)
-  bool eligibleToBeacon = !poleStorage.isRevokedLocked() &&
-                          mscbIsValidAssignedPoleId(myNodeId) &&
-                          (state == ROUTING_CONNECTED) &&
-                          (primaryParent != 0) &&
-                          (myRank >= 1 && myRank <= MESH_MAX_HOPS);
-  if (eligibleToBeacon &&
-      (now - lastBeaconMs >= MSCB_BEACON_INTERVAL_MS)) {
+  // 3. Periodic Beacon Broadcast (1.5s initial prompt beacon, then every 30s) ONLY when confirmed & registered
+  bool handshakeBlocksSubGw =
+      (this == &poleMesh) &&
+      (poleRegClient.getState() == REG_CLIENT_PENDING_APPROVAL ||
+       poleRegClient.getState() == REG_CLIENT_APPROVAL_RECEIVED ||
+       poleRegClient.getState() == REG_CLIENT_WAITING_FOR_HANDSHAKE);
+  bool eligibleToBeacon = isGatewayReachable() && !handshakeBlocksSubGw &&
+                          (state == ROUTING_CONNECTED);
+  bool beaconDue = (!initialBeaconSent && (uint32_t)(now - lastBeaconMs) >= 1500UL) ||
+                   ((uint32_t)(now - lastBeaconMs) >= MSCB_BEACON_INTERVAL_MS);
+  if (eligibleToBeacon && beaconDue) {
+    initialBeaconSent = true;
     lastBeaconMs = now;
 
     MeshWireFrame beaconFrame;
@@ -1193,7 +1349,9 @@ void PoleMeshRouter::service() {
     payload.senderId = myNodeId;
     payload.rank = myRank;
     payload.primaryParent = primaryParent;
-    payload.capacitySlotsFree = 0;
+    payload.capacitySlotsFree = (childCount < MESH_MAX_TRACKED_CHILDREN)
+                                    ? (uint8_t)(MESH_MAX_TRACKED_CHILDREN - childCount)
+                                    : 0;
     payload.beaconTimestamp = now / 1000;
 
     beaconFrame.header.payloadLen = sizeof(PktBeaconAnnouncePayload);

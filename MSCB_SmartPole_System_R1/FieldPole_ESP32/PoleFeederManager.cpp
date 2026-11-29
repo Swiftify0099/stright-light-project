@@ -30,7 +30,9 @@ PoleFeederManager::PoleFeederManager() :
   pendingStaggerMask(0),
   pendingStaggerAction(0),
   lastStaggerStepMs(0),
-  activeCommandSeq(0)
+  activeCommandSeq(0),
+  lastMcbAlertMask(0),
+  lastMcbAlertMs(0)
 {
 }
 
@@ -312,8 +314,35 @@ void PoleFeederManager::emergencyShutdownAll(const char* reason) {
   sendAckUplink(0x00, 0, FEEDER_ACK_COMPLETED);
 }
 
+void PoleFeederManager::checkMcbFaults() {
+  if (!auxHardwareDetected || !poleStorage.isRegistered() || !poleMesh.isGatewayReachable()) {
+    return;
+  }
+  uint32_t now = millis();
+  uint8_t mcbMask = readMcbTripMask();
+  uint8_t activeMask = poleActuators.getActiveRelayMask();
+  uint8_t newlyTripped = (uint8_t)((mcbMask & ~lastMcbAlertMask) & 0x3F);
+  // Emit real hardware MCB trip alert if an MCB newly tripped (or cooldown elapsed while tripped on an ON feeder)
+  bool repeatAlertDue = ((mcbMask & activeMask) != 0) && (lastMcbAlertMs == 0 || (uint32_t)(now - lastMcbAlertMs) >= 60000UL);
+  if (newlyTripped != 0 || repeatAlertDue) {
+    lastMcbAlertMs = now;
+    PktElectricalAlertPayload ev;
+    memset(&ev, 0, sizeof(ev));
+    ev.poleId = poleStorage.getAssignedPoleId();
+    ev.alertCode = ELEC_ALERT_MCB_TRIP;
+    ev.feederMask = mcbMask;
+    ev.busVoltageV = NAN;
+    ev.peakCurrentA = NAN;
+    uint32_t ep = poleTimeMgr.getCurrentEpoch();
+    ev.timestampSec = (ep >= 1700000000UL) ? ep : (now / 1000UL);
+    poleMesh.sendUplinkPacket(PKT_ALERT_OVERCURRENT, (const uint8_t*)&ev, sizeof(ev), PRIO_CRITICAL);
+  }
+  lastMcbAlertMask = mcbMask;
+}
+
 void PoleFeederManager::service() {
   poleActuators.servicePhysicalAuthorization();
+  checkMcbFaults();
   if (pendingStaggerMask == 0) return;
 
   uint32_t now = millis();

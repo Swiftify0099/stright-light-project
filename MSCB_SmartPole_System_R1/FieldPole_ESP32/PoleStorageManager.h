@@ -58,6 +58,10 @@ public:
   uint16_t getLastRevokedPoleId() const { return lastRevokedPoleId; }
   void setLastRevokedPoleId(uint16_t poleId);
   uint32_t nextReqNonceBase();
+  uint32_t getLastReqNonce() const { return lastReqNonce; }
+  void setLastReqNonce(uint32_t nonce);
+  bool saveTrackedChildIds(uint16_t ownerPoleId, const uint16_t* ids, uint8_t count);
+  uint8_t loadTrackedChildIds(uint16_t expectedOwnerPoleId, uint16_t* outIds, uint8_t maxCount) const;
   bool isRestoreChallengeConsumed(uint32_t sessTok, uint32_t nonce) const;
   bool markRestoreChallengeConsumed(uint32_t sessTok, uint32_t nonce);
   const char* getRevocationReason() const { return revocationReason; }
@@ -92,12 +96,16 @@ private:
   uint16_t           assignedPoleId;
   uint16_t           lastRevokedPoleId;
   uint32_t           sessionToken;
+  uint32_t           lastReqNonce;
   char               stringId[16];
   uint16_t           primaryParent;
   uint16_t           backupParent;
   uint8_t            networkRank;
   uint16_t           heartbeatIntervalSec;
   char               revocationReason[32];
+  uint16_t           persistedChildOwnerId;
+  uint8_t            persistedChildCount;
+  uint16_t           persistedChildIds[12];
 
   static const uint8_t POLE_CONSUMED_RESTORE_CAP = 8;
   struct ConsumedRestoreEntry {

@@ -330,6 +330,23 @@ struct PktChildStatusEventPayload {
   uint32_t eventSeqNumber;    // Monotonic event sequence number
 };
 
+enum ElectricalAlertCode : uint8_t {
+  ELEC_ALERT_OVERCURRENT      = 1,
+  ELEC_ALERT_MCB_TRIP         = 2,
+  ELEC_ALERT_UNDERVOLTAGE     = 3,
+  ELEC_ALERT_OVERVOLTAGE      = 4,
+  ELEC_ALERT_BUS_VOLTAGE_LOSS = 5
+};
+
+struct PktElectricalAlertPayload {
+  uint16_t poleId;
+  uint8_t  alertCode;         // ElectricalAlertCode
+  uint8_t  feederMask;        // Affected feeders bitmask (bits 0..5)
+  float    busVoltageV;       // Real measured voltage or NAN
+  float    peakCurrentA;      // Real measured current or NAN
+  uint32_t timestampSec;
+};
+
 /**
  * @brief Raw Wire Frame with Pre-allocated Payload Buffer
  */

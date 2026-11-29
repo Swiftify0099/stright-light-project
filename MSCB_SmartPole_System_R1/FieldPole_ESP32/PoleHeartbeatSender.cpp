@@ -5,6 +5,7 @@
  */
 
 #include "PoleHeartbeatSender.h"
+#include "PoleMeshRouter.h"
 #include "PoleRegistrationClient.h"
 #if __has_include("../MSCBShared/CommandSecurity.h")
   #include "../MSCBShared/CommandSecurity.h"
@@ -122,6 +123,11 @@ void PoleHeartbeatSender::service() {
 
   uint32_t intervalMs = handshakePending ? 5000UL : ((uint32_t)poleStorage.getHeartbeatIntervalSec() * 1000UL);
   if (intervalMs == 0) intervalMs = 30000UL;
+
+  if (poleMesh.consumeHeartbeatTrigger()) {
+    sendHeartbeat();
+    return;
+  }
 
   if (millis() - lastHeartbeatMs >= intervalMs) {
     sendHeartbeat();

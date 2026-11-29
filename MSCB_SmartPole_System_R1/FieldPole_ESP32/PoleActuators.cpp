@@ -280,9 +280,15 @@ void PoleActuators::servicePhysicalAuthorization() {
     }
 
     // If authorization lost while any relay is energized, immediate emergency shutdown!
+#if defined(MSCB_BENCH_RELAY_UNLOCK) && (MSCB_BENCH_RELAY_UNLOCK == 1)
+    if (areRelaysLockedDisabled() && getActiveRelayMask() != 0) {
+        emergencyShutdownAll("BENCH_RELAY_LOCK_ASSERTED");
+    }
+#else
     if (!isLocalPhysicalAuthorized() && getActiveRelayMask() != 0) {
         emergencyShutdownAll("PHYSICAL_AUTH_LOST");
     }
+#endif
 }
 
 void PoleActuators::setLocalPhysicalAuthorization(bool authorized) {
@@ -321,10 +327,14 @@ PhysicalAuthStatus PoleActuators::getPhysicalAuthStatus() const {
         if (!isLocalPhysicalAuthorized()) return AUTH_STATUS_UNAUTHORIZED;
         return AUTH_STATUS_LOCKED;
     }
+#if defined(MSCB_BENCH_RELAY_UNLOCK) && (MSCB_BENCH_RELAY_UNLOCK == 1)
+    return AUTH_STATUS_BENCH_ACTIVE;
+#else
     if (benchTestOverride && isLocalPhysicalAuthorized()) {
         return AUTH_STATUS_BENCH_ACTIVE;
     }
     return AUTH_STATUS_LOCKED;
+#endif
 }
 
 const char* PoleActuators::getPhysicalAuthStatusString() const {
@@ -337,7 +347,12 @@ const char* PoleActuators::getPhysicalAuthStatusString() const {
 }
 
 bool PoleActuators::areRelaysLockedDisabled() const {
-#if defined(MSCB_COMMISSIONING_LVDC_PROFILE) && (MSCB_COMMISSIONING_LVDC_PROFILE == 1) && defined(MSCB_BENCH_TEST_PROFILE_ENABLED) && (MSCB_BENCH_TEST_PROFILE_ENABLED == 1)
+#if defined(MSCB_BENCH_RELAY_UNLOCK) && (MSCB_BENCH_RELAY_UNLOCK == 1)
+    if (benchTestOverride && !relaysLockedDisabled && isDiagnosticPassed()) {
+        return false;
+    }
+    return true;
+#elif defined(MSCB_COMMISSIONING_LVDC_PROFILE) && (MSCB_COMMISSIONING_LVDC_PROFILE == 1) && defined(MSCB_BENCH_TEST_PROFILE_ENABLED) && (MSCB_BENCH_TEST_PROFILE_ENABLED == 1)
     // Dedicated isolated low-voltage DC bench commissioning profile:
     // Requires BOTH explicit benchTestOverride flag AND verified local physical authorization (debounced GPIO 39) AND diagnostic self-test passed!
     if (benchTestOverride && isLocalPhysicalAuthorized() && isDiagnosticPassed()) {
@@ -353,7 +368,12 @@ bool PoleActuators::areRelaysLockedDisabled() const {
 }
 
 void PoleActuators::setRelaysLockedDisabled(bool locked) {
-#if defined(MSCB_COMMISSIONING_LVDC_PROFILE) && (MSCB_COMMISSIONING_LVDC_PROFILE == 1) && defined(MSCB_BENCH_TEST_PROFILE_ENABLED) && (MSCB_BENCH_TEST_PROFILE_ENABLED == 1)
+#if defined(MSCB_BENCH_RELAY_UNLOCK) && (MSCB_BENCH_RELAY_UNLOCK == 1)
+    relaysLockedDisabled = locked;
+    if (locked) {
+        benchTestOverride = false;
+    }
+#elif defined(MSCB_COMMISSIONING_LVDC_PROFILE) && (MSCB_COMMISSIONING_LVDC_PROFILE == 1) && defined(MSCB_BENCH_TEST_PROFILE_ENABLED) && (MSCB_BENCH_TEST_PROFILE_ENABLED == 1)
     relaysLockedDisabled = locked;
 #elif defined(MSCB_RELAYS_LOCKED_DISABLED) && (MSCB_RELAYS_LOCKED_DISABLED != 0)
     (void)locked;
@@ -364,7 +384,9 @@ void PoleActuators::setRelaysLockedDisabled(bool locked) {
 }
 
 void PoleActuators::setBenchTestOverride(bool override) {
-#if defined(MSCB_COMMISSIONING_LVDC_PROFILE) && (MSCB_COMMISSIONING_LVDC_PROFILE == 1) && defined(MSCB_BENCH_TEST_PROFILE_ENABLED) && (MSCB_BENCH_TEST_PROFILE_ENABLED == 1)
+#if defined(MSCB_BENCH_RELAY_UNLOCK) && (MSCB_BENCH_RELAY_UNLOCK == 1)
+    benchTestOverride = override;
+#elif defined(MSCB_COMMISSIONING_LVDC_PROFILE) && (MSCB_COMMISSIONING_LVDC_PROFILE == 1) && defined(MSCB_BENCH_TEST_PROFILE_ENABLED) && (MSCB_BENCH_TEST_PROFILE_ENABLED == 1)
     benchTestOverride = override;
 #elif defined(MSCB_RELAYS_LOCKED_DISABLED) && (MSCB_RELAYS_LOCKED_DISABLED != 0)
     (void)override;
