@@ -140,7 +140,9 @@ struct PendingRegistration {
   uint16_t lastSrcAddress;
   int16_t  rssi;
   int8_t   snr;
+  uint32_t firstSeenTimestamp;
   uint32_t requestTimestamp;
+  uint16_t requestCount;
   bool     notifiedAdmin;
   uint8_t  wizardStep;          // 0=Not started, 1=Awaiting Name, 2=Awaiting Location, 3=Awaiting Area, 4=Review
   char     draftDisplayName[32];
@@ -189,13 +191,38 @@ public:
   bool setPendingWizardName(const uint8_t mac[6], const char* name);
   bool setPendingWizardLocation(const uint8_t mac[6], const char* loc);
   bool setPendingWizardAreaLandmark(const uint8_t mac[6], const char* area, const char* landmark);
+  bool setPendingWizardGps(const uint8_t mac[6], float lat, float lon);
   bool setPendingWizardFeederName(const uint8_t mac[6], uint8_t feederId, const char* name);
 
-  // Node Deletion & Permanent Revocation
+  // Node Temporary Removal (Detach) & Permanent Revocation + Restore Lifecycle
+  PoleDeleteResult removePoleTemporarily(uint16_t poleId, const char* adminId, const char* reason,
+                                         uint16_t* outFormerFirstHop = nullptr,
+                                         uint16_t* outFormerParent = nullptr,
+                                         uint8_t outFormerMac[6] = nullptr);
+  void confirmDetachDelivery(const uint8_t mac[6], uint16_t poleId);
   PoleDeleteResult deleteAndRevokePoleEx(uint16_t poleId, const char* adminId, const char* reason);
   bool deleteAndRevokePole(uint16_t poleId, const char* adminId, const char* reason);
   bool isMacRevoked(const uint8_t mac[6]) const;
   bool unrevokePole(const uint8_t mac[6], const char* adminId, const char* reason);
+  void markRevokeSent(const uint8_t mac[6], uint16_t poleId);
+  void markRevokeUnreachable(const uint8_t mac[6], uint16_t poleId);
+  bool initiatePoleRestore(const uint8_t mac[6], const char* adminId, const char* reason,
+                           GwRestoreIdentityPolicy idPolicy = RESTORE_POLICY_ALLOCATE_NEW_ID,
+                           uint32_t ttlSec = 300, uint32_t nowEpochOverride = 0);
+  bool setRestoreIdentityPolicy(const uint8_t mac[6], GwRestoreIdentityPolicy policy);
+  bool markRestoreChallengeSent(const uint8_t mac[6], uint32_t nowEpoch);
+  bool completePoleRestore(const uint8_t mac[6], uint32_t sessTok, uint32_t challengeNonce,
+                           uint32_t nowEpoch, GwRestoreIdentityPolicy &outPolicy,
+                           uint16_t &outFormerId);
+  bool isRestoreIdPolicyReuse(const uint8_t mac[6], uint16_t &outFormerId) const;
+  bool isPoleIdAvailableForAssignment(uint16_t poleId) const;
+
+  static const uint8_t GW_MAX_DETACHED_POLES = 8;
+  uint8_t getDetachedCount() const { return detachedCount; }
+  const DetachedPoleHistory* getDetachedByIndex(uint8_t idx) const;
+  const DetachedPoleHistory* findDetachedByMac(const uint8_t mac[6]) const;
+  uint8_t getPendingRestoreCount() const;
+  void getLastJoinRejectInfo(uint8_t outMac[6], char* outReason, size_t maxLen, uint32_t &outTs) const;
 
   // Query API
   RegisteredPole* findPoleById(uint16_t poleId);
@@ -284,9 +311,16 @@ private:
   uint8_t             revokedAlertCount;
   RevokedIncidentTracker revokedIncidents[GW_MAX_REVOKED_INCIDENTS];
   uint8_t             revokedIncidentCount;
+  DetachedPoleHistory detachedHistory[GW_MAX_DETACHED_POLES];
+  uint8_t             detachedCount;
+  uint8_t             lastRejectedMac[6];
+  uint32_t            lastRejectedTimestamp;
+  char                lastRejectedReason[32];
 
   bool saveRevokedIncidents();
   bool loadRevokedIncidents();
+  bool saveDetachedHistory();
+  bool loadDetachedHistory();
 
 #if defined(ARDUINO)
   Preferences         prefsA;

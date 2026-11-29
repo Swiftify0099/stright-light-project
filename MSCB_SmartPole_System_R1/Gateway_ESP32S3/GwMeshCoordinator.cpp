@@ -41,18 +41,36 @@ static bool isTerminalFeederAck(uint8_t s) {
 GwMeshCoordinator gwMesh;
 
 GwMeshCoordinator::GwMeshCoordinator()
-    : seqCounter(1), lastBeaconMs(0), packetsForwarded(0),
-      duplicatesSuppressed(0), hopExceededCount(0), dupCacheIdx(0),
+    : seqCounter(1), lastBeaconMs(0), initialBeaconSent(false),
+      packetsForwarded(0), duplicatesSuppressed(0), hopExceededCount(0),
+      validPacketsCount(0), invalidPacketsCount(0), hmacFailureCount(0),
+      regResponseRetryCount(0), handshakeTimeoutCount(0),
+      restoreNoticePending(false), restoreNoticeFormerId(0), dupCacheIdx(0),
       feederAckPending(false), pendingAckSeq(0), pendingAckPole(0),
       pendingAckFeeder(0), pendingAckStartMs(0), lastAckState(0),
       lastAckPole(0) {
   memset(dupCache, 0, sizeof(dupCache));
   memset(trackedCommands, 0, sizeof(trackedCommands));
   memset(pendingRejections, 0, sizeof(pendingRejections));
+  memset(recoveryRoutes, 0, sizeof(recoveryRoutes));
+  memset(pendingControls, 0, sizeof(pendingControls));
+  memset(restoreNoticeMac, 0, sizeof(restoreNoticeMac));
 }
 
 bool GwMeshCoordinator::begin() {
   lastBeaconMs = millis();
+  initialBeaconSent = false;
+  validPacketsCount = 0;
+  invalidPacketsCount = 0;
+  hmacFailureCount = 0;
+  regResponseRetryCount = 0;
+  handshakeTimeoutCount = 0;
+  restoreNoticePending = false;
+  memset(pendingControls, 0, sizeof(pendingControls));
+  memset(recoveryRoutes, 0, sizeof(recoveryRoutes));
+#if defined(ARDUINO) && defined(ESP32)
+  seqCounter = (uint16_t)((esp_random() & 0x7FFFU) | 1U);
+#endif
   static PersistentNonceRecord gwNvsBank0;
   static PersistentNonceRecord gwNvsBank1;
   if (!replayProtector.isTransmitterStorageReady()) {
@@ -66,9 +84,13 @@ bool GwMeshCoordinator::begin() {
 }
 
 bool GwMeshCoordinator::isDuplicate(uint16_t src, uint16_t seq) {
+  uint32_t now = millis();
   for (uint8_t i = 0; i < GW_DUP_CACHE_SIZE; i++) {
     if (dupCache[i].srcAddress == src && dupCache[i].seqNumber == seq) {
-      return true;
+      if ((uint32_t)(now - dupCache[i].timestampMs) <= 10000UL) {
+        return true;
+      }
+      dupCache[i].srcAddress = 0;
     }
   }
   return false;
@@ -115,10 +137,23 @@ void GwMeshCoordinator::broadcastBeacon() {
 void GwMeshCoordinator::service() {
   uint32_t now = millis();
 
-  // 1. Periodic Beacon Announce (every 30s)
-  if (now - lastBeaconMs >= MSCB_BEACON_INTERVAL_MS) {
+  // Keep LoRa radio healthy if hardware experienced transient disconnect/fault
+  if (!gwRadio.isDetected()) {
+    gwRadio.reinitIfUnavailable(5000UL);
+  }
+
+  // 1. Prompt Initial Beacon (~1s after startup) + Periodic Beacon Announce (every 30s)
+  if (!initialBeaconSent && (uint32_t)(now - lastBeaconMs) >= 1000UL) {
+    initialBeaconSent = true;
     lastBeaconMs = now;
-    broadcastBeacon();
+    if (gwRadio.isDetected()) {
+      broadcastBeacon();
+    }
+  } else if ((uint32_t)(now - lastBeaconMs) >= MSCB_BEACON_INTERVAL_MS) {
+    lastBeaconMs = now;
+    if (gwRadio.isDetected()) {
+      broadcastBeacon();
+    }
   }
 
   // 2. Poll Radio for incoming packets
@@ -151,9 +186,9 @@ void GwMeshCoordinator::service() {
     feederAckPending = false;
   }
 
-  // 4. Bounded retry loop for registration approval responses awaiting
-  // handshake & queued rejections
+  // 4. Bounded retry loop for registration approval responses, rejections, revoke & detach commands
   serviceRegistrationRetries();
+  serviceControlRetries();
 
   // 5. Service Network-Wide Command Queue
   gwNetworkQueue.service();
@@ -166,10 +201,19 @@ void GwMeshCoordinator::serviceRegistrationRetries() {
     const RegisteredPole *cp = gwRegistry.getPoleByIndex(i);
     if (!cp || cp->status != POLE_STATUS_PENDING_ACK)
       continue;
-    if (cp->regResponseAttempts >= GW_REG_RESP_MAX_RETRIES)
+    if (cp->regResponseAttempts >= GW_REG_RESP_MAX_RETRIES) {
+      if (cp->regDeliveryState != 4) {
+        RegisteredPole *mp = gwRegistry.findPoleById(cp->poleId);
+        if (mp) {
+          mp->regDeliveryState = 4; // HANDSHAKE_TIMED_OUT
+          handshakeTimeoutCount++;
+        }
+      }
       continue;
+    }
     if (cp->lastRegResponseMs == 0 ||
-        (now - cp->lastRegResponseMs >= GW_REG_RESP_RETRY_INTERVAL_MS)) {
+        ((uint32_t)(now - cp->lastRegResponseMs) >= GW_REG_RESP_RETRY_INTERVAL_MS)) {
+      regResponseRetryCount++;
       sendRegisterResponse(cp->mac, cp->poleId, cp->primaryParent,
                            REG_RESP_APPROVED);
     }
@@ -274,6 +318,7 @@ bool GwMeshCoordinator::processIncomingWireFrame(const MeshWireFrame &frame,
       frame.header.magic[1] != MSCB_PROTOCOL_MAGIC_1 ||
       frame.header.version != MSCB_PROTOCOL_VERSION ||
       frame.header.payloadLen > MSCB_MAX_PAYLOAD_SIZE) {
+    invalidPacketsCount++;
     return false;
   }
 
@@ -282,11 +327,13 @@ bool GwMeshCoordinator::processIncomingWireFrame(const MeshWireFrame &frame,
       frame.header.srcAddress == MSCB_BROADCAST_NODE_ID ||
       frame.header.srcAddress == MSCB_GATEWAY_NODE_ID ||
       frame.header.dstAddress == 0 || frame.header.nextHop == 0) {
+    invalidPacketsCount++;
     return false;
   }
   if (frame.header.previousHopAddress == 0 ||
       frame.header.previousHopAddress == MSCB_BROADCAST_NODE_ID ||
       frame.header.previousHopAddress == MSCB_GATEWAY_NODE_ID) {
+    invalidPacketsCount++;
     return false;
   }
 
@@ -296,11 +343,14 @@ bool GwMeshCoordinator::processIncomingWireFrame(const MeshWireFrame &frame,
       frame.header.hopCount > frame.header.maxHops ||
       frame.header.hopCount > GW_MESH_MAX_HOPS) {
     hopExceededCount++;
+    invalidPacketsCount++;
     return false;
   }
 
   // Fail-closed immediate-hop and full-frame HMAC token verification
   if (!cmdSecurity.verifyFrameHopAuthToken(frame)) {
+    hmacFailureCount++;
+    invalidPacketsCount++;
     return false;
   }
 
@@ -310,6 +360,7 @@ bool GwMeshCoordinator::processIncomingWireFrame(const MeshWireFrame &frame,
     return false;
   }
   addDuplicate(frame.header.srcAddress, frame.header.seqNumber);
+  validPacketsCount++;
 
   // If packet is addressed to Gateway (0x0001) or Broadcast
   if (frame.header.dstAddress == MSCB_GATEWAY_NODE_ID ||
@@ -342,6 +393,9 @@ bool GwMeshCoordinator::processIncomingWireFrame(const MeshWireFrame &frame,
 
         PktRegisterResponsePayload resp;
         uint8_t status = gwRegistry.handleJoinRequest(req, rssi, snr, resp);
+        if (status == REG_RESP_REJECTED_UNAUTHORIZED) {
+          hmacFailureCount++;
+        }
         if (status == REG_RESP_PENDING_APPROVAL ||
             status == REG_RESP_APPROVED) {
           gwRegistry.setPendingSourceRoute(req.macAddress, req.nonce, returnHop,
@@ -561,13 +615,48 @@ bool GwMeshCoordinator::processIncomingWireFrame(const MeshWireFrame &frame,
 
     case PKT_ALERT_REVOKED_REAPPEAR: {
       if (frame.header.payloadLen >= sizeof(PktRevokedReappearPayload)) {
+        if (!cmdSecurity.isKeyProvisioned()) {
+          hmacFailureCount++;
+          break;
+        }
         PktRevokedReappearPayload alert;
         memcpy(&alert, frame.payload, sizeof(PktRevokedReappearPayload));
         if (!mscbIsValidMac(alert.macAddress, false))
           break;
+        if (!cmdSecurity.verifyRevokedReappearAuth(alert)) {
+          hmacFailureCount++;
+          Serial.println(F("[SECURITY] ❌ PKT_ALERT_REVOKED_REAPPEAR rejected: HMAC/epoch/nonce invalid"));
+          break;
+        }
+
+        uint16_t returnHop =
+            (frame.header.previousHopAddress != 0 &&
+             frame.header.previousHopAddress != MSCB_GATEWAY_NODE_ID)
+                ? frame.header.previousHopAddress
+                : (frame.header.srcAddress ? frame.header.srcAddress
+                                           : MSCB_BROADCAST_NODE_ID);
+        uint16_t srcNode = frame.header.srcAddress ? frame.header.srcAddress : MSCB_BROADCAST_NODE_ID;
+        recordRecoveryRoute(alert.macAddress, srcNode, returnHop);
 
         const PermanentRevocationRecord *rev =
             gwRegistry.findRevokedByMac(alert.macAddress);
+
+        // If Administrator already initiated authenticated restore, dispatch signed RESTORE_CHALLENGE!
+        if (rev && rev->deliveryStatus == REVOKE_RESTORE_PENDING &&
+            rev->restoreSessionToken != 0 && rev->restoreChallengeNonce != 0) {
+          uint32_t nowEp = gwSchedule.getEpoch();
+          if (nowEp == 0) nowEp = (uint32_t)(millis() / 1000UL);
+          if (rev->restoreExpiryEpoch == 0 || nowEp <= rev->restoreExpiryEpoch) {
+            if (sendRestoreChallengeToMac(alert.macAddress, srcNode, returnHop)) {
+              Serial.printf("[RESTORE] 🔐 Sent signed RESTORE_CHALLENGE to MAC %02X:%02X:%02X:%02X:%02X:%02X via hop 0x%04X\n",
+                            alert.macAddress[0], alert.macAddress[1], alert.macAddress[2],
+                            alert.macAddress[3], alert.macAddress[4], alert.macAddress[5],
+                            returnHop);
+              break;
+            }
+          }
+        }
+
         const char *prevId = rev ? rev->logicalId : "UNKNOWN";
         gwRegistry.setReappearedRevokedAlert(alert.macAddress, prevId,
                                              alert.previousPoleId);
@@ -578,32 +667,7 @@ bool GwMeshCoordinator::processIncomingWireFrame(const MeshWireFrame &frame,
                       alert.macAddress[2], alert.macAddress[3],
                       alert.macAddress[4], alert.macAddress[5]);
 
-        uint16_t returnHop =
-            (frame.header.previousHopAddress != 0 &&
-             frame.header.previousHopAddress != MSCB_GATEWAY_NODE_ID)
-                ? frame.header.previousHopAddress
-                : (frame.header.srcAddress ? frame.header.srcAddress
-                                           : MSCB_BROADCAST_NODE_ID);
-
-        // Reply with PKT_REGISTER_RESPONSE telling it is REJECTED_REVOKED
-        // (authenticated if key provisioned)
-        MeshWireFrame respFrame;
-        memset(&respFrame, 0, sizeof(MeshWireFrame));
-        respFrame.header.magic[0] = MSCB_PROTOCOL_MAGIC_0;
-        respFrame.header.magic[1] = MSCB_PROTOCOL_MAGIC_1;
-        respFrame.header.version = MSCB_PROTOCOL_VERSION;
-        respFrame.header.type = PKT_REGISTER_RESPONSE;
-        respFrame.header.priority = PRIO_CRITICAL;
-        respFrame.header.hopCount = 0;
-        respFrame.header.maxHops = GW_MESH_MAX_HOPS;
-        respFrame.header.seqNumber = seqCounter++;
-        respFrame.header.srcAddress = MSCB_GATEWAY_NODE_ID;
-        respFrame.header.dstAddress = frame.header.srcAddress
-                                          ? frame.header.srcAddress
-                                          : MSCB_BROADCAST_NODE_ID;
-        respFrame.header.nextHop = returnHop;
-        respFrame.header.previousHopAddress = MSCB_GATEWAY_NODE_ID;
-
+        // Reply with signed PKT_REGISTER_RESPONSE telling it is REJECTED_REVOKED
         PktRegisterResponsePayload resp;
         memset(&resp, 0, sizeof(resp));
         memcpy(resp.macAddress, alert.macAddress, 6);
@@ -614,17 +678,78 @@ bool GwMeshCoordinator::processIncomingWireFrame(const MeshWireFrame &frame,
         resp.networkKeyEpoch = cmdSecurity.getActiveKeyEpoch()
                                    ? cmdSecurity.getActiveKeyEpoch()
                                    : 1;
-        resp.sessionToken = 1;
-        resp.nonce = 1;
-        if (cmdSecurity.isKeyProvisioned()) {
-          cmdSecurity.computeRegisterResponseAuth(resp, resp.authTag);
+        resp.sessionToken = alert.sessionToken ? alert.sessionToken : 1;
+        resp.nonce = alert.seqNonce ? alert.seqNonce : 1;
+        if (cmdSecurity.computeRegisterResponseAuth(resp, resp.authTag)) {
+          sendRegisterResponseFrame(resp, returnHop, srcNode);
+        }
+      }
+      break;
+    }
+
+    case PKT_CMD_RESTORE_ACK: {
+      if (frame.header.payloadLen >= sizeof(PktRestoreAckPayload)) {
+        if (!cmdSecurity.isKeyProvisioned()) {
+          hmacFailureCount++;
+          break;
+        }
+        PktRestoreAckPayload ack;
+        memcpy(&ack, frame.payload, sizeof(PktRestoreAckPayload));
+        if (!mscbIsValidMac(ack.macAddress, false) ||
+            !cmdSecurity.verifyRestoreAckAuth(ack)) {
+          hmacFailureCount++;
+          Serial.println(F("[RESTORE] ❌ PKT_CMD_RESTORE_ACK rejected: invalid HMAC/epoch/nonce"));
+          break;
         }
 
-        respFrame.header.payloadLen = sizeof(PktRegisterResponsePayload);
-        memcpy(respFrame.payload, &resp, sizeof(PktRegisterResponsePayload));
-        respFrame.header.hopAuthToken =
-            cmdSecurity.computeFrameHopAuthToken(respFrame);
-        gwRadio.sendPacket(respFrame);
+        uint32_t nowEp = gwSchedule.getEpoch();
+        if (nowEp == 0) nowEp = (uint32_t)(millis() / 1000UL);
+
+        GwRestoreIdentityPolicy policy = RESTORE_POLICY_ALLOCATE_NEW_ID;
+        uint16_t formerId = ack.previousPoleId;
+        if (!gwRegistry.completePoleRestore(ack.macAddress, ack.sessionToken,
+                                            ack.challengeNonce, nowEp, policy, formerId)) {
+          Serial.println(F("[RESTORE] ❌ Restore completion rejected (nonce/session/expiry mismatch)"));
+          break;
+        }
+
+        uint16_t returnHop =
+            (frame.header.previousHopAddress != 0 &&
+             frame.header.previousHopAddress != MSCB_GATEWAY_NODE_ID)
+                ? frame.header.previousHopAddress
+                : (frame.header.srcAddress ? frame.header.srcAddress : MSCB_BROADCAST_NODE_ID);
+        uint16_t dstNode = frame.header.srcAddress ? frame.header.srcAddress : MSCB_BROADCAST_NODE_ID;
+
+        PktRestoreCompletePayload comp;
+        if (cmdSecurity.createRestoreComplete(formerId, ack.macAddress, ack.sessionToken,
+                                              ack.challengeNonce, 0, nowEp, comp)) {
+          MeshWireFrame compFrame;
+          memset(&compFrame, 0, sizeof(MeshWireFrame));
+          compFrame.header.magic[0] = MSCB_PROTOCOL_MAGIC_0;
+          compFrame.header.magic[1] = MSCB_PROTOCOL_MAGIC_1;
+          compFrame.header.version = MSCB_PROTOCOL_VERSION;
+          compFrame.header.type = PKT_CMD_RESTORE_COMPLETE;
+          compFrame.header.priority = PRIO_CRITICAL;
+          compFrame.header.hopCount = 0;
+          compFrame.header.maxHops = GW_MESH_MAX_HOPS;
+          compFrame.header.seqNumber = seqCounter++;
+          compFrame.header.srcAddress = MSCB_GATEWAY_NODE_ID;
+          compFrame.header.dstAddress = dstNode;
+          compFrame.header.nextHop = returnHop;
+          compFrame.header.previousHopAddress = MSCB_GATEWAY_NODE_ID;
+          compFrame.header.payloadLen = sizeof(PktRestoreCompletePayload);
+          memcpy(compFrame.payload, &comp, sizeof(PktRestoreCompletePayload));
+          compFrame.header.hopAuthToken = cmdSecurity.computeFrameHopAuthToken(compFrame);
+          gwRadio.sendPacket(compFrame);
+
+          restoreNoticePending = true;
+          memcpy(restoreNoticeMac, ack.macAddress, 6);
+          restoreNoticeFormerId = formerId;
+          Serial.printf("[RESTORE] 🔓 Sent signed RESTORE_COMPLETE to MAC %02X:%02X:%02X:%02X:%02X:%02X via hop 0x%04X\n",
+                        ack.macAddress[0], ack.macAddress[1], ack.macAddress[2],
+                        ack.macAddress[3], ack.macAddress[4], ack.macAddress[5],
+                        returnHop);
+        }
       }
       break;
     }
@@ -684,10 +809,44 @@ bool GwMeshCoordinator::processIncomingWireFrame(const MeshWireFrame &frame,
       if (frame.header.payloadLen >= sizeof(PktRevokeAckPayload)) {
         PktRevokeAckPayload ack;
         memcpy(&ack, frame.payload, sizeof(PktRevokeAckPayload));
+        if (!cmdSecurity.isKeyProvisioned() || !cmdSecurity.verifyRevokeAckAuth(ack)) {
+          hmacFailureCount++;
+          Serial.printf("[SECURITY] ❌ Unauthenticated PKT_CMD_REVOKE_ACK from 0x%04X rejected!\n",
+                        ack.poleId);
+          break;
+        }
         Serial.printf(
-            "[MESH] Pole 0x%04X confirmed revocation ACK (status=%u)\n",
+            "[MESH] ✅ Pole 0x%04X confirmed authenticated revocation ACK (status=%u)\n",
             ack.poleId, ack.status);
         gwRegistry.confirmRevokeDelivery(ack.macAddress, ack.poleId);
+        for (uint8_t c = 0; c < GW_MAX_PENDING_CTRL; c++) {
+          if (pendingControls[c].inUse && pendingControls[c].type == PKT_CMD_REVOKE_POLE &&
+              (pendingControls[c].poleId == ack.poleId || memcmp(pendingControls[c].mac, ack.macAddress, 6) == 0)) {
+            pendingControls[c].inUse = false;
+          }
+        }
+      }
+      break;
+    }
+
+    case PKT_CMD_DETACH_ACK: {
+      if (frame.header.payloadLen >= sizeof(PktDetachAckPayload)) {
+        PktDetachAckPayload ack;
+        memcpy(&ack, frame.payload, sizeof(PktDetachAckPayload));
+        if (!cmdSecurity.isKeyProvisioned() || !cmdSecurity.verifyDetachAckAuth(ack)) {
+          hmacFailureCount++;
+          Serial.printf("[SECURITY] ❌ Unauthenticated PKT_CMD_DETACH_ACK from 0x%04X rejected!\n",
+                        ack.poleId);
+          break;
+        }
+        Serial.printf("[MESH] ✅ Pole 0x%04X confirmed temporary detach ACK\n", ack.poleId);
+        gwRegistry.confirmDetachDelivery(ack.macAddress, ack.poleId);
+        for (uint8_t c = 0; c < GW_MAX_PENDING_CTRL; c++) {
+          if (pendingControls[c].inUse && pendingControls[c].type == PKT_CMD_DETACH_POLE &&
+              (pendingControls[c].poleId == ack.poleId || memcmp(pendingControls[c].mac, ack.macAddress, 6) == 0)) {
+            pendingControls[c].inUse = false;
+          }
+        }
       }
       break;
     }
@@ -847,17 +1006,15 @@ bool GwMeshCoordinator::processIncomingWireFrame(const MeshWireFrame &frame,
     MeshWireFrame forwardFrame = frame;
     forwardFrame.header.hopCount++;
 
-    // Look up route for destination
+    // Look up true first hop towards destination across 1..N hops
     RegisteredPole *destPole =
-        (frame.header.type == PKT_CMD_REVOKE_POLE)
+        (frame.header.type == PKT_CMD_REVOKE_POLE ||
+         frame.header.type == PKT_CMD_DETACH_POLE)
             ? gwRegistry.findPoleByIdIncludingRevoked(frame.header.dstAddress)
             : gwRegistry.findPoleById(frame.header.dstAddress);
     if (destPole) {
       forwardFrame.header.nextHop =
-          (destPole->primaryParent != 0 &&
-           destPole->primaryParent != MSCB_GATEWAY_NODE_ID)
-              ? destPole->primaryParent
-              : frame.header.dstAddress;
+          resolveDownlinkFirstHop(frame.header.dstAddress, destPole);
     } else {
       return false;
     }
@@ -871,6 +1028,102 @@ bool GwMeshCoordinator::processIncomingWireFrame(const MeshWireFrame &frame,
   }
 
   return false;
+}
+
+uint16_t GwMeshCoordinator::resolveDownlinkFirstHop(
+    uint16_t targetPoleId, const RegisteredPole *targetPole) const {
+  if (!targetPole) {
+    return targetPoleId;
+  }
+  const RegisteredPole *curr = targetPole;
+  uint16_t visited[GW_MESH_MAX_HOPS + 4];
+  uint8_t vCnt = 0;
+  for (uint8_t depth = 0; depth < GW_MESH_MAX_HOPS + 2; depth++) {
+    uint16_t par = curr->primaryParent;
+    if (par == 0 || par == MSCB_GATEWAY_NODE_ID) {
+      return curr->poleId;
+    }
+    bool cycle = false;
+    for (uint8_t v = 0; v < vCnt; v++) {
+      if (visited[v] == curr->poleId) {
+        cycle = true;
+        break;
+      }
+    }
+    if (cycle) break;
+    if (vCnt < sizeof(visited) / sizeof(visited[0])) {
+      visited[vCnt++] = curr->poleId;
+    }
+    const RegisteredPole *parPole =
+        const_cast<GwNodeRegistry &>(gwRegistry).findPoleByIdIncludingRevoked(par);
+    if (!parPole || parPole->poleId == curr->poleId) {
+      break;
+    }
+    curr = parPole;
+  }
+  if (targetPole->firstHopAddress != 0 &&
+      targetPole->firstHopAddress != MSCB_GATEWAY_NODE_ID &&
+      targetPole->firstHopAddress < MSCB_EPHEMERAL_JOIN_MIN) {
+    return targetPole->firstHopAddress;
+  }
+  if (targetPole->primaryParent != 0 &&
+      targetPole->primaryParent != MSCB_GATEWAY_NODE_ID) {
+    return targetPole->primaryParent;
+  }
+  return targetPoleId;
+}
+
+void GwMeshCoordinator::recordRecoveryRoute(const uint8_t mac[6], uint16_t srcNodeId, uint16_t returnHop) {
+  if (!mac) return;
+  uint32_t now = millis();
+  int slot = -1;
+  for (uint8_t i = 0; i < GW_MAX_RECOVERY_ROUTES; i++) {
+    if (recoveryRoutes[i].inUse && memcmp(recoveryRoutes[i].mac, mac, 6) == 0) {
+      slot = (int)i;
+      break;
+    }
+  }
+  if (slot < 0) {
+    for (uint8_t i = 0; i < GW_MAX_RECOVERY_ROUTES; i++) {
+      if (!recoveryRoutes[i].inUse) {
+        slot = (int)i;
+        break;
+      }
+    }
+  }
+  if (slot < 0) {
+    slot = 0;
+    for (uint8_t i = 1; i < GW_MAX_RECOVERY_ROUTES; i++) {
+      if (recoveryRoutes[i].lastSeenMs < recoveryRoutes[slot].lastSeenMs) slot = (int)i;
+    }
+  }
+  recoveryRoutes[slot].inUse = true;
+  memcpy(recoveryRoutes[slot].mac, mac, 6);
+  recoveryRoutes[slot].srcNodeId = srcNodeId;
+  recoveryRoutes[slot].returnHop = returnHop;
+  recoveryRoutes[slot].lastSeenMs = now;
+}
+
+bool GwMeshCoordinator::lookupRecoveryRoute(const uint8_t mac[6], uint16_t &outDstNode, uint16_t &outReturnHop) const {
+  if (!mac) return false;
+  uint32_t now = millis();
+  for (uint8_t i = 0; i < GW_MAX_RECOVERY_ROUTES; i++) {
+    if (recoveryRoutes[i].inUse && memcmp(recoveryRoutes[i].mac, mac, 6) == 0 &&
+        (uint32_t)(now - recoveryRoutes[i].lastSeenMs) <= 1800000UL) {
+      outDstNode = recoveryRoutes[i].srcNodeId;
+      outReturnHop = recoveryRoutes[i].returnHop;
+      return true;
+    }
+  }
+  return false;
+}
+
+bool GwMeshCoordinator::pollRestoreCompletedNotice(uint8_t outMac[6], uint16_t &outFormerPoleId) {
+  if (!restoreNoticePending) return false;
+  if (outMac) memcpy(outMac, restoreNoticeMac, 6);
+  outFormerPoleId = restoreNoticeFormerId;
+  restoreNoticePending = false;
+  return true;
 }
 
 bool GwMeshCoordinator::sendDownlinkPacket(uint16_t targetPoleId,
@@ -895,17 +1148,12 @@ bool GwMeshCoordinator::sendDownlinkPacket(uint16_t targetPoleId,
   frame.header.srcAddress = MSCB_GATEWAY_NODE_ID;
   frame.header.dstAddress = targetPoleId;
 
-  // Determine next hop
+  // Determine true first RF hop towards targetPoleId (supports 1..6 hops)
   RegisteredPole *targetPole =
-      (packetType == PKT_CMD_REVOKE_POLE)
+      (packetType == PKT_CMD_REVOKE_POLE || packetType == PKT_CMD_DETACH_POLE)
           ? gwRegistry.findPoleByIdIncludingRevoked(targetPoleId)
           : gwRegistry.findPoleById(targetPoleId);
-  if (targetPole && targetPole->primaryParent != 0 &&
-      targetPole->primaryParent != MSCB_GATEWAY_NODE_ID) {
-    frame.header.nextHop = targetPole->primaryParent;
-  } else {
-    frame.header.nextHop = targetPoleId;
-  }
+  frame.header.nextHop = resolveDownlinkFirstHop(targetPoleId, targetPole);
 
   frame.header.previousHopAddress = MSCB_GATEWAY_NODE_ID;
   frame.header.payloadLen = payloadLen;
@@ -1161,6 +1409,175 @@ bool GwMeshCoordinator::sendRevokeCommand(uint16_t poleId, const uint8_t mac[6],
     return false;
   }
 
-  return sendDownlinkPacket(poleId, PKT_CMD_REVOKE_POLE, (const uint8_t *)&cmd,
-                            sizeof(PktRevokeCmdPayload), PRIO_CRITICAL);
+  // Queue bounded retry tracker in case target Pole is offline/multi-hop & needs retransmission
+  if (mac) {
+    int slot = -1;
+    for (uint8_t i = 0; i < GW_MAX_PENDING_CTRL; i++) {
+      if (pendingControls[i].inUse && pendingControls[i].type == PKT_CMD_REVOKE_POLE &&
+          pendingControls[i].poleId == poleId) {
+        slot = (int)i;
+        break;
+      }
+      if (!pendingControls[i].inUse && slot < 0) slot = (int)i;
+    }
+    if (slot >= 0) {
+      pendingControls[slot].inUse = true;
+      pendingControls[slot].type = PKT_CMD_REVOKE_POLE;
+      pendingControls[slot].poleId = poleId;
+      memcpy(pendingControls[slot].mac, mac, 6);
+      pendingControls[slot].nextHop = 0;
+      pendingControls[slot].txId = transactionId;
+      strncpy(pendingControls[slot].reason, reason ? reason : "ADMIN_REVOKED",
+              sizeof(pendingControls[slot].reason) - 1);
+      pendingControls[slot].attempts = 1;
+      pendingControls[slot].lastAttemptMs = millis();
+    }
+  }
+
+  bool txOk = sendDownlinkPacket(poleId, PKT_CMD_REVOKE_POLE, (const uint8_t *)&cmd,
+                                 sizeof(PktRevokeCmdPayload), PRIO_CRITICAL);
+  if (txOk) {
+    gwRegistry.markRevokeSent(mac, poleId);
+  }
+  return txOk;
+}
+
+bool GwMeshCoordinator::sendDetachCommand(uint16_t poleId, const uint8_t mac[6],
+                                          const char *reason, uint16_t nextHopOverride) {
+  if (!cmdSecurity.isKeyProvisioned()) return false;
+  PktDetachCmdPayload cmd;
+  uint32_t currentUtc = gwSchedule.getEpoch();
+  if (currentUtc == 0) currentUtc = (uint32_t)(millis() / 1000);
+  uint32_t expiryUtc = currentUtc + 60;
+  if (!cmdSecurity.createDetachCommand(poleId, mac, reason ? reason : "TEMP_REMOVE",
+                                       currentUtc, expiryUtc, cmd)) {
+    return false;
+  }
+
+  MeshWireFrame frame;
+  memset(&frame, 0, sizeof(MeshWireFrame));
+  frame.header.magic[0] = MSCB_PROTOCOL_MAGIC_0;
+  frame.header.magic[1] = MSCB_PROTOCOL_MAGIC_1;
+  frame.header.version = MSCB_PROTOCOL_VERSION;
+  frame.header.type = PKT_CMD_DETACH_POLE;
+  frame.header.priority = PRIO_CRITICAL;
+  frame.header.hopCount = 0;
+  frame.header.maxHops = GW_MESH_MAX_HOPS;
+  frame.header.seqNumber = seqCounter++;
+  frame.header.srcAddress = MSCB_GATEWAY_NODE_ID;
+  frame.header.dstAddress = poleId;
+
+  RegisteredPole *targetPole = gwRegistry.findPoleByIdIncludingRevoked(poleId);
+  uint16_t resolvedHop = nextHopOverride
+                             ? nextHopOverride
+                             : (targetPole ? resolveDownlinkFirstHop(poleId, targetPole) : poleId);
+  frame.header.nextHop = resolvedHop ? resolvedHop : MSCB_BROADCAST_NODE_ID;
+  frame.header.previousHopAddress = MSCB_GATEWAY_NODE_ID;
+  frame.header.payloadLen = sizeof(PktDetachCmdPayload);
+  memcpy(frame.payload, &cmd, sizeof(PktDetachCmdPayload));
+  frame.header.hopAuthToken = cmdSecurity.computeFrameHopAuthToken(frame);
+  return gwRadio.sendPacket(frame);
+}
+
+bool GwMeshCoordinator::sendRestoreChallengeToMac(const uint8_t mac[6],
+                                                  uint16_t dstAddr,
+                                                  uint16_t nextHop) {
+  if (!mac || !cmdSecurity.isKeyProvisioned()) return false;
+  const PermanentRevocationRecord *rev = gwRegistry.findRevokedByMac(mac);
+  if (!rev || rev->deliveryStatus != REVOKE_RESTORE_PENDING ||
+      rev->restoreSessionToken == 0 || rev->restoreChallengeNonce == 0) {
+    return false;
+  }
+
+  uint32_t nowEp = gwSchedule.getEpoch();
+  if (nowEp == 0) nowEp = (uint32_t)(millis() / 1000UL);
+  if (rev->restoreExpiryEpoch > 0 && nowEp > rev->restoreExpiryEpoch) {
+    return false;
+  }
+
+  PktRestoreChallengePayload chall;
+  if (!cmdSecurity.createRestoreChallenge(rev->formerPoleId, mac,
+                                          rev->restoreSessionToken,
+                                          rev->restoreChallengeNonce,
+                                          nowEp, rev->restoreExpiryEpoch, chall)) {
+    return false;
+  }
+
+  uint16_t resolvedDst = dstAddr;
+  uint16_t resolvedHop = nextHop;
+  if (resolvedHop == 0 || resolvedDst == MSCB_BROADCAST_NODE_ID) {
+    uint16_t cachedDst = 0, cachedHop = 0;
+    if (lookupRecoveryRoute(mac, cachedDst, cachedHop)) {
+      if (resolvedDst == MSCB_BROADCAST_NODE_ID) resolvedDst = cachedDst;
+      if (resolvedHop == 0) resolvedHop = cachedHop;
+    }
+  }
+  if (resolvedHop == 0) {
+    resolvedHop = MSCB_BROADCAST_NODE_ID;
+  }
+
+  MeshWireFrame frame;
+  memset(&frame, 0, sizeof(MeshWireFrame));
+  frame.header.magic[0] = MSCB_PROTOCOL_MAGIC_0;
+  frame.header.magic[1] = MSCB_PROTOCOL_MAGIC_1;
+  frame.header.version = MSCB_PROTOCOL_VERSION;
+  frame.header.type = PKT_CMD_RESTORE_CHALLENGE;
+  frame.header.priority = PRIO_CRITICAL;
+  frame.header.hopCount = 0;
+  frame.header.maxHops = GW_MESH_MAX_HOPS;
+  frame.header.seqNumber = seqCounter++;
+  frame.header.srcAddress = MSCB_GATEWAY_NODE_ID;
+  frame.header.dstAddress = resolvedDst;
+  frame.header.nextHop = resolvedHop;
+  frame.header.previousHopAddress = MSCB_GATEWAY_NODE_ID;
+  frame.header.payloadLen = sizeof(PktRestoreChallengePayload);
+  memcpy(frame.payload, &chall, sizeof(PktRestoreChallengePayload));
+  frame.header.hopAuthToken = cmdSecurity.computeFrameHopAuthToken(frame);
+
+  if (gwRadio.sendPacket(frame)) {
+    gwRegistry.markRestoreChallengeSent(mac, nowEp);
+    return true;
+  }
+  return false;
+}
+
+void GwMeshCoordinator::serviceControlRetries() {
+  uint32_t now = millis();
+  for (uint8_t i = 0; i < GW_MAX_PENDING_CTRL; i++) {
+    if (!pendingControls[i].inUse) continue;
+    const PermanentRevocationRecord *rev = gwRegistry.findRevokedByMac(pendingControls[i].mac);
+    if (pendingControls[i].type == PKT_CMD_REVOKE_POLE &&
+        (!rev || rev->deliveryStatus == REVOKE_DELIVERY_CONFIRMED ||
+         rev->deliveryStatus == REVOKE_STATUS_UNREVOKED)) {
+      pendingControls[i].inUse = false;
+      continue;
+    }
+    if ((uint32_t)(now - pendingControls[i].lastAttemptMs) < 5000UL) {
+      continue;
+    }
+    if (pendingControls[i].attempts >= 3) {
+      if (pendingControls[i].type == PKT_CMD_REVOKE_POLE) {
+        gwRegistry.markRevokeUnreachable(pendingControls[i].mac, pendingControls[i].poleId);
+      }
+      pendingControls[i].inUse = false;
+      continue;
+    }
+    pendingControls[i].attempts++;
+    pendingControls[i].lastAttemptMs = now;
+    if (pendingControls[i].type == PKT_CMD_REVOKE_POLE) {
+      PktRevokeCmdPayload cmd;
+      char txIdBuf[16];
+      snprintf(txIdBuf, sizeof(txIdBuf), "TX_%08X", pendingControls[i].txId);
+      uint32_t nowEp = gwSchedule.getEpoch();
+      if (nowEp == 0) nowEp = (uint32_t)(now / 1000UL);
+      if (cmdSecurity.createRevokeCommand(pendingControls[i].poleId, pendingControls[i].mac,
+                                          txIdBuf, pendingControls[i].reason,
+                                          nowEp, nowEp + 60, cmd)) {
+        if (sendDownlinkPacket(pendingControls[i].poleId, PKT_CMD_REVOKE_POLE,
+                               (const uint8_t *)&cmd, sizeof(cmd), PRIO_CRITICAL)) {
+          gwRegistry.markRevokeSent(pendingControls[i].mac, pendingControls[i].poleId);
+        }
+      }
+    }
+  }
 }

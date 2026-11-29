@@ -91,18 +91,18 @@ void PoleHeartbeatSender::handleHeartbeatAck(const PktHeartbeatAckPayload &ack) 
       Serial.println(F("[REVOCATION] 🚨 Field Pole locked down permanently due to Gateway revocation in Heartbeat ACK."));
       poleActuators.emergencyShutdownAll("GATEWAY_REVOKED_HB_ACK");
       poleActuators.setRelaysLockedDisabled(true);
-      poleRegClient.clearRegistration();
+      uint16_t prevId = poleStorage.getAssignedPoleId();
+      poleStorage.setLastRevokedPoleId(prevId);
       poleStorage.setRevokedLocked("GATEWAY_HB_ACK_REVOKED");
+      poleRegClient.clearRegistration(true);
       poleRegClient.setRevokedLockedState();
-      poleMesh.resetToUnassignedIdentity(poleRegClient.getMacAddress());
+      poleMesh.resetToUnassignedIdentity(poleRegClient.getMacAddress(), true);
     } else if (ack.ackStatus == HB_ACK_RE_REGISTER_REQUIRED) {
       Serial.println(F("[REGISTRATION] ⚠️ Gateway requested re-registration. Clearing local registration."));
-      poleRegClient.clearRegistration();
-      poleMesh.resetToUnassignedIdentity(poleRegClient.getMacAddress());
+      poleRegClient.clearRegistration(false);
     } else if (ack.ackStatus == HB_ACK_UNKNOWN_NODE) {
       Serial.println(F("[REGISTRATION] ⚠️ Gateway reports unknown node. Resetting local registration."));
-      poleRegClient.clearRegistration();
-      poleMesh.resetToUnassignedIdentity(poleRegClient.getMacAddress());
+      poleRegClient.clearRegistration(false);
     } else if (ack.ackStatus == HB_ACK_OK || ack.ackStatus == HB_ACK_CONFIG_OUTDATED) {
       if (poleRegClient.getState() == REG_CLIENT_WAITING_FOR_HANDSHAKE ||
           poleRegClient.getState() == REG_CLIENT_APPROVAL_RECEIVED ||

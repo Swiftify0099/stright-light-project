@@ -39,6 +39,7 @@
 
 // SX1278 Modes
 #define MODE_LONG_RANGE_MODE        0x80
+#define MODE_LOW_FREQ_ON            0x08
 #define MODE_SLEEP                  0x00
 #define MODE_STDBY                  0x01
 #define MODE_TX                     0x03
@@ -52,7 +53,16 @@
 GwRadioDriver gwRadio;
 
 GwRadioDriver::GwRadioDriver() :
-  radioDetected(false), packetsTx(0), packetsRx(0), crcErrors(0),
+#if defined(ARDUINO)
+  radioDetected(false), rxReady(false), txReady(false), spiInitialized(false),
+  lastVersionReg(0x00),
+#else
+  radioDetected(true), rxReady(true), txReady(true), spiInitialized(false),
+  lastVersionReg(0x12),
+  forceTxFail(false), mockVersionReg(0x12),
+#endif
+  packetsTx(0), packetsRx(0), crcErrors(0), txFailures(0),
+  dio0FallbackHits(0), lastReinitAttemptMs(0), lastIrqPollMs(0),
   lastRssi(-120), lastSnr(0)
 #if defined(ARDUINO)
   , loraSpi(FSPI)
@@ -70,7 +80,8 @@ uint8_t GwRadioDriver::readRegister(uint8_t address) {
   loraSpi.endTransaction();
   return val;
 #else
-  return 0x12; // Mock version on host
+  if (address == REG_VERSION) return mockVersionReg;
+  return 0x12; // Mock register value on host
 #endif
 }
 
@@ -95,18 +106,22 @@ void GwRadioDriver::resetRadio() {
 }
 
 void GwRadioDriver::setModeSleep() {
-  writeRegister(REG_OP_MODE, MODE_LONG_RANGE_MODE | MODE_SLEEP);
+  writeRegister(REG_OP_MODE, MODE_LONG_RANGE_MODE | MODE_LOW_FREQ_ON | MODE_SLEEP);
 }
 
 void GwRadioDriver::setModeStandby() {
-  writeRegister(REG_OP_MODE, MODE_LONG_RANGE_MODE | MODE_STDBY);
+  writeRegister(REG_OP_MODE, MODE_LONG_RANGE_MODE | MODE_LOW_FREQ_ON | MODE_STDBY);
 }
 
 void GwRadioDriver::setModeRxContinuous() {
-  writeRegister(REG_OP_MODE, MODE_LONG_RANGE_MODE | MODE_RX_CONTINUOUS);
+  writeRegister(REG_DIO_MAPPING_1, 0x00); // DIO0 = RxDone
+  writeRegister(REG_OP_MODE, MODE_LONG_RANGE_MODE | MODE_LOW_FREQ_ON | MODE_RX_CONTINUOUS);
 }
 
 bool GwRadioDriver::begin() {
+  lastReinitAttemptMs = millis();
+  rxReady = false;
+  txReady = false;
 #if defined(ARDUINO)
   pinMode(GW_LORA_NSS_PIN, OUTPUT);
   digitalWrite(GW_LORA_NSS_PIN, HIGH);
@@ -116,22 +131,45 @@ bool GwRadioDriver::begin() {
 
   pinMode(GW_LORA_DIO0_PIN, INPUT);
 
-  // Initialize native FSPI
-  loraSpi.begin(GW_LORA_SCK_PIN, GW_LORA_MISO_PIN, GW_LORA_MOSI_PIN, GW_LORA_NSS_PIN);
+  if (!spiInitialized) {
+    // Initialize native FSPI
+    loraSpi.begin(GW_LORA_SCK_PIN, GW_LORA_MISO_PIN, GW_LORA_MOSI_PIN, GW_LORA_NSS_PIN);
+    spiInitialized = true;
+  }
 #endif
 
   resetRadio();
 
   // Interrogate Silicon Version (0x12 for SX1276/7/8)
   uint8_t version = readRegister(REG_VERSION);
+  lastVersionReg = version;
   if (version != 0x12) {
     radioDetected = false;
     return false;
   }
   radioDetected = true;
 
-  // Configure LoRa Sleep mode to change parameters
+#if defined(ARDUINO)
+  // SX1278 datasheet: LongRangeMode bit can only be modified in Sleep mode
+  writeRegister(REG_OP_MODE, MODE_LOW_FREQ_ON | MODE_SLEEP);
+  delay(2);
   setModeSleep();
+  delay(2);
+  uint8_t opMode = readRegister(REG_OP_MODE);
+  if ((opMode & MODE_LONG_RANGE_MODE) == 0) {
+    writeRegister(REG_OP_MODE, MODE_SLEEP);
+    delay(2);
+    setModeSleep();
+    delay(2);
+    opMode = readRegister(REG_OP_MODE);
+    if ((opMode & MODE_LONG_RANGE_MODE) == 0) {
+      radioDetected = false;
+      return false;
+    }
+  }
+#else
+  setModeSleep();
+#endif
 
   // Center Frequency 433.920 MHz
   // Frf = (433920000 * 2^19) / 32000000 = 7109345.28 = 0x6C7AE1
@@ -160,15 +198,35 @@ bool GwRadioDriver::begin() {
   // Sync Word (0x12 private mesh)
   writeRegister(REG_SYNC_WORD, MSCB_LORA_SYNC_WORD);
 
-  // Set base addresses for FIFO
+#if defined(ARDUINO)
+  if (readRegister(REG_FRF_MSB) != 0x6C ||
+      readRegister(REG_SYNC_WORD) != MSCB_LORA_SYNC_WORD) {
+    return false;
+  }
+#endif
+
+  // Set base addresses and IRQ configuration
   writeRegister(REG_FIFO_TX_BASE_ADDR, 0x00);
   writeRegister(REG_FIFO_RX_BASE_ADDR, 0x00);
+  writeRegister(REG_IRQ_FLAGS_MASK, 0x00);
+  writeRegister(REG_IRQ_FLAGS, 0xFF);
 
   // Put into Standby then Continuous RX
   setModeStandby();
   setModeRxContinuous();
 
+  rxReady = true;
+  txReady = true;
   return true;
+}
+
+bool GwRadioDriver::reinitIfUnavailable(uint32_t minIntervalMs) {
+  if (radioDetected && rxReady && txReady) return true;
+  uint32_t nowMs = millis();
+  if (nowMs - lastReinitAttemptMs < minIntervalMs) {
+    return false;
+  }
+  return begin();
 }
 
 bool GwRadioDriver::hasPacket() {
@@ -177,6 +235,15 @@ bool GwRadioDriver::hasPacket() {
   if (digitalRead(GW_LORA_DIO0_PIN) == HIGH) {
     uint8_t irq = readRegister(REG_IRQ_FLAGS);
     return (irq & IRQ_RX_DONE_MASK) != 0;
+  }
+  uint32_t nowMs = millis();
+  if (nowMs - lastIrqPollMs >= 5) {
+    lastIrqPollMs = nowMs;
+    uint8_t irq = readRegister(REG_IRQ_FLAGS);
+    if (irq & IRQ_RX_DONE_MASK) {
+      dio0FallbackHits++;
+      return true;
+    }
   }
   return false;
 #else
@@ -218,10 +285,10 @@ bool GwRadioDriver::receivePacket(MeshWireFrame &outFrame, int16_t &outRssi, int
     buffer[i] = readRegister(REG_FIFO);
   }
 
-  // Measure link metrics
-  // RSSI for 433 MHz: -157 + readRegister(REG_PKT_RSSI_VALUE)
-  int16_t packetRssi = -157 + readRegister(REG_PKT_RSSI_VALUE);
+  // Measure link metrics (SX1278 LF <= 525 MHz: -164 + Rssi)
   int8_t packetSnr = ((int8_t)readRegister(REG_PKT_SNR_VALUE)) / 4;
+  int16_t packetRssi = -164 + (int16_t)readRegister(REG_PKT_RSSI_VALUE);
+  if (packetSnr < 0) packetRssi += packetSnr;
   lastRssi = packetRssi;
   lastSnr = packetSnr;
   outRssi = packetRssi;
@@ -259,7 +326,10 @@ bool GwRadioDriver::receivePacket(MeshWireFrame &outFrame, int16_t &outRssi, int
 
 bool GwRadioDriver::sendPacket(const MeshWireFrame &frame) {
 #if defined(ARDUINO)
-  if (!radioDetected) return false;
+  if (!radioDetected) {
+    txFailures++;
+    return false;
+  }
 
   setModeStandby();
 
@@ -267,6 +337,7 @@ bool GwRadioDriver::sendPacket(const MeshWireFrame &frame) {
   size_t dataLen = sizeof(MeshPacketHeader) + frame.header.payloadLen;
   if (frame.header.payloadLen > MSCB_MAX_PAYLOAD_SIZE ||
       dataLen > sizeof(MeshPacketHeader) + MSCB_MAX_PAYLOAD_SIZE) {
+    txFailures++;
     setModeRxContinuous();
     return false;
   }
@@ -281,20 +352,27 @@ bool GwRadioDriver::sendPacket(const MeshWireFrame &frame) {
   size_t totalBytes = dataLen + 2;
 
   // Write to FIFO
+  writeRegister(REG_FIFO_TX_BASE_ADDR, 0x00);
   writeRegister(REG_FIFO_ADDR_PTR, 0x00);
   for (size_t i = 0; i < totalBytes; i++) {
     writeRegister(REG_FIFO, buffer[i]);
   }
   writeRegister(REG_PAYLOAD_LENGTH, totalBytes);
 
-  // Switch to TX mode
-  writeRegister(REG_OP_MODE, MODE_LONG_RANGE_MODE | MODE_TX);
+  // Clear IRQ flags and switch to TX mode
+  writeRegister(REG_DIO_MAPPING_1, 0x40); // DIO0 = TxDone
+  writeRegister(REG_IRQ_FLAGS_MASK, 0x00);
+  writeRegister(REG_IRQ_FLAGS, 0xFF);
+  writeRegister(REG_OP_MODE, MODE_LONG_RANGE_MODE | MODE_LOW_FREQ_ON | MODE_TX);
 
   // Wait for TxDone
   uint32_t startMs = millis();
   while ((readRegister(REG_IRQ_FLAGS) & IRQ_TX_DONE_MASK) == 0) {
     if (millis() - startMs > 2000) {
       // Timeout
+      txFailures++;
+      txReady = false;
+      writeRegister(REG_IRQ_FLAGS, 0xFF);
       setModeStandby();
       setModeRxContinuous();
       return false;
@@ -303,12 +381,19 @@ bool GwRadioDriver::sendPacket(const MeshWireFrame &frame) {
   }
 
   // Clear IRQ flags
-  writeRegister(REG_IRQ_FLAGS, IRQ_TX_DONE_MASK);
+  writeRegister(REG_IRQ_FLAGS, 0xFF);
 
   packetsTx++;
+  txReady = true;
   setModeRxContinuous();
   return true;
 #else
+  if (!radioDetected || forceTxFail) {
+    txFailures++;
+    if (forceTxFail) txReady = false;
+    return false;
+  }
+  txReady = true;
   packetsTx++;
   return true;
 #endif

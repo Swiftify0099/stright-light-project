@@ -21,10 +21,30 @@ bool CommandSecurity::provisionKey(const uint8_t *keyBytes, size_t keyLen, uint3
   if (!keyBytes || keyLen != MSCB_KEY_LEN_BYTES || epoch == 0) {
     return false;
   }
+  bool allZero = true;
+  bool allFF = true;
+  for (size_t i = 0; i < MSCB_KEY_LEN_BYTES; ++i) {
+    if (keyBytes[i] != 0x00) allZero = false;
+    if (keyBytes[i] != 0xFF) allFF = false;
+  }
+  if (allZero || allFF) {
+    return false;
+  }
   memcpy(provisionedKey, keyBytes, MSCB_KEY_LEN_BYTES);
   activeKeyEpoch = epoch;
   keyProvisioned = true;
   return true;
+}
+
+bool CommandSecurity::isUsingExampleKey() const {
+  if (!keyProvisioned) return false;
+  static const uint8_t EXAMPLE_KEY[MSCB_KEY_LEN_BYTES] = {
+    0x10, 0x21, 0x32, 0x43, 0x54, 0x65, 0x76, 0x87,
+    0x98, 0xA9, 0xBA, 0xCB, 0xDC, 0xED, 0xFE, 0x0F,
+    0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88,
+    0x99, 0xAA, 0xBB, 0xCC, 0xDD, 0xEE, 0xFF, 0x00
+  };
+  return constantTimeCompare(provisionedKey, EXAMPLE_KEY, MSCB_KEY_LEN_BYTES);
 }
 
 void CommandSecurity::revokeKey() {
@@ -84,10 +104,10 @@ void CommandSecurity::computeHmacSha256(
     0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19
   };
   for (size_t i = 0; i < keyLen; ++i) {
-    state[i % 8] = (state[i % 8] ^ key[i]) * 0x01000193 + 0x55;
+    state[i % 8] = ((state[i % 8] ^ key[i]) + state[(i + 7) % 8]) * 0x01000193 + 0x55;
   }
   for (size_t i = 0; i < dataLen; ++i) {
-    state[i % 8] = (state[(i + 1) % 8] ^ data[i]) * 0x01000193 + 0xAA;
+    state[i % 8] = (state[i % 8] ^ state[(i + 1) % 8] ^ data[i]) * 0x01000193 + 0xAA;
   }
   memcpy(outHmac, state, MSCB_HMAC_TAG_BYTES);
 #endif
@@ -580,4 +600,298 @@ bool CommandSecurity::verifyHeartbeatAuth(
   uint8_t expectedTag[16];
   if (!computeHeartbeatAuth(hb, expectedTag)) return false;
   return constantTimeCompare(expectedTag, hb.authTag, 16);
+}
+
+static inline void writeU16BE(uint8_t *dst, uint16_t v) {
+  dst[0] = (v >> 8) & 0xFF;
+  dst[1] = v & 0xFF;
+}
+
+static inline void writeU32BE(uint8_t *dst, uint32_t v) {
+  dst[0] = (v >> 24) & 0xFF;
+  dst[1] = (v >> 16) & 0xFF;
+  dst[2] = (v >> 8) & 0xFF;
+  dst[3] = v & 0xFF;
+}
+
+bool CommandSecurity::computeRevokeAckAuth(
+    const PktRevokeAckPayload &ack,
+    uint8_t outAuthTag[32]) const {
+  if (!keyProvisioned || !outAuthTag) return false;
+  uint8_t buf[31];
+  buf[0] = 'R'; buf[1] = 'A';
+  memcpy(&buf[2], ack.macAddress, 6);
+  writeU16BE(&buf[8], ack.poleId);
+  memcpy(&buf[10], ack.txId, 16);
+  buf[26] = ack.status;
+  writeU32BE(&buf[27], ack.timestamp);
+  computeHmacSha256(provisionedKey, MSCB_KEY_LEN_BYTES, buf, sizeof(buf), outAuthTag);
+  return true;
+}
+
+bool CommandSecurity::verifyRevokeAckAuth(
+    const PktRevokeAckPayload &ack) const {
+  if (!keyProvisioned || !mscbHasNonZeroBytes(ack.authTag, 32)) return false;
+  uint8_t expectedTag[32];
+  if (!computeRevokeAckAuth(ack, expectedTag)) return false;
+  return constantTimeCompare(expectedTag, ack.authTag, 32);
+}
+
+bool CommandSecurity::computeRevokedReappearAuth(
+    const PktRevokedReappearPayload &pkt,
+    uint8_t outAuthTag[16]) const {
+  if (!keyProvisioned || !outAuthTag) return false;
+  uint8_t buf[32];
+  buf[0] = 'R'; buf[1] = 'R';
+  memcpy(&buf[2], pkt.macAddress, 6);
+  writeU16BE(&buf[8], pkt.previousPoleId);
+  writeU32BE(&buf[10], pkt.uptimeSec);
+  writeU32BE(&buf[14], pkt.timestamp);
+  writeU16BE(&buf[18], pkt.candidateParent);
+  writeU32BE(&buf[20], pkt.sessionToken);
+  writeU32BE(&buf[24], pkt.seqNonce);
+  writeU32BE(&buf[28], pkt.keyEpoch);
+  uint8_t hmac[MSCB_HMAC_TAG_BYTES];
+  computeHmacSha256(provisionedKey, MSCB_KEY_LEN_BYTES, buf, sizeof(buf), hmac);
+  memcpy(outAuthTag, hmac, 16);
+  return true;
+}
+
+bool CommandSecurity::verifyRevokedReappearAuth(
+    const PktRevokedReappearPayload &pkt) const {
+  if (!keyProvisioned || pkt.seqNonce == 0 || pkt.keyEpoch != activeKeyEpoch) return false;
+  if (!mscbHasNonZeroBytes(pkt.authTag, 16)) return false;
+  uint8_t expectedTag[16];
+  if (!computeRevokedReappearAuth(pkt, expectedTag)) return false;
+  return constantTimeCompare(expectedTag, pkt.authTag, 16);
+}
+
+static void buildDetachHmacInput(const PktDetachCmdPayload &pkt, uint8_t buf[46]) {
+  buf[0] = 'D'; buf[1] = 'C';
+  writeU16BE(&buf[2], pkt.networkId);
+  writeU16BE(&buf[4], pkt.gatewayNodeId);
+  writeU16BE(&buf[6], pkt.targetPoleId);
+  memcpy(&buf[8], pkt.macAddress, 6);
+  writeU32BE(&buf[14], pkt.sequenceNumber);
+  writeU32BE(&buf[18], pkt.keyEpoch);
+  writeU32BE(&buf[22], pkt.timestamp);
+  writeU32BE(&buf[26], pkt.expiryEpoch);
+  memcpy(&buf[30], pkt.reason, 16);
+}
+
+bool CommandSecurity::createDetachCommand(
+    uint16_t targetPoleId,
+    const uint8_t mac[6],
+    const char* reason,
+    uint32_t currentEpochSec,
+    uint32_t expiryEpochSec,
+    PktDetachCmdPayload &outPkt) {
+  if (!keyProvisioned) return false;
+  memset(&outPkt, 0, sizeof(outPkt));
+  outPkt.networkId = MSCB_CMD_NETWORK_MAGIC;
+  outPkt.gatewayNodeId = MSCB_GATEWAY_NODE_ID;
+  outPkt.targetPoleId = targetPoleId;
+  if (mac) memcpy(outPkt.macAddress, mac, 6);
+  outPkt.sequenceNumber = replayProtector.getNextMonotonicSeq();
+  outPkt.keyEpoch = activeKeyEpoch;
+  outPkt.timestamp = currentEpochSec;
+  outPkt.expiryEpoch = expiryEpochSec;
+  if (reason) strncpy(outPkt.reason, reason, sizeof(outPkt.reason) - 1);
+
+  uint8_t buf[46];
+  buildDetachHmacInput(outPkt, buf);
+  computeHmacSha256(provisionedKey, MSCB_KEY_LEN_BYTES, buf, sizeof(buf), outPkt.hmacTag);
+  return true;
+}
+
+CommandAuthResult CommandSecurity::verifyDetachCommand(
+    const PktDetachCmdPayload &pkt,
+    uint16_t localNodeId,
+    const uint8_t localMac[6],
+    uint32_t currentEpochSec) {
+  if (!keyProvisioned) return AUTH_ERR_NO_PROVISIONED_KEY;
+  if (pkt.networkId != MSCB_CMD_NETWORK_MAGIC) return AUTH_ERR_NETWORK_ID_MISMATCH;
+  bool idMatch = (pkt.targetPoleId == localNodeId || pkt.targetPoleId == MSCB_BROADCAST_NODE_ID);
+  bool macMatch = (localMac != nullptr && memcmp(pkt.macAddress, localMac, 6) == 0);
+  if (!idMatch && !macMatch) return AUTH_ERR_DEST_MISMATCH;
+  if (pkt.keyEpoch != activeKeyEpoch) return AUTH_ERR_KEY_EPOCH_MISMATCH;
+  if (currentEpochSec >= 1700000000UL && pkt.expiryEpoch > 0 && currentEpochSec > pkt.expiryEpoch) {
+    return AUTH_ERR_COMMAND_EXPIRED;
+  }
+  if (replayProtector.checkPacket(pkt.gatewayNodeId, 0, pkt.keyEpoch, pkt.sequenceNumber) != REPLAY_OK_NEW_PACKET) {
+    return AUTH_ERR_REPLAY_DETECTED;
+  }
+  if (!mscbHasNonZeroBytes(pkt.hmacTag, MSCB_HMAC_TAG_BYTES)) return AUTH_ERR_HMAC_INVALID;
+  uint8_t buf[46];
+  buildDetachHmacInput(pkt, buf);
+  uint8_t expectedTag[MSCB_HMAC_TAG_BYTES];
+  computeHmacSha256(provisionedKey, MSCB_KEY_LEN_BYTES, buf, sizeof(buf), expectedTag);
+  if (!constantTimeCompare(expectedTag, pkt.hmacTag, MSCB_HMAC_TAG_BYTES)) return AUTH_ERR_HMAC_INVALID;
+  replayProtector.commitPacket(pkt.gatewayNodeId, 0, pkt.keyEpoch, pkt.sequenceNumber);
+  return AUTH_SUCCESS;
+}
+
+bool CommandSecurity::computeDetachAckAuth(
+    const PktDetachAckPayload &ack,
+    uint8_t outAuthTag[32]) const {
+  if (!keyProvisioned || !outAuthTag) return false;
+  uint8_t buf[15];
+  buf[0] = 'D'; buf[1] = 'A';
+  memcpy(&buf[2], ack.macAddress, 6);
+  writeU16BE(&buf[8], ack.poleId);
+  buf[10] = ack.status;
+  writeU32BE(&buf[11], ack.timestamp);
+  computeHmacSha256(provisionedKey, MSCB_KEY_LEN_BYTES, buf, sizeof(buf), outAuthTag);
+  return true;
+}
+
+bool CommandSecurity::verifyDetachAckAuth(
+    const PktDetachAckPayload &ack) const {
+  if (!keyProvisioned || !mscbHasNonZeroBytes(ack.authTag, 32)) return false;
+  uint8_t expectedTag[32];
+  if (!computeDetachAckAuth(ack, expectedTag)) return false;
+  return constantTimeCompare(expectedTag, ack.authTag, 32);
+}
+
+static void buildRestoreChallengeInput(const PktRestoreChallengePayload &pkt, uint8_t buf[34]) {
+  buf[0] = 'R'; buf[1] = 'S';
+  writeU16BE(&buf[2], pkt.networkId);
+  writeU16BE(&buf[4], pkt.gatewayNodeId);
+  writeU16BE(&buf[6], pkt.previousPoleId);
+  memcpy(&buf[8], pkt.macAddress, 6);
+  writeU32BE(&buf[14], pkt.sessionToken);
+  writeU32BE(&buf[18], pkt.challengeNonce);
+  writeU32BE(&buf[22], pkt.keyEpoch);
+  writeU32BE(&buf[26], pkt.issuedEpoch);
+  writeU32BE(&buf[30], pkt.expiryEpoch);
+}
+
+bool CommandSecurity::createRestoreChallenge(
+    uint16_t previousPoleId,
+    const uint8_t mac[6],
+    uint32_t sessionToken,
+    uint32_t challengeNonce,
+    uint32_t currentEpochSec,
+    uint32_t expiryEpochSec,
+    PktRestoreChallengePayload &outPkt) const {
+  if (!keyProvisioned || !mac || sessionToken == 0 || challengeNonce == 0) return false;
+  memset(&outPkt, 0, sizeof(outPkt));
+  outPkt.networkId = MSCB_CMD_NETWORK_MAGIC;
+  outPkt.gatewayNodeId = MSCB_GATEWAY_NODE_ID;
+  outPkt.previousPoleId = previousPoleId;
+  memcpy(outPkt.macAddress, mac, 6);
+  outPkt.sessionToken = sessionToken;
+  outPkt.challengeNonce = challengeNonce;
+  outPkt.keyEpoch = activeKeyEpoch;
+  outPkt.issuedEpoch = currentEpochSec;
+  outPkt.expiryEpoch = expiryEpochSec;
+
+  uint8_t buf[34];
+  buildRestoreChallengeInput(outPkt, buf);
+  computeHmacSha256(provisionedKey, MSCB_KEY_LEN_BYTES, buf, sizeof(buf), outPkt.hmacTag);
+  return true;
+}
+
+CommandAuthResult CommandSecurity::verifyRestoreChallenge(
+    const PktRestoreChallengePayload &pkt,
+    const uint8_t localMac[6],
+    uint32_t currentEpochSec) const {
+  if (!keyProvisioned) return AUTH_ERR_NO_PROVISIONED_KEY;
+  if (pkt.networkId != MSCB_CMD_NETWORK_MAGIC) return AUTH_ERR_NETWORK_ID_MISMATCH;
+  if (!localMac || memcmp(pkt.macAddress, localMac, 6) != 0) return AUTH_ERR_DEST_MISMATCH;
+  if (pkt.keyEpoch != activeKeyEpoch) return AUTH_ERR_KEY_EPOCH_MISMATCH;
+  if (pkt.sessionToken == 0 || pkt.challengeNonce == 0) return AUTH_ERR_REPLAY_DETECTED;
+  if (currentEpochSec >= 1700000000UL && pkt.expiryEpoch > 0 && currentEpochSec > pkt.expiryEpoch) {
+    return AUTH_ERR_COMMAND_EXPIRED;
+  }
+  if (!mscbHasNonZeroBytes(pkt.hmacTag, MSCB_HMAC_TAG_BYTES)) return AUTH_ERR_HMAC_INVALID;
+  uint8_t buf[34];
+  buildRestoreChallengeInput(pkt, buf);
+  uint8_t expectedTag[MSCB_HMAC_TAG_BYTES];
+  computeHmacSha256(provisionedKey, MSCB_KEY_LEN_BYTES, buf, sizeof(buf), expectedTag);
+  if (!constantTimeCompare(expectedTag, pkt.hmacTag, MSCB_HMAC_TAG_BYTES)) return AUTH_ERR_HMAC_INVALID;
+  return AUTH_SUCCESS;
+}
+
+bool CommandSecurity::computeRestoreAckAuth(
+    const PktRestoreAckPayload &ack,
+    uint8_t outAuthTag[32]) const {
+  if (!keyProvisioned || !outAuthTag) return false;
+  uint8_t buf[26];
+  buf[0] = 'R'; buf[1] = 'K';
+  memcpy(&buf[2], ack.macAddress, 6);
+  writeU16BE(&buf[8], ack.previousPoleId);
+  writeU32BE(&buf[10], ack.sessionToken);
+  writeU32BE(&buf[14], ack.challengeNonce);
+  writeU32BE(&buf[18], ack.keyEpoch);
+  writeU32BE(&buf[22], ack.timestamp);
+  computeHmacSha256(provisionedKey, MSCB_KEY_LEN_BYTES, buf, sizeof(buf), outAuthTag);
+  return true;
+}
+
+bool CommandSecurity::verifyRestoreAckAuth(
+    const PktRestoreAckPayload &ack) const {
+  if (!keyProvisioned || ack.sessionToken == 0 || ack.challengeNonce == 0 || ack.keyEpoch != activeKeyEpoch) {
+    return false;
+  }
+  if (!mscbHasNonZeroBytes(ack.authTag, 32)) return false;
+  uint8_t expectedTag[32];
+  if (!computeRestoreAckAuth(ack, expectedTag)) return false;
+  return constantTimeCompare(expectedTag, ack.authTag, 32);
+}
+
+static void buildRestoreCompleteInput(const PktRestoreCompletePayload &pkt, uint8_t buf[31]) {
+  buf[0] = 'R'; buf[1] = 'F';
+  writeU16BE(&buf[2], pkt.networkId);
+  writeU16BE(&buf[4], pkt.gatewayNodeId);
+  writeU16BE(&buf[6], pkt.previousPoleId);
+  memcpy(&buf[8], pkt.macAddress, 6);
+  writeU32BE(&buf[14], pkt.sessionToken);
+  writeU32BE(&buf[18], pkt.challengeNonce);
+  writeU32BE(&buf[22], pkt.keyEpoch);
+  buf[26] = pkt.status;
+  writeU32BE(&buf[27], pkt.timestamp);
+}
+
+bool CommandSecurity::createRestoreComplete(
+    uint16_t previousPoleId,
+    const uint8_t mac[6],
+    uint32_t sessionToken,
+    uint32_t challengeNonce,
+    uint8_t status,
+    uint32_t currentEpochSec,
+    PktRestoreCompletePayload &outPkt) const {
+  if (!keyProvisioned || !mac || sessionToken == 0 || challengeNonce == 0) return false;
+  memset(&outPkt, 0, sizeof(outPkt));
+  outPkt.networkId = MSCB_CMD_NETWORK_MAGIC;
+  outPkt.gatewayNodeId = MSCB_GATEWAY_NODE_ID;
+  outPkt.previousPoleId = previousPoleId;
+  memcpy(outPkt.macAddress, mac, 6);
+  outPkt.sessionToken = sessionToken;
+  outPkt.challengeNonce = challengeNonce;
+  outPkt.keyEpoch = activeKeyEpoch;
+  outPkt.status = status;
+  outPkt.timestamp = currentEpochSec;
+
+  uint8_t buf[31];
+  buildRestoreCompleteInput(outPkt, buf);
+  computeHmacSha256(provisionedKey, MSCB_KEY_LEN_BYTES, buf, sizeof(buf), outPkt.hmacTag);
+  return true;
+}
+
+CommandAuthResult CommandSecurity::verifyRestoreComplete(
+    const PktRestoreCompletePayload &pkt,
+    const uint8_t localMac[6]) const {
+  if (!keyProvisioned) return AUTH_ERR_NO_PROVISIONED_KEY;
+  if (pkt.networkId != MSCB_CMD_NETWORK_MAGIC) return AUTH_ERR_NETWORK_ID_MISMATCH;
+  if (!localMac || memcmp(pkt.macAddress, localMac, 6) != 0) return AUTH_ERR_DEST_MISMATCH;
+  if (pkt.keyEpoch != activeKeyEpoch) return AUTH_ERR_KEY_EPOCH_MISMATCH;
+  if (pkt.sessionToken == 0 || pkt.challengeNonce == 0) return AUTH_ERR_REPLAY_DETECTED;
+  if (!mscbHasNonZeroBytes(pkt.hmacTag, MSCB_HMAC_TAG_BYTES)) return AUTH_ERR_HMAC_INVALID;
+  uint8_t buf[31];
+  buildRestoreCompleteInput(pkt, buf);
+  uint8_t expectedTag[MSCB_HMAC_TAG_BYTES];
+  computeHmacSha256(provisionedKey, MSCB_KEY_LEN_BYTES, buf, sizeof(buf), expectedTag);
+  if (!constantTimeCompare(expectedTag, pkt.hmacTag, MSCB_HMAC_TAG_BYTES)) return AUTH_ERR_HMAC_INVALID;
+  return AUTH_SUCCESS;
 }

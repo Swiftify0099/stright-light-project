@@ -100,6 +100,7 @@ public:
   // Secure Key Provisioning (Fails Closed if not provisioned)
   bool provisionKey(const uint8_t *keyBytes, size_t keyLen, uint32_t epoch);
   bool isKeyProvisioned() const { return keyProvisioned; }
+  bool isUsingExampleKey() const;
   uint32_t getActiveKeyEpoch() const { return activeKeyEpoch; }
   void revokeKey(); // Clears key from memory, locks out all operations
 
@@ -171,6 +172,81 @@ public:
   ) const;
   bool verifyHeartbeatAuth(
     const PktHeartbeatPingPayload &hb
+  ) const;
+
+  // Revoke ACK & Revoked Reappear Authentication (R3.3.1)
+  bool computeRevokeAckAuth(
+    const PktRevokeAckPayload &ack,
+    uint8_t outAuthTag[32]
+  ) const;
+  bool verifyRevokeAckAuth(
+    const PktRevokeAckPayload &ack
+  ) const;
+  bool computeRevokedReappearAuth(
+    const PktRevokedReappearPayload &pkt,
+    uint8_t outAuthTag[16]
+  ) const;
+  bool verifyRevokedReappearAuth(
+    const PktRevokedReappearPayload &pkt
+  ) const;
+
+  // Temporary Detach Command & ACK Authentication (R3.3.1)
+  bool createDetachCommand(
+    uint16_t targetPoleId,
+    const uint8_t mac[6],
+    const char* reason,
+    uint32_t currentEpochSec,
+    uint32_t expiryEpochSec,
+    PktDetachCmdPayload &outPkt
+  );
+  CommandAuthResult verifyDetachCommand(
+    const PktDetachCmdPayload &pkt,
+    uint16_t localNodeId,
+    const uint8_t localMac[6],
+    uint32_t currentEpochSec
+  );
+  bool computeDetachAckAuth(
+    const PktDetachAckPayload &ack,
+    uint8_t outAuthTag[32]
+  ) const;
+  bool verifyDetachAckAuth(
+    const PktDetachAckPayload &ack
+  ) const;
+
+  // Authenticated Recovery / Restore 3-Way Handshake (R3.3.1)
+  bool createRestoreChallenge(
+    uint16_t previousPoleId,
+    const uint8_t mac[6],
+    uint32_t sessionToken,
+    uint32_t challengeNonce,
+    uint32_t currentEpochSec,
+    uint32_t expiryEpochSec,
+    PktRestoreChallengePayload &outPkt
+  ) const;
+  CommandAuthResult verifyRestoreChallenge(
+    const PktRestoreChallengePayload &pkt,
+    const uint8_t localMac[6],
+    uint32_t currentEpochSec
+  ) const;
+  bool computeRestoreAckAuth(
+    const PktRestoreAckPayload &ack,
+    uint8_t outAuthTag[32]
+  ) const;
+  bool verifyRestoreAckAuth(
+    const PktRestoreAckPayload &ack
+  ) const;
+  bool createRestoreComplete(
+    uint16_t previousPoleId,
+    const uint8_t mac[6],
+    uint32_t sessionToken,
+    uint32_t challengeNonce,
+    uint8_t status,
+    uint32_t currentEpochSec,
+    PktRestoreCompletePayload &outPkt
+  ) const;
+  CommandAuthResult verifyRestoreComplete(
+    const PktRestoreCompletePayload &pkt,
+    const uint8_t localMac[6]
   ) const;
 
   // Non-secret key fingerprint (e.g. CRC16 hex, NEVER prints raw key bytes!)

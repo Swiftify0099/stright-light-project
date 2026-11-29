@@ -71,8 +71,20 @@ def main():
     gw_fp = compute_crc16(gw_key)
     pole_fp = compute_crc16(pole_key)
 
+    example_gw_key, _ = parse_key_and_epoch(os.path.join(base_dir, "Gateway_ESP32S3", "GwSecrets.h.example"))
+    example_pole_key, _ = parse_key_and_epoch(os.path.join(base_dir, "FieldPole_ESP32", "PoleSecrets.h.example"))
+    gw_is_local = os.path.basename(gw_secrets) == "GwSecrets.h"
+    pole_is_local = os.path.basename(pole_secrets) == "PoleSecrets.h"
+
     print(f"Gateway Key Fingerprint   : FP-{gw_fp:04X} (Key Epoch: {gw_epoch})")
     print(f"Field Pole Key Fingerprint: FP-{pole_fp:04X} (Key Epoch: {pole_epoch})")
+
+    if gw_is_local and example_gw_key and gw_key == example_gw_key:
+        print("[FAIL] Local GwSecrets.h reuses the public example key! Generate a private 32-byte key.")
+        sys.exit(1)
+    if pole_is_local and example_pole_key and pole_key == example_pole_key:
+        print("[FAIL] Local PoleSecrets.h reuses the public example key! Generate a private 32-byte key.")
+        sys.exit(1)
 
     if gw_key == pole_key and gw_epoch == pole_epoch:
         print("----------------------------------------------------------------")

@@ -209,7 +209,7 @@ int main() {
   CHECK(gwRadio.getPacketsTx() == txBeforeRev + 1,
         "Radio Tx count incremented on revocation command");
 
-  // Deliver authenticated PKT_CMD_REVOKE_ACK with MAC and Pole ID
+  // Deliver unauthenticated PKT_CMD_REVOKE_ACK first -> must be REJECTED
   PktRevokeAckPayload revAck;
   memset(&revAck, 0, sizeof(revAck));
   memcpy(revAck.macAddress, mac3, 6);
@@ -217,11 +217,25 @@ int main() {
   snprintf(revAck.txId, sizeof(revAck.txId), "TX_00000063");
   revAck.status = 0;
   revAck.timestamp = 30;
+  MeshWireFrame unsignedAckFrame =
+      makeSignedFrame(PKT_CMD_REVOKE_ACK, id3, MSCB_GATEWAY_NODE_ID, id2,
+                      &revAck, sizeof(revAck));
+  unsignedAckFrame.header.seqNumber = 9001;
+  unsignedAckFrame.header.hopAuthToken = cmdSecurity.computeFrameHopAuthToken(unsignedAckFrame);
+  gwMesh.processIncomingWireFrame(unsignedAckFrame, -68, 7);
+  CHECK(gwRegistry.findPoleByIdIncludingRevoked(id3) != NULL,
+        "Unsigned PKT_CMD_REVOKE_ACK rejected; pole preserved in pending-revoke table");
+
+  // Deliver authenticated PKT_CMD_REVOKE_ACK with valid authTag
+  CHECK(cmdSecurity.computeRevokeAckAuth(revAck, revAck.authTag),
+        "Computed HMAC authTag on PKT_CMD_REVOKE_ACK");
   MeshWireFrame ackFrame =
       makeSignedFrame(PKT_CMD_REVOKE_ACK, id3, MSCB_GATEWAY_NODE_ID, id2,
                       &revAck, sizeof(revAck));
+  ackFrame.header.seqNumber = 9002;
+  ackFrame.header.hopAuthToken = cmdSecurity.computeFrameHopAuthToken(ackFrame);
   CHECK(gwMesh.processIncomingWireFrame(ackFrame, -68, 7),
-        "Gateway processed PKT_CMD_REVOKE_ACK");
+        "Gateway processed signed PKT_CMD_REVOKE_ACK");
   CHECK(gwRegistry.findPoleByIdIncludingRevoked(id3) == NULL,
         "Pole removed from active routing array after REVOKE_ACK");
 

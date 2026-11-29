@@ -63,37 +63,51 @@ enum NodeRegClientState : uint8_t {
   REG_CLIENT_WAITING_FOR_GATEWAY = 10,
   REG_CLIENT_APPROVAL_RECEIVED = 11,
   REG_CLIENT_WAITING_FOR_HANDSHAKE = 12,
-  REG_CLIENT_REGISTRATION_ERROR = 13
+  REG_CLIENT_REGISTRATION_ERROR = 13,
+  // R3.3.1 Explicit radio & re-authorization states:
+  REG_CLIENT_RADIO_INITIALIZING = 14,
+  REG_CLIENT_RADIO_UNAVAILABLE = 15,
+  REG_CLIENT_REAUTHORIZE_PENDING = 16,
+  REG_CLIENT_REAUTHENTICATING = 17
 };
 
 #define REG_CLIENT_REQUEST_SENT REG_CLIENT_JOIN_REQUEST_SENT
 #define REG_CLIENT_PENDING REG_CLIENT_PENDING_APPROVAL
+#define REG_CLIENT_READY_TO_REGISTER REG_CLIENT_READY_TO_REQUEST
 
 inline const char *regClientStateToString(NodeRegClientState st) {
   switch (st) {
   case REG_CLIENT_UNREGISTERED:
     return "UNREGISTERED";
+  case REG_CLIENT_RADIO_INITIALIZING:
+    return "RADIO_INITIALIZING";
+  case REG_CLIENT_RADIO_UNAVAILABLE:
+    return "RADIO_UNAVAILABLE";
   case REG_CLIENT_DISCOVERING_PARENT:
     return "DISCOVERING_PARENT";
   case REG_CLIENT_READY_TO_REQUEST:
-    return "READY_TO_REQUEST";
+    return "READY_TO_REGISTER";
   case REG_CLIENT_REQUEST_TRANSMITTED:
   case REG_CLIENT_JOIN_REQUEST_SENT:
     return "REQUEST_TRANSMITTED";
   case REG_CLIENT_WAITING_FOR_GATEWAY:
     return "WAITING_FOR_GATEWAY";
   case REG_CLIENT_PENDING_APPROVAL:
-    return "PENDING_ADMIN_APPROVAL";
+    return "PENDING_APPROVAL";
   case REG_CLIENT_APPROVAL_RECEIVED:
     return "APPROVAL_RECEIVED";
   case REG_CLIENT_WAITING_FOR_HANDSHAKE:
     return "WAITING_FOR_HANDSHAKE";
   case REG_CLIENT_REGISTERED:
-    return "REGISTERED_ACTIVE";
+    return "REGISTERED";
   case REG_CLIENT_REVOKED_LOCKED:
     return "REVOKED_LOCKED";
+  case REG_CLIENT_REAUTHORIZE_PENDING:
+    return "REAUTHORIZE_PENDING";
+  case REG_CLIENT_REAUTHENTICATING:
+    return "REAUTHENTICATING";
   case REG_CLIENT_REJECTED:
-    return "REJECTED_UNAUTHORIZED";
+    return "REJECTED";
   case REG_CLIENT_FAULT:
   case REG_CLIENT_REGISTRATION_ERROR:
     return "REGISTRATION_ERROR";
@@ -115,7 +129,11 @@ enum NodeRegFailReason : uint8_t {
   REG_ERR_REVOKED = 9,
   REG_ERR_SESSION_MISMATCH = 10,
   REG_ERR_REPLAY_EXPIRED = 11,
-  REG_ERR_INVALID_ASSIGNMENT = 12
+  REG_ERR_INVALID_ASSIGNMENT = 12,
+  REG_ERR_KEY_EPOCH_MISMATCH = 13,
+  REG_ERR_MAC_MISMATCH = 14,
+  REG_ERR_NONCE_MISMATCH = 15,
+  REG_ERR_CAPACITY_FULL = 16
 };
 
 inline const char* regFailReasonToString(NodeRegFailReason r) {
@@ -133,6 +151,10 @@ inline const char* regFailReasonToString(NodeRegFailReason r) {
     case REG_ERR_SESSION_MISMATCH: return "SESSION_OR_NONCE_MISMATCH";
     case REG_ERR_REPLAY_EXPIRED: return "RESPONSE_REPLAY_OR_EXPIRED";
     case REG_ERR_INVALID_ASSIGNMENT: return "INVALID_ASSIGNMENT";
+    case REG_ERR_KEY_EPOCH_MISMATCH: return "KEY_EPOCH_MISMATCH";
+    case REG_ERR_MAC_MISMATCH: return "MAC_MISMATCH";
+    case REG_ERR_NONCE_MISMATCH: return "NONCE_MISMATCH";
+    case REG_ERR_CAPACITY_FULL: return "CAPACITY_FULL";
     default: return "UNKNOWN_ERROR";
   }
 }
@@ -365,10 +387,55 @@ struct AuditEventRecord {
   uint32_t crc32;
 };
 
-// Dedicated Permanent Revocation Record
-#define REVOKE_DELIVERY_CONFIRMED  0
-#define REVOKE_DELIVERY_PENDING    1
-#define REVOKE_STATUS_UNREVOKED    2
+// Dedicated Permanent Revocation Record & Lifecycle States
+#define REVOKE_DELIVERY_CONFIRMED     0
+#define REVOKE_DELIVERY_PENDING       1
+#define REVOKE_STATUS_UNREVOKED       2
+#define REVOKE_DELIVERY_SENT          3
+#define REVOKE_DELIVERY_UNREACHABLE   4
+#define REVOKE_RESTORE_PENDING        5
+#define REVOKE_STATUS_RESTORED        REVOKE_STATUS_UNREVOKED
+
+enum GwRestoreStatus : uint8_t {
+  RESTORE_STATUS_NONE = 0,
+  RESTORE_STATUS_PENDING_REAPPEAR = 1,
+  RESTORE_STATUS_CHALLENGE_SENT = 2,
+  RESTORE_STATUS_AUTHENTICATED = 3,
+  RESTORE_STATUS_REJECTED = 4,
+  RESTORE_STATUS_EXPIRED = 5
+};
+
+enum GwRestoreIdentityPolicy : uint8_t {
+  RESTORE_POLICY_ALLOCATE_NEW_ID = 0,
+  RESTORE_POLICY_REUSE_FORMER_ID = 1
+};
+
+enum GwDetachDeliveryStatus : uint8_t {
+  DETACH_DELIVERY_PENDING = 0,
+  DETACH_DELIVERY_SENT = 1,
+  DETACH_DELIVERY_CONFIRMED = 2,
+  DETACH_DELIVERY_UNREACHABLE = 3
+};
+
+struct DetachedPoleHistory {
+  uint8_t  mac[6];
+  uint16_t formerPoleId;
+  char     formerStringId[16];
+  char     displayName[32];
+  char     location[48];
+  char     area[32];
+  char     landmark[32];
+  float    latitude;
+  float    longitude;
+  bool     hasGps;
+  char     feederNames[6][24];
+  char     removedBy[24];
+  char     reason[32];
+  uint32_t removedTimestamp;
+  uint8_t  detachStatus; // GwDetachDeliveryStatus
+  uint32_t sessionToken;
+  bool     reAdded;
+};
 
 struct PermanentRevocationRecord {
   char hwId[17];
@@ -377,10 +444,19 @@ struct PermanentRevocationRecord {
   char reason[32];
   char adminId[24];
   uint32_t timestamp;
-  uint8_t  deliveryStatus;   // REVOKE_DELIVERY_CONFIRMED, REVOKE_DELIVERY_PENDING, REVOKE_STATUS_UNREVOKED
+  uint8_t  deliveryStatus;   // REVOKE_DELIVERY_* / REVOKE_RESTORE_PENDING / REVOKE_STATUS_UNREVOKED
   char     unrevokeAdmin[24];
   char     unrevokeReason[32];
   uint32_t unrevokeTimestamp;
+  // R3.3.1 Authenticated Restore & Delivery Lifecycle Fields:
+  uint16_t formerPoleId;
+  uint8_t  restoreStatus;         // GwRestoreStatus
+  uint8_t  restoreIdentityPolicy; // GwRestoreIdentityPolicy
+  uint32_t restoreSessionToken;
+  uint32_t restoreChallengeNonce;
+  uint32_t restoreRequestedEpoch;
+  uint32_t restoreExpiryEpoch;
+  uint8_t  revokeRetries;
   uint32_t crc32;
 };
 
@@ -448,14 +524,12 @@ inline void mscbSanitizeAuditString(const char *input, char *output,
     return;
   output[0] = '\0';
 
-  // Check for common secret markers
-  const char *botTokenPrefix = "8823335578:";
-  const char *wifiPass = "Saaj_7550";
-  const char *tokenMatch = strstr(input, botTokenPrefix);
-  const char *passMatch = strstr(input, wifiPass);
+  // Check for common secret markers (never hardcode real secrets here)
+  const char *tokenMatch = strstr(input, ":AA");
 
-  if (tokenMatch || passMatch || strstr(input, "BOT_TOKEN") ||
-      strstr(input, "PASS=") || strstr(input, "KEY=")) {
+  if (tokenMatch || strstr(input, "BOT_TOKEN") ||
+      strstr(input, "PASS=") || strstr(input, "KEY=") ||
+      strstr(input, "SECRET")) {
     // Redact
     strncpy(output, "[REDACTED_SENSITIVE_CREDENTIAL]", maxLen - 1);
     output[maxLen - 1] = '\0';

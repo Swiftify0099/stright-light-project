@@ -41,11 +41,16 @@ Install the following exact library versions via the Arduino Library Manager:
 
 ---
 
-## 3. Independent Controller Build Configurations
+## 3. Authoritative R3.3.1 Production Sketches & Build Configurations
 
-### 3.1 Gateway Controller (ESP32-S3 N16R8)
+> **IMPORTANT ARCHITECTURE RULE:** Only use the modular R3.3+ production firmware sketches under `MSCB_SmartPole_System_R1/`. Legacy directories `Sender/` and `Resivers/` are preserved strictly as historical baselines and must **NOT** be compiled for production or merged with R3.3+ modules.  
+> Before opening either sketch, install `MSCBShared` into `<Sketchbook>/libraries/MSCBShared` (`powershell -File .\MSCB_SmartPole_System_R1\scripts\install-mscbshared.ps1`), create matching local `GwSecrets.h` and `PoleSecrets.h` from their `.example` templates (using a non-example 32-byte key + matching epoch, plus private Wi-Fi & freshly generated Telegram Bot token), and verify via `python .\MSCB_SmartPole_System_R1\scripts\verify-keys.py`.
 
-Open sketch: `Sender/Sender.ino` (or `MSCB_SmartPole_System_R1/Gateway_ESP32S3/Gateway_ESP32S3.ino`).
+### 3.1 Gateway Controller (DOIT ESP32-S3-WROOM N16R8)
+
+**Recommended Production Sketch:** `MSCB_SmartPole_System_R1/Gateway_ESP32S3/Gateway_ESP32S3.ino` *(Do NOT use legacy `Sender/Sender.ino`)*
+
+**LoRa SX1278 Pins (FSPI):** `SCK=GPIO12`, `MISO=GPIO13`, `MOSI=GPIO11`, `NSS=GPIO10`, `RESET=GPIO14`, `DIO0=GPIO2`.
 
 #### Tools Menu Settings:
 - **Board**: `ESP32S3 Dev Module`
@@ -61,9 +66,12 @@ Open sketch: `Sender/Sender.ino` (or `MSCB_SmartPole_System_R1/Gateway_ESP32S3/G
   esp32:esp32:esp32s3:CDCOnBoot=default,FlashSize=16M,PSRAM=opi,PartitionScheme=app3M_fat9M_16MB,UploadSpeed=921600
   ```
 
-### 3.2 Field Pole Controller (Classic ESP-WROOM-32)
+### 3.2 Field Pole Controller (Classic ESP32-WROOM-32 DevKit)
 
-Open sketch: `Resivers/Resivers.ino` (or `MSCB_SmartPole_System_R1/FieldPole_ESP32/FieldPole_ESP32.ino`).
+**Recommended Production Sketch:** `MSCB_SmartPole_System_R1/FieldPole_ESP32/FieldPole_ESP32.ino` *(Do NOT use legacy `Resivers/Resivers.ino`)*
+
+**LoRa SX1278 Pins (VSPI):** `SCK=GPIO18`, `MISO=GPIO19`, `MOSI=GPIO23`, `NSS=GPIO5`, `RESET=GPIO14`, `DIO0=GPIO4`.  
+**Production Relay Map (Safe OFF HIGH at boot):** `F1=GPIO26`, `F2=GPIO25`, `F3=GPIO27`, `F4=GPIO16`, `F5=GPIO17`, `F6=GPIO32`.
 
 #### Tools Menu Settings:
 - **Board**: `ESP32 Dev Module`
@@ -84,10 +92,11 @@ Open sketch: `Resivers/Resivers.ino` (or `MSCB_SmartPole_System_R1/FieldPole_ESP
 
 ### 4.1 Step-by-Step Build Verification
 1. Launch Arduino IDE 2.3.x.
-2. Select the target sketch (`Sender.ino` or `Resivers.ino`).
+2. Select the target R3.3.1 production sketch (`MSCB_SmartPole_System_R1/Gateway_ESP32S3/Gateway_ESP32S3.ino` or `MSCB_SmartPole_System_R1/FieldPole_ESP32/FieldPole_ESP32.ino`).
 3. Verify board and menu settings as detailed in Section 3.
-4. Click **Verify** (`Ctrl+R`). The compiler must complete with code 0:
-   `Sketch uses ~950,000 bytes (30%) of program storage space.`
+4. Click **Verify** (`Ctrl+R`). The compiler must complete with exit code 0:
+   - `Gateway_ESP32S3`: ~1.27 MB program storage on the `3MB APP` partition (`app3M_fat9M_16MB`).
+   - `FieldPole_ESP32`: ~432 KB program storage on the `Default 4MB` partition.
 5. Connect target hardware via USB cable.
 6. Select the assigned COM port.
 7. Click **Upload** (`Ctrl+U`).

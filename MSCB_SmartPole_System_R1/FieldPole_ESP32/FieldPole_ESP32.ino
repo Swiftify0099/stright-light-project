@@ -116,11 +116,16 @@ void printPoleDiagnosticBanner() {
 // =====================================================================
 void setup() {
   // CRITICAL SAFETY STEP 1: IMMEDIATELY DE-ASSERT ALL RELAY OUTPUTS!
-  // Configure all 6 default feeder outputs to OFF state before touching NVS or peripherals.
+  // Preload active-LOW OFF level BEFORE enabling output driver to prevent boot glitches.
   for (uint8_t i = 0; i < 6; ++i) {
+    digitalWrite(POLE_FEEDER_RELAY_PINS[i], POLE_RELAY_OFF);
     pinMode(POLE_FEEDER_RELAY_PINS[i], OUTPUT);
     digitalWrite(POLE_FEEDER_RELAY_PINS[i], POLE_RELAY_OFF);
   }
+
+  // Initialize Diagnostic Serial Port IMMEDIATELY after relay safe-OFF so all startup diagnostics are captured
+  Serial.begin(MSCB_SERIAL_BAUD_RATE);
+  delay(MSCB_DIAGNOSTIC_BANNER_DELAY_MS);
 
   // Initialize Persistent Storage early to check for saved hardware pin configurations
   poleStorage.begin();
@@ -173,26 +178,50 @@ void setup() {
 
   // Initialize SX1278 RA-02 LoRa Radio
   bool radioOk = poleRadio.begin();
+  Serial.printf("[LORA] FIELD_POLE_LORA_DETECTED=%s FIELD_POLE_LORA_RX_READY=%s FIELD_POLE_LORA_TX_READY=%s RegVer=0x%02X\n",
+                radioOk ? "YES" : "NO",
+                poleRadio.isRxReady() ? "YES" : "NO",
+                poleRadio.isTxReady() ? "YES" : "NO",
+                poleRadio.getVersionRegister());
 
   // Initialize Mesh Time Synchronization Manager
   poleTimeMgr.begin();
 
-  // Security & Key Provisioning Audit (provision before registration/mesh state check!)
-#if defined(MSCB_PROVISIONED_AES_KEY)
-  const uint8_t provKey[MSCB_KEY_LEN_BYTES] = MSCB_PROVISIONED_AES_KEY;
-  cmdSecurity.provisionKey(provKey, sizeof(provKey), MSCB_PROVISIONED_KEY_EPOCH);
-#endif
-  if (!cmdSecurity.isKeyProvisioned()) {
-    Serial.println(F("[SECURITY] ⚠️ No secure key provisioned. Operating in Fail-Closed mode."));
+  // Security & Key Provisioning Audit (Fail-Closed on missing, invalid-length, or example key!)
+  const char* authStatusStr = "FAIL_CLOSED_MISSING_KEY";
+#if defined(MSCB_PROVISIONED_AES_KEY) && defined(MSCB_PROVISIONED_KEY_EPOCH)
+  static const uint8_t provKey[] = MSCB_PROVISIONED_AES_KEY;
+  static_assert(sizeof(provKey) == MSCB_KEY_LEN_BYTES, "MSCB_PROVISIONED_AES_KEY must be exactly 32 bytes");
+  if (cmdSecurity.provisionKey(provKey, sizeof(provKey), MSCB_PROVISIONED_KEY_EPOCH)) {
+  #if !defined(MSCB_ALLOW_EXAMPLE_KEY_TEST)
+    if (cmdSecurity.isUsingExampleKey()) {
+      cmdSecurity.revokeKey();
+      authStatusStr = "FAIL_CLOSED_EXAMPLE_KEY_REJECTED";
+    } else {
+      authStatusStr = "OK_PROVISIONED";
+    }
+  #else
+    authStatusStr = "OK_TEST_KEY";
+  #endif
   } else {
-    Serial.println(F("[SECURITY] ✅ Network security key provisioned (HMAC-SHA256 active)."));
+    authStatusStr = "FAIL_CLOSED_INVALID_KEY";
   }
+#elif !__has_include("PoleSecrets.h")
+  authStatusStr = "FAIL_CLOSED_NO_POLESECRETS_H";
+#endif
+  char keyFp[40];
+  cmdSecurity.getKeyFingerprint(keyFp, sizeof(keyFp));
+  Serial.printf("[SECURITY] KEY_PROVISIONED=%s KEY_EPOCH=%lu KEY_FINGERPRINT=%s AUTH_STATUS=%s\n",
+                cmdSecurity.isKeyProvisioned() ? "YES" : "NO",
+                (unsigned long)cmdSecurity.getActiveKeyEpoch(),
+                keyFp,
+                authStatusStr);
+
+  // Initialize Registration Client BEFORE Mesh Router so real hardware MAC is available for ephemeral join ID!
+  poleRegClient.begin();
 
   // Initialize Mesh Router
   poleMesh.begin();
-
-  // Initialize Registration Client
-  poleRegClient.begin();
 
   // Initialize Heartbeat Sender
   poleHeartbeat.begin();
@@ -207,12 +236,12 @@ void setup() {
   pinMode(POLE_STATUS_LED_PIN, OUTPUT);
   digitalWrite(POLE_STATUS_LED_PIN, LOW);
 
-  // Initialize Diagnostic Serial Port
-  Serial.begin(MSCB_SERIAL_BAUD_RATE);
-  delay(MSCB_DIAGNOSTIC_BANNER_DELAY_MS);
-
   // Print diagnostic audit
   printPoleDiagnosticBanner();
+  const uint8_t* mac = poleRegClient.getMacAddress();
+  Serial.printf("[IDENTITY] Real Hardware MAC: %02X:%02X:%02X:%02X:%02X:%02X | Initial State: %s\n",
+                mac[0], mac[1], mac[2], mac[3], mac[4], mac[5],
+                regClientStateToString(poleRegClient.getState()));
 
   s_bootTimeMs = millis();
   s_lastHeartbeatMs = s_bootTimeMs;
@@ -314,20 +343,47 @@ void loop() {
               poleActuators.emergencyShutdownAll("GATEWAY_REVOCATION");
               poleActuators.setRelaysLockedDisabled(true);
 
-              // Send REVOKE_ACK BEFORE clearing local routing/assigned ID identity
+              // Send signed REVOKE_ACK BEFORE clearing local routing/assigned ID identity
               PktRevokeAckPayload ack;
               memset(&ack, 0, sizeof(ack));
               memcpy(ack.macAddress, poleRegClient.getMacAddress(), 6);
               ack.poleId = prevPoleId;
               strncpy(ack.txId, rev.txId, sizeof(ack.txId) - 1);
               ack.status = 0; // SUCCESS_LOCKED
-              ack.timestamp = millis() / 1000;
+              uint32_t ep = poleTimeMgr.getCurrentEpoch();
+              ack.timestamp = (ep >= 1700000000UL) ? ep : (millis() / 1000UL);
+              cmdSecurity.computeRevokeAckAuth(ack, ack.authTag);
               poleMesh.sendUplinkPacket(PKT_CMD_REVOKE_ACK, (const uint8_t*)&ack, sizeof(PktRevokeAckPayload), PRIO_COMMAND);
 
-              // Clear registration first, then persist permanent REVOKED_LOCKED state
-              poleRegClient.clearRegistration();
+              // Preserve recovery route & previous ID for future authenticated restore
+              poleStorage.setLastRevokedPoleId(prevPoleId);
               poleStorage.setRevokedLocked(rev.reason);
+              poleRegClient.clearRegistration(true);
               poleRegClient.setRevokedLockedState();
+            }
+            break;
+          }
+          case PKT_CMD_DETACH_POLE: {
+            if (inFrame.header.payloadLen >= sizeof(PktDetachCmdPayload)) {
+              PktDetachCmdPayload cmd;
+              memcpy(&cmd, inFrame.payload, sizeof(PktDetachCmdPayload));
+              poleRegClient.handleDetachCommand(cmd);
+            }
+            break;
+          }
+          case PKT_CMD_RESTORE_CHALLENGE: {
+            if (inFrame.header.payloadLen >= sizeof(PktRestoreChallengePayload)) {
+              PktRestoreChallengePayload chall;
+              memcpy(&chall, inFrame.payload, sizeof(PktRestoreChallengePayload));
+              poleRegClient.handleRestoreChallenge(chall);
+            }
+            break;
+          }
+          case PKT_CMD_RESTORE_COMPLETE: {
+            if (inFrame.header.payloadLen >= sizeof(PktRestoreCompletePayload)) {
+              PktRestoreCompletePayload comp;
+              memcpy(&comp, inFrame.payload, sizeof(PktRestoreCompletePayload));
+              poleRegClient.handleRestoreComplete(comp);
             }
             break;
           }
@@ -380,11 +436,34 @@ void loop() {
     static uint8_t s_logDivider = 0;
     if (++s_logDivider >= 10) {
       s_logDivider = 0;
-      Serial.printf("[POLE_HEARTBEAT] Uptime: %lu s | Heap: %u B | Reg: %s | Mesh: %s (Par: 0x%04X, Rank: %u) | ADC: %s\n", 
-                    (currentMs - s_bootTimeMs) / 1000UL, ESP.getFreeHeap(),
+      const uint8_t* mac = poleRegClient.getMacAddress();
+      uint32_t bcnAgeMs = poleMesh.getLastBeaconAgeMs();
+      Serial.printf("[POLE_DIAG] MAC=%02X:%02X:%02X:%02X:%02X:%02X | FW=%d.%d.%d | FIELD_POLE_LORA_DETECTED=%s FIELD_POLE_LORA_TX_READY=%s FIELD_POLE_PARENT_FOUND=%s\n",
+                    mac[0], mac[1], mac[2], mac[3], mac[4], mac[5],
+                    MSCB_FW_VERSION_MAJOR, MSCB_FW_VERSION_MINOR, MSCB_FW_VERSION_PATCH,
+                    poleRadio.isDetected() ? "YES" : "NO",
+                    poleRadio.isTxReady() ? "YES" : "NO",
+                    (poleMesh.getPrimaryParent() != 0) ? "YES" : "NO");
+      Serial.printf("[POLE_DIAG] KEY_PROVISIONED=%s KEY_EPOCH=%lu | Par=0x%04X Bkp=0x%04X Rank=%u Neighbors=%u BcnAgeMs=%lu RSSI=%d SNR=%d\n",
+                    cmdSecurity.isKeyProvisioned() ? "YES" : "NO",
+                    (unsigned long)cmdSecurity.getActiveKeyEpoch(),
+                    poleMesh.getPrimaryParent(), poleMesh.getBackupParent(), poleMesh.getMyRank(),
+                    poleMesh.getNeighborCount(), (unsigned long)bcnAgeMs,
+                    poleRadio.getLastRssi(), poleRadio.getLastSnr());
+      Serial.printf("[POLE_DIAG] Reg=%s Err=%s | JoinTx=%s (Attempts=%lu LastMs=%lu) | Resp=%s Sess=%s Nonce=%s HMAC=%s | HB(TX=%lu,ACK=%lu) | Rev=%s Reauth=%s | ADC=%s\n",
                     regClientStateToString(poleRegClient.getState()),
-                    routingStateToString(poleMesh.getState()),
-                    poleMesh.getPrimaryParent(), poleMesh.getMyRank(),
+                    regFailReasonToString(poleRegClient.getLastError()),
+                    poleRegClient.wasLastJoinTxOk() ? "OK" : "FAIL",
+                    (unsigned long)poleRegClient.getJoinTxAttempts(),
+                    (unsigned long)poleRegClient.getLastRequestMs(),
+                    poleRegClient.getLastResponseResultStr(),
+                    poleRegClient.wasLastSessionMatchOk() ? "OK" : "NO",
+                    poleRegClient.wasLastNonceMatchOk() ? "OK" : "NO",
+                    poleRegClient.wasLastHmacMatchOk() ? "OK" : "NO",
+                    (unsigned long)poleHeartbeat.getHeartbeatsSent(),
+                    (unsigned long)poleHeartbeat.getAcksReceived(),
+                    poleStorage.isRevokedLocked() ? "YES" : "NO",
+                    poleRegClient.getReauthStateStr(),
                     poleMetrology.areAllAdcsDetected() ? "3_CHIPS_OK" : "ADC_NOT_CONNECTED");
     }
   }

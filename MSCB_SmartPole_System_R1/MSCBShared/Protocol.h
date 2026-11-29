@@ -77,6 +77,11 @@ enum PacketType : uint8_t {
   PKT_CMD_TIME_SYNC            = 0x23, // NTP epoch broadcast from gateway
   PKT_CMD_REVOKE_POLE          = 0x24, // Gateway sends authenticated revocation command to Pole
   PKT_CMD_REVOKE_ACK           = 0x25, // Pole acknowledges receipt of revocation command
+  PKT_CMD_DETACH_POLE          = 0x26, // Gateway sends authenticated temporary removal/detach command
+  PKT_CMD_DETACH_ACK           = 0x27, // Pole acknowledges temporary detachment (non-blacklisted)
+  PKT_CMD_RESTORE_CHALLENGE    = 0x28, // Gateway sends signed one-time restore challenge to locked Pole
+  PKT_CMD_RESTORE_ACK          = 0x29, // Revoked Pole returns signed challenge response to Gateway
+  PKT_CMD_RESTORE_COMPLETE     = 0x2A, // Gateway confirms recovery authorization complete
 
   // Diagnostic & Maintenance
   PKT_DIAG_PING                = 0x30, // Link-budget round-trip measurement
@@ -211,6 +216,68 @@ struct PktRevokedReappearPayload {
   uint16_t previousPoleId;
   uint32_t uptimeSec;
   uint32_t timestamp;
+  uint16_t candidateParent;
+  uint32_t sessionToken;
+  uint32_t seqNonce;
+  uint32_t keyEpoch;
+  uint8_t  authTag[16];
+};
+
+struct PktDetachCmdPayload {
+  uint16_t networkId;          // MSCB_CMD_NETWORK_MAGIC (0x4D53)
+  uint16_t gatewayNodeId;      // MSCB_GATEWAY_NODE_ID (0x0001)
+  uint16_t targetPoleId;
+  uint8_t  macAddress[6];
+  uint32_t sequenceNumber;
+  uint32_t keyEpoch;
+  uint32_t timestamp;
+  uint32_t expiryEpoch;
+  char     reason[16];
+  uint8_t  hmacTag[32];
+};
+
+struct PktDetachAckPayload {
+  uint8_t  macAddress[6];
+  uint16_t poleId;
+  uint8_t  status; // 0 = DETACHED_OK, 1 = FAILED
+  uint32_t timestamp;
+  uint8_t  authTag[32];
+};
+
+struct PktRestoreChallengePayload {
+  uint16_t networkId;          // MSCB_CMD_NETWORK_MAGIC (0x4D53)
+  uint16_t gatewayNodeId;      // MSCB_GATEWAY_NODE_ID (0x0001)
+  uint16_t previousPoleId;
+  uint8_t  macAddress[6];
+  uint32_t sessionToken;
+  uint32_t challengeNonce;
+  uint32_t keyEpoch;
+  uint32_t issuedEpoch;
+  uint32_t expiryEpoch;
+  uint8_t  hmacTag[32];
+};
+
+struct PktRestoreAckPayload {
+  uint8_t  macAddress[6];
+  uint16_t previousPoleId;
+  uint32_t sessionToken;
+  uint32_t challengeNonce;
+  uint32_t keyEpoch;
+  uint32_t timestamp;
+  uint8_t  authTag[32];
+};
+
+struct PktRestoreCompletePayload {
+  uint16_t networkId;          // MSCB_CMD_NETWORK_MAGIC (0x4D53)
+  uint16_t gatewayNodeId;      // MSCB_GATEWAY_NODE_ID (0x0001)
+  uint16_t previousPoleId;
+  uint8_t  macAddress[6];
+  uint32_t sessionToken;
+  uint32_t challengeNonce;
+  uint32_t keyEpoch;
+  uint8_t  status;             // 0 = RESTORE_UNLOCKED_REJOIN, 1 = REJECTED
+  uint32_t timestamp;
+  uint8_t  hmacTag[32];
 };
 
 #define MSCB_TIME_SYNC_HEADER_BYTES  16

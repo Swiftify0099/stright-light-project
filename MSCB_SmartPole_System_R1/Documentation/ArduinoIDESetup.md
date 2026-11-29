@@ -129,20 +129,23 @@ Headers in Gateway and Field Pole utilize automated dual-mode resolution:
 
 ---
 
-## 5. Step-by-Step Compilation Verification
+## 5. Step-by-Step Compilation Verification (R3.3.1 Production)
 
-1. Run the installer: `powershell -ExecutionPolicy Bypass -File .\scripts\install-mscbshared.ps1`
-2. Launch Arduino IDE 2.x (or press `Ctrl+Shift+P` -> `Reload Window` if already open).
-3. **Verify Gateway Target**:
+> **Authoritative Production Sketches Only:** Always open `Gateway_ESP32S3/Gateway_ESP32S3.ino` and `FieldPole_ESP32/FieldPole_ESP32.ino`. Legacy parent sketches (`Sender/` and `Resivers/`) are preserved solely for archival reference and must never be compiled or merged with R3.3+ firmware.
+
+1. Run the shared library installer: `powershell -ExecutionPolicy Bypass -File .\scripts\install-mscbshared.ps1`
+2. Provision matching private keys in local `Gateway_ESP32S3/GwSecrets.h` and `FieldPole_ESP32/PoleSecrets.h` (copied from `.example`) and validate: `python .\scripts\verify-keys.py`
+3. Launch Arduino IDE 2.x (or press `Ctrl+Shift+P` -> `Reload Window` if already open).
+4. **Verify Gateway Target**:
    - Open `MSCB_SmartPole_System_R1/Gateway_ESP32S3/Gateway_ESP32S3.ino`.
    - Under **Tools -> Board**, select `ESP32S3 Dev Module`.
    - Ensure **PSRAM** is set to `OPI PSRAM` and **Flash Size** to `16MB`.
-   - Click **Verify (Ctrl+R)**. Compilation must conclude with exit code 0 (`Sketch uses ~990KB (75%) of program storage space`).
-4. **Verify Field Pole Target**:
+   - Click **Verify (Ctrl+R)**. Compilation must conclude with exit code 0 (~1.27 MB on `app3M_fat9M_16MB`).
+5. **Verify Field Pole Target**:
    - Open `MSCB_SmartPole_System_R1/FieldPole_ESP32/FieldPole_ESP32.ino`.
    - Under **Tools -> Board**, select `ESP32 Dev Module`.
    - Ensure **PSRAM** is set to `Disabled` and **Flash Size** to `4MB`.
-   - Click **Verify (Ctrl+R)**. Compilation must conclude with exit code 0 (`Sketch uses ~319KB (24%) of program storage space`).
+   - Click **Verify (Ctrl+R)**. Compilation must conclude with exit code 0 (~432 KB on `default` 4MB partition).
 
 ---
 

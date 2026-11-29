@@ -13,8 +13,9 @@ PoleMeshRouter poleMesh;
 
 PoleMeshRouter::PoleMeshRouter()
     : state(ROUTING_UNINITIALIZED), myNodeId(POLE_UNASSIGNED_NODE_ADDRESS),
-      primaryParent(MSCB_GATEWAY_NODE_ID), backupParent(0),
-      myRank(1), seqCounter(1), lastParentPacketMs(0), lastBeaconMs(0),
+      primaryParent(0), backupParent(0),
+      myRank(255), seqCounter(1), lastParentPacketMs(0), lastBeaconMs(0),
+      lastBeaconRxMs(0),
       packetsForwarded(0), packetsDropped(0),
       packetsDroppedSelfLoop(0), packetsDroppedHopLimit(0),
       packetsDroppedMalformed(0), packetsDroppedDuplicate(0),
@@ -64,26 +65,57 @@ bool PoleMeshRouter::setNodeIdentity(uint16_t newId, uint16_t newParent, uint8_t
   return true;
 }
 
-void PoleMeshRouter::resetToUnassignedIdentity(const uint8_t mac[6]) {
+void PoleMeshRouter::resetToUnassignedIdentity(const uint8_t mac[6], bool preserveRecoveryRoute) {
   myNodeId = mscbIsValidMac(mac, false) ? mscbMakeEphemeralJoinAddr(mac) : POLE_UNASSIGNED_NODE_ADDRESS;
+  if (preserveRecoveryRoute) {
+    if (primaryParent == myNodeId || primaryParent == MSCB_BROADCAST_NODE_ID ||
+        primaryParent >= MSCB_EPHEMERAL_JOIN_MIN) {
+      primaryParent = 0;
+    }
+    if (backupParent == primaryParent || backupParent == myNodeId ||
+        backupParent == MSCB_BROADCAST_NODE_ID || backupParent >= MSCB_EPHEMERAL_JOIN_MIN) {
+      backupParent = 0;
+    }
+    myRank = 255;
+    state = ROUTING_SEARCHING;
+  } else {
+    primaryParent = 0;
+    backupParent = 0;
+    myRank = 255;
+    state = ROUTING_SEARCHING;
+  }
   memset(dupCache, 0, sizeof(dupCache));
   dupCacheIdx = 0;
 }
 
 bool PoleMeshRouter::begin() {
-  if (poleStorage.isRegistered() ||
-      poleStorage.getRegState() == REG_CLIENT_WAITING_FOR_HANDSHAKE ||
-      poleStorage.getRegState() == REG_CLIENT_APPROVAL_RECEIVED) {
+  NodeRegClientState regSt = poleStorage.getRegState();
+  bool hasAssignedRole =
+      poleStorage.isRegistered() ||
+      regSt == REG_CLIENT_WAITING_FOR_HANDSHAKE ||
+      regSt == REG_CLIENT_APPROVAL_RECEIVED;
+  bool isRevokedRecovery = poleStorage.isRevokedLocked();
+
+  if (hasAssignedRole) {
     uint16_t storedId = poleStorage.getAssignedPoleId();
     myNodeId = mscbIsValidAssignedPoleId(storedId) ? storedId : POLE_UNASSIGNED_NODE_ADDRESS;
+    primaryParent = poleStorage.getPrimaryParent();
+    backupParent = poleStorage.getBackupParent();
+    myRank = poleStorage.getNetworkRank();
   } else {
     myNodeId = mscbIsValidMac(poleRegClient.getMacAddress(), false)
                    ? mscbMakeEphemeralJoinAddr(poleRegClient.getMacAddress())
                    : POLE_UNASSIGNED_NODE_ADDRESS;
+    if (isRevokedRecovery) {
+      primaryParent = poleStorage.getPrimaryParent();
+      backupParent = poleStorage.getBackupParent();
+      myRank = 255;
+    } else {
+      primaryParent = 0;
+      backupParent = 0;
+      myRank = 255;
+    }
   }
-  primaryParent = poleStorage.getPrimaryParent();
-  backupParent = poleStorage.getBackupParent();
-  myRank = poleStorage.getNetworkRank();
 
   if (primaryParent == myNodeId || primaryParent == MSCB_BROADCAST_NODE_ID ||
       primaryParent >= MSCB_EPHEMERAL_JOIN_MIN) {
@@ -93,19 +125,28 @@ bool PoleMeshRouter::begin() {
       backupParent == MSCB_BROADCAST_NODE_ID || backupParent >= MSCB_EPHEMERAL_JOIN_MIN) {
     backupParent = 0;
   }
-  if (primaryParent == 0 || myRank == 0 || myRank > MESH_MAX_HOPS) {
-    primaryParent = 0;
-    backupParent = 0;
+  if (!hasAssignedRole || primaryParent == 0 || myRank == 0 || myRank > MESH_MAX_HOPS) {
+    if (!isRevokedRecovery) {
+      primaryParent = 0;
+      backupParent = 0;
+    }
     myRank = 255;
     state = ROUTING_SEARCHING;
   } else {
     state = ROUTING_CONNECTED;
   }
 
+#if defined(ARDUINO) && defined(ESP32)
+  seqCounter = (uint16_t)((esp_random() & 0x7FFFU) | 1U);
+#endif
+
+  memset(dupCache, 0, sizeof(dupCache));
+  dupCacheIdx = 0;
   memset(reverseRoutes, 0, sizeof(reverseRoutes));
   reverseRouteIdx = 0;
   lastParentPacketMs = millis();
   lastBeaconMs = millis();
+  lastBeaconRxMs = 0;
   return true;
 }
 
@@ -167,16 +208,22 @@ void PoleMeshRouter::recordKnownDescendant(uint16_t nodeId, uint16_t viaChildId)
 bool PoleMeshRouter::isKnownDescendant(uint16_t nodeId) const {
   if (nodeId == 0 || nodeId == MSCB_GATEWAY_NODE_ID) return false;
   if (findTrackedChild(nodeId) != nullptr) return true;
+  uint32_t now = millis();
   for (uint8_t i = 0; i < knownDescendantCount; i++) {
-    if (knownDescendants[i].nodeId == nodeId) return true;
+    if (knownDescendants[i].nodeId == nodeId &&
+        (uint32_t)(now - knownDescendants[i].lastSeenMs) <= (MESH_PARENT_TIMEOUT_MS * 2UL)) {
+      return true;
+    }
   }
   return false;
 }
 
 uint16_t PoleMeshRouter::lookupDescendantNextHop(uint16_t dstNodeId) const {
   if (findTrackedChild(dstNodeId) != nullptr) return dstNodeId;
+  uint32_t now = millis();
   for (uint8_t i = 0; i < knownDescendantCount; i++) {
-    if (knownDescendants[i].nodeId == dstNodeId) {
+    if (knownDescendants[i].nodeId == dstNodeId &&
+        (uint32_t)(now - knownDescendants[i].lastSeenMs) <= (MESH_PARENT_TIMEOUT_MS * 2UL)) {
       return knownDescendants[i].viaChildId;
     }
   }
@@ -319,8 +366,17 @@ void PoleMeshRouter::updateNeighborsFromBeacon(uint16_t sender, uint8_t rank,
   neighbors[idx].packetsReceived++;
   neighbors[idx].linkScore = calculateLinkScore(rssi, snr, rank);
 
-  // If we are searching for parents or in orphan state, evaluate immediately
+  // If we are searching, orphan, or connected without a backup parent, update routes
   if (state == ROUTING_SEARCHING || state == ROUTING_ORPHAN) {
+    selectBestParents();
+  } else if (state == ROUTING_CONNECTED && backupParent == 0 && sender != primaryParent) {
+    // Populate backup parent dynamically without disturbing a healthy primary link
+    int bIdx = findNeighborIndex(sender);
+    if (bIdx >= 0 && neighbors[bIdx].rank < myRank && !wouldCreateCycle(sender)) {
+      backupParent = sender;
+      poleStorage.saveRouting(primaryParent, backupParent, myRank);
+    }
+  } else if (state == ROUTING_FAILOVER) {
     selectBestParents();
   }
 }
@@ -406,6 +462,7 @@ bool PoleMeshRouter::selectBestParents() {
 
 void PoleMeshRouter::triggerFailover() {
   uint32_t now = millis();
+  uint16_t failedPrimary = primaryParent;
   if (backupParent != 0 && backupParent != primaryParent && backupParent != myNodeId) {
     int bIdx = findNeighborIndex(backupParent);
     if (bIdx >= 0 &&
@@ -421,11 +478,20 @@ void PoleMeshRouter::triggerFailover() {
       myRank = (uint8_t)(neighbors[bIdx].rank + 1U);
       state = ROUTING_FAILOVER;
       lastParentPacketMs = now;
+      if (failedPrimary != 0 && (now - lastParentPacketMs) > MESH_PARENT_TIMEOUT_MS) {
+        removeNeighbor(failedPrimary);
+      }
       poleStorage.saveRouting(primaryParent, backupParent, myRank);
       return;
     }
   }
   declareOrphan();
+  if (failedPrimary != 0) {
+    int fIdx = findNeighborIndex(failedPrimary);
+    if (fIdx >= 0 && (uint32_t)(now - neighbors[fIdx].lastSeenMs) > MESH_PARENT_TIMEOUT_MS) {
+      removeNeighbor(failedPrimary);
+    }
+  }
 }
 
 void PoleMeshRouter::declareOrphan() {
@@ -436,9 +502,13 @@ void PoleMeshRouter::declareOrphan() {
 }
 
 bool PoleMeshRouter::isDuplicate(uint16_t src, uint16_t seq) {
+  uint32_t now = millis();
   for (uint8_t i = 0; i < MESH_DUP_CACHE_SIZE; i++) {
     if (dupCache[i].srcAddress == src && dupCache[i].seqNumber == seq) {
-      return true;
+      if ((uint32_t)(now - dupCache[i].timestampMs) <= 10000UL) {
+        return true;
+      }
+      dupCache[i].srcAddress = 0;
     }
   }
   return false;
@@ -456,7 +526,14 @@ bool PoleMeshRouter::sendUplinkPacket(uint8_t packetType,
                                       uint16_t payloadLen, uint8_t priority) {
   if (payloadLen > MSCB_MAX_PAYLOAD_SIZE)
     return false;
-  if (packetType != PKT_REGISTER_REQUEST && packetType != PKT_BEACON_ANNOUNCE) {
+  bool discoveryOrRecoveryUplink =
+      (packetType == PKT_REGISTER_REQUEST ||
+       packetType == PKT_BEACON_ANNOUNCE ||
+       packetType == PKT_ALERT_REVOKED_REAPPEAR ||
+       packetType == PKT_CMD_RESTORE_ACK ||
+       packetType == PKT_CMD_REVOKE_ACK ||
+       packetType == PKT_CMD_DETACH_ACK);
+  if (!discoveryOrRecoveryUplink) {
     if (!isGatewayReachable()) {
       return false;
     }
@@ -475,8 +552,11 @@ bool PoleMeshRouter::sendUplinkPacket(uint8_t packetType,
   frame.header.seqNumber = seqCounter++;
   frame.header.srcAddress = myNodeId;
   frame.header.dstAddress = MSCB_GATEWAY_NODE_ID;
+  bool validPriParent = (primaryParent != 0 && primaryParent != myNodeId &&
+                         primaryParent != MSCB_BROADCAST_NODE_ID &&
+                         primaryParent < MSCB_EPHEMERAL_JOIN_MIN);
   frame.header.nextHop =
-      (primaryParent != 0 && packetType != PKT_BEACON_ANNOUNCE) ? primaryParent : MSCB_BROADCAST_NODE_ID;
+      (validPriParent && packetType != PKT_BEACON_ANNOUNCE) ? primaryParent : MSCB_BROADCAST_NODE_ID;
   frame.header.previousHopAddress = myNodeId; // Authenticated immediate-hop identity (R3.2.2 P0)
   frame.header.payloadLen = payloadLen;
 
@@ -486,6 +566,75 @@ bool PoleMeshRouter::sendUplinkPacket(uint8_t packetType,
   frame.header.hopAuthToken = cmdSecurity.computeFrameHopAuthToken(frame);
 
   return poleRadio.sendPacket(frame);
+}
+
+static bool extractPacketMacAddress(const MeshWireFrame &frame, uint8_t outMac[6]) {
+  if (!outMac) return false;
+  switch (frame.header.type) {
+    case PKT_REGISTER_REQUEST:
+      if (frame.header.payloadLen >= sizeof(PktRegisterRequestPayload)) {
+        memcpy(outMac, ((const PktRegisterRequestPayload*)frame.payload)->macAddress, 6);
+        return mscbIsValidMac(outMac, false);
+      }
+      break;
+    case PKT_REGISTER_RESPONSE:
+      if (frame.header.payloadLen >= sizeof(PktRegisterResponsePayload)) {
+        memcpy(outMac, ((const PktRegisterResponsePayload*)frame.payload)->macAddress, 6);
+        return mscbIsValidMac(outMac, false);
+      }
+      break;
+    case PKT_CMD_REVOKE_POLE:
+      if (frame.header.payloadLen >= sizeof(PktRevokeCmdPayload)) {
+        memcpy(outMac, ((const PktRevokeCmdPayload*)frame.payload)->macAddress, 6);
+        return mscbIsValidMac(outMac, false);
+      }
+      break;
+    case PKT_CMD_REVOKE_ACK:
+      if (frame.header.payloadLen >= sizeof(PktRevokeAckPayload)) {
+        memcpy(outMac, ((const PktRevokeAckPayload*)frame.payload)->macAddress, 6);
+        return mscbIsValidMac(outMac, false);
+      }
+      break;
+    case PKT_CMD_DETACH_POLE:
+      if (frame.header.payloadLen >= sizeof(PktDetachCmdPayload)) {
+        memcpy(outMac, ((const PktDetachCmdPayload*)frame.payload)->macAddress, 6);
+        return mscbIsValidMac(outMac, false);
+      }
+      break;
+    case PKT_CMD_DETACH_ACK:
+      if (frame.header.payloadLen >= sizeof(PktDetachAckPayload)) {
+        memcpy(outMac, ((const PktDetachAckPayload*)frame.payload)->macAddress, 6);
+        return mscbIsValidMac(outMac, false);
+      }
+      break;
+    case PKT_ALERT_REVOKED_REAPPEAR:
+      if (frame.header.payloadLen >= sizeof(PktRevokedReappearPayload)) {
+        memcpy(outMac, ((const PktRevokedReappearPayload*)frame.payload)->macAddress, 6);
+        return mscbIsValidMac(outMac, false);
+      }
+      break;
+    case PKT_CMD_RESTORE_CHALLENGE:
+      if (frame.header.payloadLen >= sizeof(PktRestoreChallengePayload)) {
+        memcpy(outMac, ((const PktRestoreChallengePayload*)frame.payload)->macAddress, 6);
+        return mscbIsValidMac(outMac, false);
+      }
+      break;
+    case PKT_CMD_RESTORE_ACK:
+      if (frame.header.payloadLen >= sizeof(PktRestoreAckPayload)) {
+        memcpy(outMac, ((const PktRestoreAckPayload*)frame.payload)->macAddress, 6);
+        return mscbIsValidMac(outMac, false);
+      }
+      break;
+    case PKT_CMD_RESTORE_COMPLETE:
+      if (frame.header.payloadLen >= sizeof(PktRestoreCompletePayload)) {
+        memcpy(outMac, ((const PktRestoreCompletePayload*)frame.payload)->macAddress, 6);
+        return mscbIsValidMac(outMac, false);
+      }
+      break;
+    default:
+      break;
+  }
+  return false;
 }
 
 bool PoleMeshRouter::handleReceivedWireFrame(const MeshWireFrame &frame,
@@ -530,19 +679,30 @@ bool PoleMeshRouter::handleReceivedWireFrame(const MeshWireFrame &frame,
     return false;
   }
 
-  // Special multi-hop handling for PKT_REGISTER_RESPONSE:
-  // Accept ONLY if payload MAC matches our MAC (do not consume broadcast PKT_REGISTER_RESPONSE for another pole!)
+  uint8_t payloadMac[6];
+  bool hasPayloadMac = extractPacketMacAddress(frame, payloadMac);
+  bool macMatchesSelf = hasPayloadMac && poleRegClient.getMacAddress() &&
+                        (memcmp(payloadMac, poleRegClient.getMacAddress(), 6) == 0);
+
+  // Special multi-hop handling for MAC-targeted control packets:
+  // Accept ONLY if payload MAC matches our MAC (or dstAddress matches our ID).
   bool isForMe = false;
-  if (frame.header.type == PKT_REGISTER_RESPONSE) {
-    if (frame.header.payloadLen < sizeof(PktRegisterResponsePayload)) {
+  if (frame.header.type == PKT_REGISTER_RESPONSE ||
+      frame.header.type == PKT_CMD_RESTORE_CHALLENGE ||
+      frame.header.type == PKT_CMD_RESTORE_COMPLETE) {
+    if ((frame.header.type == PKT_REGISTER_RESPONSE && frame.header.payloadLen < sizeof(PktRegisterResponsePayload)) ||
+        (frame.header.type == PKT_CMD_RESTORE_CHALLENGE && frame.header.payloadLen < sizeof(PktRestoreChallengePayload)) ||
+        (frame.header.type == PKT_CMD_RESTORE_COMPLETE && frame.header.payloadLen < sizeof(PktRestoreCompletePayload))) {
       packetsDropped++;
       packetsDroppedMalformed++;
       return false;
     }
-    const PktRegisterResponsePayload* regResp = (const PktRegisterResponsePayload*)frame.payload;
-    if (poleRegClient.getMacAddress() && memcmp(regResp->macAddress, poleRegClient.getMacAddress(), 6) == 0) {
+    if (macMatchesSelf) {
       isForMe = true;
     }
+  } else if (frame.header.type == PKT_CMD_REVOKE_POLE || frame.header.type == PKT_CMD_DETACH_POLE) {
+    isForMe = macMatchesSelf || (frame.header.dstAddress == myNodeId) ||
+              (frame.header.dstAddress == MSCB_BROADCAST_NODE_ID);
   } else {
     isForMe = (frame.header.dstAddress == myNodeId) ||
               (frame.header.dstAddress == MSCB_BROADCAST_NODE_ID);
@@ -599,7 +759,11 @@ bool PoleMeshRouter::handleReceivedWireFrame(const MeshWireFrame &frame,
   // Reject frames not intended for this node before polluting duplicate cache
   bool controlledBcastRelay = (frame.header.nextHop == MSCB_BROADCAST_NODE_ID) &&
                               (frame.header.type == PKT_REGISTER_REQUEST ||
-                               frame.header.type == PKT_REGISTER_RESPONSE);
+                               frame.header.type == PKT_REGISTER_RESPONSE ||
+                               frame.header.type == PKT_ALERT_REVOKED_REAPPEAR ||
+                               frame.header.type == PKT_CMD_RESTORE_CHALLENGE ||
+                               frame.header.type == PKT_CMD_RESTORE_ACK ||
+                               frame.header.type == PKT_CMD_RESTORE_COMPLETE);
   if (!isForMe && frame.header.nextHop != myNodeId && !controlledBcastRelay) {
     packetsDropped++;
     packetsDroppedRouting++;
@@ -622,31 +786,31 @@ bool PoleMeshRouter::handleReceivedWireFrame(const MeshWireFrame &frame,
     }
   }
 
-  // Child Packet Tracking & Reverse Route Recording (R3.2.2 P0):
+  // Child Packet Tracking & Reverse Route Recording (R3.2.2 P0 + R3.3.1 Recovery Reverse Routes):
   uint16_t prevHop = frame.header.previousHopAddress;
-  bool isDirectUnicastFromChild = (frame.header.dstAddress == MSCB_GATEWAY_NODE_ID) &&
-                                  (frame.header.nextHop == myNodeId);
-  if (isDirectUnicastFromChild) {
-    if (frame.header.type == PKT_REGISTER_REQUEST &&
-        frame.header.payloadLen >= sizeof(PktRegisterRequestPayload)) {
-      const PktRegisterRequestPayload* regReq = (const PktRegisterRequestPayload*)frame.payload;
-      if (mscbIsValidMac(regReq->macAddress, false) && prevHop != 0 && prevHop != myNodeId) {
-        recordReverseRoute(frame.header.srcAddress, prevHop, regReq->macAddress);
-      }
-    } else if (frame.header.srcAddress < MSCB_EPHEMERAL_JOIN_MIN) {
+  bool isUplinkForUsOrBcastDiscovery =
+      (frame.header.dstAddress == MSCB_GATEWAY_NODE_ID) &&
+      (frame.header.nextHop == myNodeId ||
+       (frame.header.nextHop == MSCB_BROADCAST_NODE_ID && frame.header.hopCount == 0 && isGatewayReachable()));
+  if (isUplinkForUsOrBcastDiscovery) {
+    if (hasPayloadMac && prevHop != 0 && prevHop != myNodeId) {
+      recordReverseRoute(frame.header.srcAddress, prevHop, payloadMac);
+    } else if (frame.header.srcAddress < MSCB_EPHEMERAL_JOIN_MIN && prevHop != 0 && prevHop != myNodeId) {
       recordReverseRoute(frame.header.srcAddress, prevHop, nullptr);
     }
 
-    if (frame.header.srcAddress == prevHop) {
-      if (frame.header.srcAddress < MSCB_EPHEMERAL_JOIN_MIN) {
-        onChildPacketReceived(frame.header.srcAddress, frame.header.seqNumber, rssi, snr,
-                              frame.header.type, prevHop, authOk, false);
-      }
-    } else {
-      // Multi-hop relayed grandchild packet: never register grandchild as a direct child!
-      recordKnownDescendant(frame.header.srcAddress, prevHop);
-      if (prevHop < MSCB_EPHEMERAL_JOIN_MIN) {
-        touchDirectChildFromRelay(prevHop, rssi, snr);
+    if (frame.header.nextHop == myNodeId) {
+      if (frame.header.srcAddress == prevHop) {
+        if (frame.header.srcAddress < MSCB_EPHEMERAL_JOIN_MIN) {
+          onChildPacketReceived(frame.header.srcAddress, frame.header.seqNumber, rssi, snr,
+                                frame.header.type, prevHop, authOk, false);
+        }
+      } else {
+        // Multi-hop relayed grandchild packet: never register grandchild as a direct child!
+        recordKnownDescendant(frame.header.srcAddress, prevHop);
+        if (prevHop < MSCB_EPHEMERAL_JOIN_MIN) {
+          touchDirectChildFromRelay(prevHop, rssi, snr);
+        }
       }
     }
   }
@@ -654,6 +818,7 @@ bool PoleMeshRouter::handleReceivedWireFrame(const MeshWireFrame &frame,
   // Process Beacons
   if (frame.header.type == PKT_BEACON_ANNOUNCE) {
     if (frame.header.payloadLen >= sizeof(PktBeaconAnnouncePayload)) {
+      lastBeaconRxMs = millis();
       PktBeaconAnnouncePayload beacon;
       memcpy(&beacon, frame.payload, sizeof(PktBeaconAnnouncePayload));
       updateNeighborsFromBeacon(beacon.senderId, beacon.rank,
@@ -663,8 +828,15 @@ bool PoleMeshRouter::handleReceivedWireFrame(const MeshWireFrame &frame,
   }
 
   if (isForMe) {
-    // Deliver to local node services (registration, feeder command, etc.)
+    // Deliver to local node services (registration, feeder command, restore, etc.)
     return true;
+  }
+
+  // Prevent unregistered/revoked nodes from relaying mesh traffic for others
+  if (controlledBcastRelay && (!isGatewayReachable() || poleStorage.isRevokedLocked())) {
+    packetsDropped++;
+    packetsDroppedRouting++;
+    return false;
   }
 
   // Multi-hop Forwarding (strict hop + route + impossible-transition checks)
@@ -688,9 +860,10 @@ bool PoleMeshRouter::handleReceivedWireFrame(const MeshWireFrame &frame,
       return false;
     }
     outActionFrame.header.nextHop = primaryParent;
-  } else if (frame.header.type == PKT_REGISTER_RESPONSE) {
-    const PktRegisterResponsePayload* regResp = (const PktRegisterResponsePayload*)frame.payload;
-    uint16_t revHop = lookupReverseHopByMac(regResp->macAddress);
+  } else if (frame.header.type == PKT_REGISTER_RESPONSE ||
+             frame.header.type == PKT_CMD_RESTORE_CHALLENGE ||
+             frame.header.type == PKT_CMD_RESTORE_COMPLETE) {
+    uint16_t revHop = hasPayloadMac ? lookupReverseHopByMac(payloadMac) : 0;
     if (revHop == 0 && frame.header.dstAddress != MSCB_BROADCAST_NODE_ID) {
       revHop = lookupDescendantNextHop(frame.header.dstAddress);
       if (revHop == 0) {
@@ -699,7 +872,7 @@ bool PoleMeshRouter::handleReceivedWireFrame(const MeshWireFrame &frame,
     }
     if (revHop != 0 && revHop != myNodeId && revHop != prevHop && revHop != primaryParent) {
       outActionFrame.header.nextHop = revHop;
-    } else if (frame.header.nextHop == myNodeId) {
+    } else if (frame.header.nextHop == myNodeId || frame.header.nextHop == MSCB_BROADCAST_NODE_ID) {
       outActionFrame.header.nextHop = MSCB_BROADCAST_NODE_ID;
     } else {
       packetsDropped++;
@@ -707,13 +880,16 @@ bool PoleMeshRouter::handleReceivedWireFrame(const MeshWireFrame &frame,
       return false;
     }
   } else {
-    // Downlink: strictly route only towards known direct child, descendant, or reverse breadcrumb
+    // Downlink: route towards known direct child, descendant, MAC reverse route, or node reverse breadcrumb
     if (frame.header.nextHop != myNodeId) {
       packetsDropped++;
       packetsDroppedRouting++;
       return false;
     }
     uint16_t revHop = lookupDescendantNextHop(frame.header.dstAddress);
+    if (revHop == 0 && hasPayloadMac) {
+      revHop = lookupReverseHopByMac(payloadMac);
+    }
     if (revHop == 0) {
       revHop = lookupReverseHopByNode(frame.header.dstAddress);
     }
@@ -988,8 +1164,13 @@ void PoleMeshRouter::service() {
   checkChildTimeouts(now);
   flushPendingChildEvents();
 
-  // 3. Periodic Beacon Broadcast (every 30s) if connected
-  if (state == ROUTING_CONNECTED &&
+  // 3. Periodic Beacon Broadcast (every 30s) ONLY when registered (not unassigned/revoked!)
+  bool eligibleToBeacon = !poleStorage.isRevokedLocked() &&
+                          mscbIsValidAssignedPoleId(myNodeId) &&
+                          (state == ROUTING_CONNECTED) &&
+                          (primaryParent != 0) &&
+                          (myRank >= 1 && myRank <= MESH_MAX_HOPS);
+  if (eligibleToBeacon &&
       (now - lastBeaconMs >= MSCB_BEACON_INTERVAL_MS)) {
     lastBeaconMs = now;
 

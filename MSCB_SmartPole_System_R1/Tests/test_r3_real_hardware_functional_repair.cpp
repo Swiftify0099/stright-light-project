@@ -601,6 +601,8 @@ int main() {
   std::cout << "\n--- SECTION M: R3.1 TELEGRAM REGISTRATION WIZARD & CONTROLS ---" << std::endl;
 
   gwTelegram.begin();
+  int64_t suiteAdmin = 5505296197LL;
+  gwTelegram.setTestAllowlistOverride(&suiteAdmin, 1);
   const int64_t adminChatId = 5505296197LL;
   uint8_t wizMac[6] = {0xAA, 0xBB, 0xCC, 0xDD, 0xEE, 0x01};
   PktRegisterRequestPayload wizReq;
@@ -1535,7 +1537,9 @@ int main() {
   TEST_ASSERT(strstr(TELEGRAM_CA_ROOT_CERT, "BEGIN CERTIFICATE") != nullptr,
               "AE.2 Valid PEM certificate structure verified");
 
-  // Verify allowlist check
+  // Verify allowlist check (using test allowlist override so public GwConfig.h stays secret-free)
+  int64_t aeAdmins[] = {5505296197LL};
+  gwTelegram.setTestAllowlistOverride(aeAdmins, 1);
   TEST_ASSERT(gwTelegram.isAuthorizedAdmin(5505296197LL), "AE.3 Primary admin 5505296197 authorized");
   TEST_ASSERT(!gwTelegram.isAuthorizedAdmin(123456789LL), "AE.4 Dummy admin 123456789 rejected in production config");
   TEST_ASSERT(!gwTelegram.isAuthorizedAdmin(987654321LL), "AE.5 Unknown user ID 987654321 strictly rejected");

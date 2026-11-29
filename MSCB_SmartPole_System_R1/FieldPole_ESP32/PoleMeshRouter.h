@@ -182,7 +182,8 @@ public:
   // Runtime Identity & Reinitialization without Reboot (R3.2.2 P0)
   bool setNodeIdentity(uint16_t newId, uint16_t newParent = 0,
                        uint8_t newRank = 0);
-  void resetToUnassignedIdentity(const uint8_t mac[6] = nullptr);
+  void resetToUnassignedIdentity(const uint8_t mac[6] = nullptr,
+                                 bool preserveRecoveryRoute = false);
 
   // Status & Metrics
   NodeRoutingState getState() const { return state; }
@@ -192,6 +193,10 @@ public:
   uint8_t getMyRank() const { return myRank; }
   uint8_t getNeighborCount() const { return neighborCount; }
   const MeshNeighbor *getNeighbor(uint8_t idx) const;
+  uint32_t getLastBeaconAgeMs() const {
+    return (lastBeaconRxMs == 0) ? 0xFFFFFFFFUL : (millis() - lastBeaconRxMs);
+  }
+  bool hasReceivedBeacon() const { return lastBeaconRxMs != 0; }
 
   uint32_t getPacketsForwarded() const { return packetsForwarded; }
   uint32_t getPacketsDropped() const { return packetsDropped; }
@@ -226,6 +231,7 @@ private:
 
   uint32_t lastParentPacketMs;
   uint32_t lastBeaconMs;
+  uint32_t lastBeaconRxMs;
   uint32_t packetsForwarded;
   uint32_t packetsDropped;
   uint32_t packetsDroppedSelfLoop;

@@ -113,29 +113,22 @@ sequenceDiagram
 5. **Telegram Queue Pagination**:
    - The Telegram interface displays pending devices in paginated pages with one-click `[✅ Approve]` and `[❌ Reject]` controls.
 
-### 3.3 Revoked Pole Reappearance Detection & Re-Authorization
-1. **Field Pole Persistent Revocation**:
+### 3.3 Revoked Pole Reappearance Detection & Re-Authorization (R3.3.1 Update)
+1. **Temporary Remove vs Permanent Revoke (`DEL_PROMPT`)**:
+   - **Temporary Remove (`REM_CONFIRM`)**: Detaches an active pole cleanly (`PKT_CMD_DETACH_POLE` / signed `PKT_CMD_DETACH_ACK`), preserves history in NVS (`mscb_detached`), migrates dependent child routes, and keeps its MAC **NOT** blacklisted so re-enrolment works immediately.
+   - **Permanent Revoke (`DEL_CONFIRM`)**: Appends the MAC to the NVS blacklist (`mscb_reg`), dispatches `PKT_CMD_REVOKE_POLE`, waits for signed `PKT_CMD_REVOKE_ACK` (`DELIVERY_CONFIRMED`) or marks `UNREACHABLE` on retry timeout.
+2. **Field Pole Persistent Revocation (`REG_CLIENT_REVOKED_LOCKED`)**:
    - The Field Pole stores `reg_st = REG_CLIENT_REVOKED_LOCKED` in NVS.
-   - Upon reboot, it detects its revoked state, forces all relays to safe OFF (`HIGH`), and suppresses normal heartbeat transmission.
-   - It transmits a dedicated `PKT_ALERT_REVOKED_REAPPEAR` packet to the Gateway.
-2. **Gateway Security Alert**:
-   - When the Gateway detects an unknown or revoked pole attempting a heartbeat or join request, it:
-     - Rejects the packet with `HB_ACK_REVOKED_LOCKED` or `REG_RESP_REJECTED_REVOKED`.
-     - Sets a high-priority security alert in `GwNodeRegistry`.
-     - Broadcasts an immediate Telegram alert:
-       ```
-       🚨 SECURITY ALERT: REVOKED DEVICE REAPPEARED
-       MAC: AA:BB:CC:11:22:01
-       Previous ID: POLE-0002
-       Status: PERMANENTLY REVOKED (Relays locked OFF)
-       To re-authorize: /restore_AABBCC112201
-       ```
-   - The node is **never** automatically admitted into the active or pending queues.
-3. **Explicit Administrative Re-Authorization**:
-   - Admin sends `/restore_<MAC>` (e.g. `/restore_AABBCC112201`).
-   - Bot displays warning and requests confirmation: `/confirm_restore_<MAC>`.
-   - Gateway calls `unrevokePole()`, removes the MAC from NVS, and commits the updated registry.
-   - The hardware is now eligible to register anew and will enter the standard `PENDING_APPROVAL` queue on its next broadcast.
+   - Upon reboot, it detects its revoked state, forces all 6 relay outputs (`GPIO 26,25,27,16,17,32`) safely OFF (`HIGH`), and suppresses normal heartbeat and `JOIN_REQ` broadcasts.
+   - It transmits a signed `PKT_ALERT_REVOKED_REAPPEAR` packet (direct or multi-hop).
+3. **Gateway Security Alert**:
+   - When the Gateway detects a revoked MAC attempting a join, heartbeat, or reappear frame, it rejects normal access (`REG_RESP_REJECTED_REVOKED`), keeps the blacklist intact, and alerts the Telegram admin (`/revoked`).
+4. **Explicit Administrative Authenticated Restore (`RST:SEL` / `RST:CONF`)**:
+   - Admin uses `/revoked` or `/restore_<MAC>` -> confirmation prompt showing former Pole ID, MAC, revocation reason, and delivery status.
+   - Admin picks Identity Policy: **Reuse Former ID (if free)** or **Allocate New ID** -> Gateway enters `REAUTHORIZATION_PENDING` and issues a one-time cryptographic `PKT_CMD_RESTORE_CHALLENGE` (bound to MAC, session token, key epoch, nonce, and expiry epoch).
+   - Field Pole verifies the challenge (plus optional GPIO39 physical window if `MSCB_ENFORCE_PHYSICAL_REAUTH_PIN` is defined), responds with signed `PKT_CMD_RESTORE_ACK`, receives signed `PKT_CMD_RESTORE_COMPLETE`, clears its local revoked lock + NVS replay guard while keeping relays OFF, and starts fresh authenticated registration (`PENDING_APPROVAL` -> Approval -> First Heartbeat -> `ACTIVE`).
+5. **16-State Field Pole Client Machine**:
+   - Complete R3.3.1 states: `UNREGISTERED`, `RADIO_INITIALIZING`, `RADIO_UNAVAILABLE`, `DISCOVERING_PARENT`, `READY_TO_REGISTER`, `REQUEST_TRANSMITTED`, `WAITING_FOR_GATEWAY`, `PENDING_APPROVAL`, `APPROVAL_RECEIVED`, `WAITING_FOR_HANDSHAKE` (Gateway shows `APPROVED_WAITING_ACK` until first verified `PKT_HEARTBEAT_PING`), `REGISTERED` (`ACTIVE`), `REGISTRATION_ERROR`, `REJECTED`, `REVOKED_LOCKED`, `REAUTHORIZE_PENDING`, `REAUTHENTICATING`.
 
 ### 3.4 Telegram Bot Revocation Commands Summary
 | Command | Parameter | Permission | Function |

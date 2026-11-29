@@ -106,6 +106,8 @@ int main() {
   gwMesh.begin();
   gwHeartbeat.begin();
   gwTelegram.begin();
+  int64_t testSuiteAdmins[] = {5505296197LL};
+  gwTelegram.setTestAllowlistOverride(testSuiteAdmins, 1);
   gwWifi.setConnected(true);
 
   // -------------------------------------------------------------------------
@@ -624,8 +626,7 @@ int main() {
       "AL.2 Telegram bot restores online cleanly without notification storm");
 
   // AL.3 Admin Command Dispatch continues functioning
-  int64_t adminAllowlist[] = MSCB_TELEGRAM_ADMIN_ALLOWLIST;
-  int64_t adminChatId = adminAllowlist[0];
+  int64_t adminChatId = 5505296197LL;
   gwTelegram.handleCommand(adminChatId, "/status");
   TEST_ASSERT(strstr(gwTelegram.getLastSentMessageText(),
                      "MSCB GATEWAY STATUS") != nullptr,

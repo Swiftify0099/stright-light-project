@@ -53,7 +53,14 @@ public:
   void saveRegistration(uint16_t poleId, const char* name, uint16_t primaryParent,
                         uint32_t sessTok = 0, bool handshakePending = false);
   bool confirmHandshakeRegistered();
-  void clearRegistration();
+  void clearRegistration(bool preserveRecoveryRoute = false);
+  void clearRevokedLock();
+  uint16_t getLastRevokedPoleId() const { return lastRevokedPoleId; }
+  void setLastRevokedPoleId(uint16_t poleId);
+  uint32_t nextReqNonceBase();
+  bool isRestoreChallengeConsumed(uint32_t sessTok, uint32_t nonce) const;
+  bool markRestoreChallengeConsumed(uint32_t sessTok, uint32_t nonce);
+  const char* getRevocationReason() const { return revocationReason; }
 
   // Routing State
   uint16_t getPrimaryParent() const { return primaryParent; }
@@ -83,6 +90,7 @@ private:
   bool               isRevoked;
   NodeRegClientState regState;
   uint16_t           assignedPoleId;
+  uint16_t           lastRevokedPoleId;
   uint32_t           sessionToken;
   char               stringId[16];
   uint16_t           primaryParent;
@@ -90,6 +98,14 @@ private:
   uint8_t            networkRank;
   uint16_t           heartbeatIntervalSec;
   char               revocationReason[32];
+
+  static const uint8_t POLE_CONSUMED_RESTORE_CAP = 8;
+  struct ConsumedRestoreEntry {
+    uint32_t sessionToken;
+    uint32_t nonce;
+  };
+  ConsumedRestoreEntry consumedRestores[POLE_CONSUMED_RESTORE_CAP];
+  uint8_t              consumedRestoreIdx;
 
   uint32_t switchCounts[6];
 

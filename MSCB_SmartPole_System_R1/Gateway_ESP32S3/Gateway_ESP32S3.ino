@@ -85,8 +85,8 @@ void printGatewayDiagnosticBanner() {
   Serial.println(F("SAFETY INTERLOCK STATUS:"));
   Serial.println(F("  [ENFORCED] All electrical switching outputs are LOCKED INACTIVE."));
   Serial.println(F("  [ENFORCED] High-voltage relay drivers: NONE on Gateway."));
-  Serial.println(F("  [ACTIVE]   LoRa SX1278 RF link: 433.920 MHz (+8 dBm conducted, WPC compliant)."));
-  Serial.println(F("  [ACTIVE]   Wi-Fi / Telegram stack: Online & Auto-Polling."));
+  Serial.println(F("  [CONFIG]   LoRa SX1278 RF link: 433.920 MHz, BW 125kHz, SF10, CR4/5 (+8 dBm, Sync 0x12)."));
+  Serial.println(F("  [CONFIG]   Wi-Fi / Telegram stack: Configured (connection status checked after init)."));
   Serial.println(F("========================================================\n"));
 }
 
@@ -122,26 +122,51 @@ void setup() {
   // Initialize Firmware Lifecycle & OTA Manager
   gwFwMgr.init(10);
 
-  // Security & Key Provisioning Audit
-#if defined(MSCB_PROVISIONED_AES_KEY)
-  const uint8_t provKey[MSCB_KEY_LEN_BYTES] = MSCB_PROVISIONED_AES_KEY;
-  cmdSecurity.provisionKey(provKey, sizeof(provKey), MSCB_PROVISIONED_KEY_EPOCH);
-#endif
-  if (!cmdSecurity.isKeyProvisioned()) {
-    Serial.println(F("[SECURITY] ⚠️ No secure key provisioned. Operating in Fail-Closed mode."));
+  // Security & Key Provisioning Audit (Fail-Closed on missing, invalid-length, or example key!)
+  const char* authStatusStr = "FAIL_CLOSED_MISSING_KEY";
+#if defined(MSCB_PROVISIONED_AES_KEY) && defined(MSCB_PROVISIONED_KEY_EPOCH)
+  static const uint8_t provKey[] = MSCB_PROVISIONED_AES_KEY;
+  static_assert(sizeof(provKey) == MSCB_KEY_LEN_BYTES, "MSCB_PROVISIONED_AES_KEY must be exactly 32 bytes");
+  if (cmdSecurity.provisionKey(provKey, sizeof(provKey), MSCB_PROVISIONED_KEY_EPOCH)) {
+  #if !defined(MSCB_ALLOW_EXAMPLE_KEY_TEST)
+    if (cmdSecurity.isUsingExampleKey()) {
+      cmdSecurity.revokeKey();
+      authStatusStr = "FAIL_CLOSED_EXAMPLE_KEY_REJECTED";
+    } else {
+      authStatusStr = "OK_PROVISIONED";
+    }
+  #else
+    authStatusStr = "OK_TEST_KEY";
+  #endif
+  } else {
+    authStatusStr = "FAIL_CLOSED_INVALID_KEY";
   }
+#elif !__has_include("GwSecrets.h")
+  authStatusStr = "FAIL_CLOSED_NO_GWSECRETS_H";
+#endif
+  char keyFp[40];
+  cmdSecurity.getKeyFingerprint(keyFp, sizeof(keyFp));
+  Serial.printf("[SECURITY] KEY_PROVISIONED=%s KEY_EPOCH=%lu KEY_FINGERPRINT=%s AUTH_STATUS=%s\n",
+                cmdSecurity.isKeyProvisioned() ? "YES" : "NO",
+                (unsigned long)cmdSecurity.getActiveKeyEpoch(),
+                keyFp,
+                authStatusStr);
 
   // Initialize Persistent Node Registry
   gwRegistry.begin();
-  Serial.printf("[REGISTRY] Loaded %u active poles, %u revoked poles from storage.\n",
-                gwRegistry.getActiveCount(), gwRegistry.getRevokedCount());
+  Serial.printf("[REGISTRY] Loaded %u active poles, %u pending, %u revoked poles from storage.\n",
+                gwRegistry.getActiveCount(), gwRegistry.getPendingCount(), gwRegistry.getRevokedCount());
 
   // Initialize LoRa SX1278 RF Subsystem
   bool radioOk = gwRadio.begin();
-  if (radioOk) {
-    Serial.println(F("[LORA] ✅ SX1278 RA-02 initialized @ 433.920 MHz (+8 dBm conducted, WPC compliant)."));
-  } else {
-    Serial.println(F("[LORA] ❌ SX1278 transceiver not detected on FSPI bus!"));
+  Serial.printf("[LORA] GATEWAY_LORA_DETECTED=%s GATEWAY_LORA_RX_READY=%s GATEWAY_LORA_TX_READY=%s RegVer=0x%02X Status=%s\n",
+                radioOk ? "YES" : "NO",
+                gwRadio.isRxReady() ? "YES" : "NO",
+                gwRadio.isTxReady() ? "YES" : "NO",
+                gwRadio.getVersionRegister(),
+                radioOk ? "ONLINE_433_92MHZ" : "RADIO_FAULT");
+  if (!radioOk) {
+    Serial.println(F("[LORA] 🚨 RADIO_FAULT: SX1278 transceiver not detected on FSPI bus! LoRa mesh offline."));
   }
 
   // Initialize Mesh Coordinator
@@ -163,8 +188,8 @@ void setup() {
   gwSchedule.begin();
 
   // Network Interface Readiness Check
-  if (strcmp(MSCB_WIFI_SSID, "CONFIGURE_YOUR_SSID_IN_PRIVATE_CONFIG") == 0) {
-    Serial.println(F("[WIFI] ⚠️ Production credentials unconfigured. Network stack in SAFE_STANDBY."));
+  if (strlen(MSCB_WIFI_SSID) == 0 || strcmp(MSCB_WIFI_SSID, "YOUR_WIFI_SSID") == 0) {
+    Serial.println(F("[WIFI] ⚠️ Production credentials unconfigured in local GwSecrets.h. Network stack in SAFE_STANDBY."));
   }
 
   s_bootTimeMs = millis();
@@ -219,15 +244,40 @@ void loop() {
     // Toggle Status LED
     digitalWrite(GW_STATUS_LED_PIN, !digitalRead(GW_STATUS_LED_PIN));
 
-    // Diagnostic heartbeat log every 10 seconds
+    // Diagnostic heartbeat & Phase 10 telemetry log every 10 seconds
     static uint8_t s_logDivider = 0;
     if (++s_logDivider >= 10) {
       s_logDivider = 0;
-      Serial.printf("[GW_HEARTBEAT] Uptime: %lu s | Heap: %u B | PSRAM Free: %u B | WiFi: %s | Active Poles: %u/50\n", 
+      Serial.printf("[GW_DIAG] Uptime=%lus Heap=%uB PSRAM=%uB | WIFI_CONNECTED=%s (%s) | GATEWAY_LORA_DETECTED=%s RX_READY=%s TX_READY=%s RegVer=0x%02X Status=%s\n",
                     (currentMs - s_bootTimeMs) / 1000UL, ESP.getFreeHeap(),
                     psramFound() ? ESP.getFreePsram() : 0,
+                    gwWifi.isConnected() ? "YES" : "NO",
                     wifiStateToString(gwWifi.getState()),
-                    gwRegistry.getActiveCount());
+                    gwRadio.isDetected() ? "YES" : "NO",
+                    gwRadio.isRxReady() ? "YES" : "NO",
+                    gwRadio.isTxReady() ? "YES" : "NO",
+                    gwRadio.getVersionRegister(),
+                    gwRadio.isDetected() ? "LORA_OK" : "RADIO_FAULT");
+      Serial.printf("[GW_DIAG] LoRa RX=%lu TX=%lu CRC_Err=%lu LastRSSI=%d LastSNR=%d | ValidPkt=%lu InvalidPkt=%lu HmacFail=%lu Dup=%lu RegRetry=%lu HbTimeout=%lu\n",
+                    (unsigned long)gwRadio.getPacketsRx(),
+                    (unsigned long)gwRadio.getPacketsTx(),
+                    (unsigned long)gwRadio.getCrcErrors(),
+                    gwRadio.getLastRssi(),
+                    gwRadio.getLastSnr(),
+                    (unsigned long)gwMesh.getValidPacketsCount(),
+                    (unsigned long)gwMesh.getInvalidPacketsCount(),
+                    (unsigned long)gwMesh.getHmacFailureCount(),
+                    (unsigned long)gwMesh.getDuplicatesSuppressed(),
+                    (unsigned long)gwMesh.getRegResponseRetryCount(),
+                    (unsigned long)gwMesh.getHandshakeTimeoutCount());
+      Serial.printf("[GW_DIAG] KEY_PROVISIONED=%s KEY_EPOCH=%lu | Active=%u/50 Pending=%u Revoked=%u PendingRestore=%u Detached=%u\n",
+                    cmdSecurity.isKeyProvisioned() ? "YES" : "NO",
+                    (unsigned long)cmdSecurity.getActiveKeyEpoch(),
+                    gwRegistry.getActiveCount(),
+                    gwRegistry.getPendingCount(),
+                    gwRegistry.getRevokedCount(),
+                    gwRegistry.getPendingRestoreCount(),
+                    gwRegistry.getDetachedCount());
     }
   }
 

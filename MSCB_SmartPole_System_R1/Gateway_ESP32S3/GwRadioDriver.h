@@ -43,8 +43,12 @@ public:
   GwRadioDriver();
 
   bool begin();
+  bool reinitIfUnavailable(uint32_t minIntervalMs = 5000);
   void resetRadio();
   bool isDetected() const { return radioDetected; }
+  bool isRxReady() const { return radioDetected && rxReady; }
+  bool isTxReady() const { return radioDetected && txReady; }
+  uint8_t getVersionRegister() const { return lastVersionReg; }
 
   // Packet Transmission & Reception
   bool sendPacket(const MeshWireFrame &frame);
@@ -55,6 +59,8 @@ public:
   uint32_t getPacketsTx() const { return packetsTx; }
   uint32_t getPacketsRx() const { return packetsRx; }
   uint32_t getCrcErrors() const { return crcErrors; }
+  uint32_t getTxFailures() const { return txFailures; }
+  uint32_t getDio0FallbackHits() const { return dio0FallbackHits; }
   int16_t  getLastRssi() const { return lastRssi; }
   int8_t   getLastSnr() const { return lastSnr; }
 
@@ -67,11 +73,42 @@ public:
   void setModeRxContinuous();
   void setModeSleep();
 
+#if !defined(ARDUINO)
+  void setRadioDetected(bool d) {
+    radioDetected = d;
+    rxReady = d;
+    txReady = d;
+    lastVersionReg = d ? 0x12 : mockVersionReg;
+  }
+  void setForceTxFail(bool f) { forceTxFail = f; }
+  void setMockVersionReg(uint8_t v) {
+    mockVersionReg = v;
+    lastVersionReg = v;
+    if (v != 0x12) {
+      radioDetected = false;
+      rxReady = false;
+      txReady = false;
+    }
+  }
+#endif
+
 private:
   bool     radioDetected;
+  bool     rxReady;
+  bool     txReady;
+  bool     spiInitialized;
+  uint8_t  lastVersionReg;
+#if !defined(ARDUINO)
+  bool     forceTxFail;
+  uint8_t  mockVersionReg;
+#endif
   uint32_t packetsTx;
   uint32_t packetsRx;
   uint32_t crcErrors;
+  uint32_t txFailures;
+  uint32_t dio0FallbackHits;
+  uint32_t lastReinitAttemptMs;
+  uint32_t lastIrqPollMs;
   int16_t  lastRssi;
   int8_t   lastSnr;
 

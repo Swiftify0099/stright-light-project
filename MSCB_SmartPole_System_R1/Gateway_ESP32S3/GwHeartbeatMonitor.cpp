@@ -183,7 +183,7 @@ void GwHeartbeatMonitor::checkHealth(uint32_t nowEpoch) {
   uint8_t totalActive = gwRegistry.getActiveCount();
   for (uint8_t i = 0; i < totalActive; i++) {
     const RegisteredPole* pole = gwRegistry.getPoleByIndex(i);
-    if (!pole) continue;
+    if (!pole || pole->status == POLE_STATUS_REVOKED) continue;
 
     uint32_t resolvedLastSeen = pole->lastSeenTimestamp;
     // Rebase uptime-domain timestamps into NTP Unix epoch space once synced

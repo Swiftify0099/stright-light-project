@@ -105,15 +105,27 @@ public:
   void serviceRegistrationRetries();
   bool sendRevokeCommand(uint16_t poleId, const uint8_t mac[6],
                          uint32_t transactionId, const char *reason);
+  bool sendDetachCommand(uint16_t poleId, const uint8_t mac[6],
+                         const char *reason, uint16_t nextHopOverride = 0);
+  bool sendRestoreChallengeToMac(const uint8_t mac[6],
+                                 uint16_t dstAddr = MSCB_BROADCAST_NODE_ID,
+                                 uint16_t nextHop = 0);
+  bool pollRestoreCompletedNotice(uint8_t outMac[6], uint16_t &outFormerPoleId);
+  void serviceControlRetries();
 
   // Packet Processing
   bool processIncomingWireFrame(const MeshWireFrame &frame, int16_t rssi,
                                 int8_t snr);
 
-  // Statistics
+  // Statistics & Phase 10 Diagnostics
   uint32_t getPacketsForwarded() const { return packetsForwarded; }
   uint32_t getDuplicatesSuppressed() const { return duplicatesSuppressed; }
   uint32_t getHopExceededCount() const { return hopExceededCount; }
+  uint32_t getValidPacketsCount() const { return validPacketsCount; }
+  uint32_t getInvalidPacketsCount() const { return invalidPacketsCount; }
+  uint32_t getHmacFailureCount() const { return hmacFailureCount; }
+  uint32_t getRegResponseRetryCount() const { return regResponseRetryCount; }
+  uint32_t getHandshakeTimeoutCount() const { return handshakeTimeoutCount; }
 
   // Feeder ACK tracking (Non-blocking)
   bool isFeederAckPending() const { return feederAckPending; }
@@ -131,12 +143,25 @@ private:
   void broadcastBeacon();
   bool sendRegisterResponseFrame(const PktRegisterResponsePayload &resp,
                                  uint16_t nextHop, uint16_t dstAddress);
+  uint16_t resolveDownlinkFirstHop(uint16_t targetPoleId,
+                                   const RegisteredPole *targetPole) const;
+  void recordRecoveryRoute(const uint8_t mac[6], uint16_t srcNodeId, uint16_t returnHop);
+  bool lookupRecoveryRoute(const uint8_t mac[6], uint16_t &outDstNode, uint16_t &outReturnHop) const;
 
   uint16_t seqCounter;
   uint32_t lastBeaconMs;
+  bool     initialBeaconSent;
   uint32_t packetsForwarded;
   uint32_t duplicatesSuppressed;
   uint32_t hopExceededCount;
+  uint32_t validPacketsCount;
+  uint32_t invalidPacketsCount;
+  uint32_t hmacFailureCount;
+  uint32_t regResponseRetryCount;
+  uint32_t handshakeTimeoutCount;
+  bool     restoreNoticePending;
+  uint8_t  restoreNoticeMac[6];
+  uint16_t restoreNoticeFormerId;
 
   SeqCacheEntry dupCache[GW_DUP_CACHE_SIZE];
   uint8_t dupCacheIdx;
@@ -164,6 +189,30 @@ private:
     uint32_t lastAttemptMs;
   };
   PendingRejectionRetry pendingRejections[GW_MAX_PENDING_REJECTIONS];
+
+  static const uint8_t GW_MAX_RECOVERY_ROUTES = 12;
+  struct RecoveryRouteEntry {
+    bool inUse;
+    uint8_t mac[6];
+    uint16_t srcNodeId;
+    uint16_t returnHop;
+    uint32_t lastSeenMs;
+  };
+  RecoveryRouteEntry recoveryRoutes[GW_MAX_RECOVERY_ROUTES];
+
+  static const uint8_t GW_MAX_PENDING_CTRL = 8;
+  struct PendingControlRetry {
+    bool inUse;
+    uint8_t type; // PKT_CMD_REVOKE_POLE or PKT_CMD_DETACH_POLE
+    uint16_t poleId;
+    uint8_t mac[6];
+    uint16_t nextHop;
+    uint32_t txId;
+    char reason[32];
+    uint8_t attempts;
+    uint32_t lastAttemptMs;
+  };
+  PendingControlRetry pendingControls[GW_MAX_PENDING_CTRL];
 };
 
 extern GwMeshCoordinator gwMesh;

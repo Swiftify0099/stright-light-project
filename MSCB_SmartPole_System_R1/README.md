@@ -1,9 +1,10 @@
-# MSCB Smart Pole & Feeder Automation System (System_R1)
+# MSCB Smart Pole & Feeder Automation System (System_R1 / R3.3.1)
 
 **Architecture**: Modular ESP32-S3 Gateway + ESP32 Field Pole Mesh Automation  
 **Platform**: Arduino IDE 2.x / ESP32 Arduino Core 3.3.11  
-**Author**: Senior ESP32 Embedded Firmware Engineer & Arduino IDE Architect  
-**Release**: System_R1 (Prompt 06 Modular Architecture Baseline)  
+**Authoritative Sketches**: `Gateway_ESP32S3/Gateway_ESP32S3.ino` & `FieldPole_ESP32/FieldPole_ESP32.ino`  
+**Legacy Warning**: Parent folders `Sender/` and `Resivers/` are archived baselines only — do NOT mix or flash them for R3.3+.  
+**Release**: System_R1 / R3.3.1 (Pole Discovery, Registration, Removal, Restore & Re-Enrolment Repair)  
 
 ---
 
