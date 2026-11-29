@@ -161,6 +161,19 @@ struct PendingRegistration {
 
 #define GW_MAX_REVOKED_INCIDENTS 16
 
+enum FeederLifecycleStatus : uint8_t {
+  FEEDER_STATUS_ACTIVE      = 0,
+  FEEDER_STATUS_DEACTIVATED = 1,
+  FEEDER_STATUS_REMOVED     = 2
+};
+
+struct PoleFeederStateRecord {
+  uint8_t  mac[6];
+  uint16_t poleId;
+  uint8_t  status[MSCB_FEEDERS_PER_POLE]; // FeederLifecycleStatus per feeder 0..5
+  uint8_t  pendingSyncMask;               // Bit i = waiting for pole ACK on feeder i+1
+};
+
 struct RevokedIncidentTracker {
   uint8_t  mac[6];
   uint16_t poleId;
@@ -264,6 +277,23 @@ public:
   const char* getNextHandshakeConfirmAlertText(int &outPoleIndex);
   void markHandshakeConfirmNotified(int poleIndex);
 
+  // Per-Feeder Lifecycle & Activation Management (Active / Deactivated / Removed)
+  bool setFeederStatus(uint16_t poleId, uint8_t feederId, FeederLifecycleStatus status, bool pendingAck = true);
+  FeederLifecycleStatus getFeederStatus(uint16_t poleId, uint8_t feederId) const;
+  uint8_t getFeederDisabledMask(uint16_t poleId) const;
+  uint8_t getFeederRemovedMask(uint16_t poleId) const;
+  bool isFeederControllable(uint16_t poleId, uint8_t feederId) const;
+  void confirmFeederStatusAck(uint16_t poleId, uint8_t feederId, bool success);
+  void clearFeederStatesForPole(uint16_t poleId, const uint8_t mac[6] = nullptr);
+  static const char* feederStatusToString(FeederLifecycleStatus st) {
+    switch (st) {
+      case FEEDER_STATUS_ACTIVE:      return "ACTIVE";
+      case FEEDER_STATUS_DEACTIVATED: return "DEACTIVATED";
+      case FEEDER_STATUS_REMOVED:     return "REMOVED";
+      default:                        return "UNKNOWN";
+    }
+  }
+
   // Heartbeat & Telemetry update
   void updateNodeTelemetry(uint16_t poleId, uint16_t priParent, uint16_t bkpParent,
                            uint8_t rank, uint8_t feederMask, uint8_t auxMask, uint8_t mcbMask,
@@ -303,6 +333,16 @@ private:
   PendingRegistration pending[GW_MAX_PENDING_REGISTRATIONS];
   PermanentRevocationRecord revoked[MSCB_MAX_REVOCATION_RECORDS];
 
+  static const uint8_t GW_MAX_PENDING_REVOKE_ROUTES = 16;
+  struct PendingRevokeRoute {
+    bool           inUse;
+    uint32_t       createdMs;
+    RegisteredPole snapshot;
+  };
+  PendingRevokeRoute  pendingRevokeRoutes[GW_MAX_PENDING_REVOKE_ROUTES];
+  PoleFeederStateRecord feederStates[GW_MAX_MANAGED_POLES];
+  uint8_t             feederStateCount;
+
   static const uint8_t GW_REVOKED_ALERT_QUEUE_CAP = 8;
   struct GwRevokedAlertItem {
     char     text[280];
@@ -326,6 +366,10 @@ private:
   bool loadRevokedIncidents();
   bool saveDetachedHistory();
   bool loadDetachedHistory();
+  bool saveFeederStates();
+  bool loadFeederStates();
+  void storePendingRevokeRoute(const RegisteredPole &snapshot);
+  void clearPendingRevokeRoute(const uint8_t mac[6], uint16_t poleId);
 
 #if defined(ARDUINO)
   Preferences         prefsA;

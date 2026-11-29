@@ -189,7 +189,9 @@ CommandAuthResult CommandSecurity::verifyCommand(
   //   - Monotonic anti-replay sequence window (Step 6 below)
   //   - Destination address match (Step 3 above)
   // This allows ON commands in field deployments without NTP while preserving all other security.
-  bool isEnergizingOn = (envelope.command == PKT_CMD_FEEDER_SWITCH && envelope.commandParam != 0);
+  bool isEnergizingOn = (envelope.command == PKT_CMD_FEEDER_SWITCH &&
+                         (envelope.commandParam == MSCB_FEEDER_ACT_ON ||
+                          envelope.commandParam == MSCB_FEEDER_ACT_TOGGLE));
   bool clockSynced    = (currentEpochSec >= 1700000000UL);  // Nov 14 2023 as sentinel
 
   if (isEnergizingOn) {
@@ -339,8 +341,8 @@ CommandAuthResult CommandSecurity::verifyRevokeCommand(
     return AUTH_ERR_KEY_EPOCH_MISMATCH;
   }
 
-  // 5. Expiry Check (if clock is synchronized)
-  if (currentEpochSec >= 1700000000UL && pkt.expiryEpoch > 0 && currentEpochSec > pkt.expiryEpoch) {
+  // 5. Expiry Check (only when BOTH Gateway expiry and Pole clock are real UTC epochs)
+  if (currentEpochSec >= 1700000000UL && pkt.expiryEpoch >= 1700000000UL && currentEpochSec > pkt.expiryEpoch) {
     return AUTH_ERR_COMMAND_EXPIRED;
   }
 
@@ -725,7 +727,7 @@ CommandAuthResult CommandSecurity::verifyDetachCommand(
   bool macMatch = (localMac != nullptr && memcmp(pkt.macAddress, localMac, 6) == 0);
   if (!idMatch && !macMatch) return AUTH_ERR_DEST_MISMATCH;
   if (pkt.keyEpoch != activeKeyEpoch) return AUTH_ERR_KEY_EPOCH_MISMATCH;
-  if (currentEpochSec >= 1700000000UL && pkt.expiryEpoch > 0 && currentEpochSec > pkt.expiryEpoch) {
+  if (currentEpochSec >= 1700000000UL && pkt.expiryEpoch >= 1700000000UL && currentEpochSec > pkt.expiryEpoch) {
     return AUTH_ERR_COMMAND_EXPIRED;
   }
   if (replayProtector.checkPacket(pkt.gatewayNodeId, 0, pkt.keyEpoch, pkt.sequenceNumber) != REPLAY_OK_NEW_PACKET) {
@@ -811,7 +813,7 @@ CommandAuthResult CommandSecurity::verifyRestoreChallenge(
   if (!localMac || memcmp(pkt.macAddress, localMac, 6) != 0) return AUTH_ERR_DEST_MISMATCH;
   if (pkt.keyEpoch != activeKeyEpoch) return AUTH_ERR_KEY_EPOCH_MISMATCH;
   if (pkt.sessionToken == 0 || pkt.challengeNonce == 0) return AUTH_ERR_REPLAY_DETECTED;
-  if (currentEpochSec >= 1700000000UL && pkt.expiryEpoch > 0 && currentEpochSec > pkt.expiryEpoch) {
+  if (currentEpochSec >= 1700000000UL && pkt.expiryEpoch >= 1700000000UL && currentEpochSec > pkt.expiryEpoch) {
     return AUTH_ERR_COMMAND_EXPIRED;
   }
   if (!mscbHasNonZeroBytes(pkt.hmacTag, MSCB_HMAC_TAG_BYTES)) return AUTH_ERR_HMAC_INVALID;

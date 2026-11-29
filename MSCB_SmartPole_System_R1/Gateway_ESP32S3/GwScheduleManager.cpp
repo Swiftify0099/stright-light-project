@@ -215,6 +215,40 @@ bool GwScheduleManager::removeSchedule(uint8_t index) {
   return true;
 }
 
+void GwScheduleManager::removeSchedulesForPole(uint16_t poleId) {
+  bool changed = false;
+  for (int i = (int)ruleCount - 1; i >= 0; i--) {
+    if (rules[i].poleId == poleId) {
+      for (uint8_t j = (uint8_t)i; j + 1 < ruleCount; j++) {
+        rules[j] = rules[j + 1];
+      }
+      ruleCount--;
+      memset(&rules[ruleCount], 0, sizeof(FeederScheduleRule));
+      changed = true;
+    }
+  }
+  if (changed) saveSchedules();
+}
+
+void GwScheduleManager::removeSchedulesForFeeder(uint16_t poleId, uint8_t feederId) {
+  if (feederId == 0) {
+    removeSchedulesForPole(poleId);
+    return;
+  }
+  bool changed = false;
+  for (int i = (int)ruleCount - 1; i >= 0; i--) {
+    if (rules[i].poleId == poleId && rules[i].feederId == feederId) {
+      for (uint8_t j = (uint8_t)i; j + 1 < ruleCount; j++) {
+        rules[j] = rules[j + 1];
+      }
+      ruleCount--;
+      memset(&rules[ruleCount], 0, sizeof(FeederScheduleRule));
+      changed = true;
+    }
+  }
+  if (changed) saveSchedules();
+}
+
 void GwScheduleManager::clearSchedules() {
   ruleCount = 0;
   saveSchedules();
@@ -242,6 +276,13 @@ void GwScheduleManager::evaluateSchedules(uint32_t nowEpoch) {
     FeederScheduleRule &r = rules[i];
     if (!r.enabled) continue;
 
+    // Skip individually deactivated or removed feeders
+    if (r.feederId >= 1 && r.feederId <= MSCB_FEEDERS_PER_POLE &&
+        gwRegistry.getFeederStatus(r.poleId, r.feederId) != FEEDER_STATUS_ACTIVE) {
+      continue;
+    }
+    uint8_t activeGroupMask = (uint8_t)(0x3F & ~gwRegistry.getFeederDisabledMask(r.poleId));
+
     // 1. Auto-OFF Countdown Timer Evaluation
     if (r.autoOffArmed && r.autoOffMinutes > 0) {
       uint32_t elapsedSec = (nowEpoch >= r.autoOffStartEpoch) ? (nowEpoch - r.autoOffStartEpoch) : 0;
@@ -251,7 +292,7 @@ void GwScheduleManager::evaluateSchedules(uint32_t nowEpoch) {
         #endif
         uint32_t seq = 0;
         if (r.feederId == 0) {
-          gwMesh.sendFeederCommand(r.poleId, 0x00, 0, 0x3F, seq);
+          gwMesh.sendFeederCommand(r.poleId, 0x00, 0, activeGroupMask ? activeGroupMask : 0x3F, seq);
         } else {
           gwMesh.sendFeederCommand(r.poleId, r.feederId, 0, 0, seq);
         }
@@ -269,14 +310,16 @@ void GwScheduleManager::evaluateSchedules(uint32_t nowEpoch) {
     if (timeinfo.tm_hour == r.onHour && timeinfo.tm_min == r.onMinute) {
       if (r.lastTriggeredDay != timeinfo.tm_mday) {
         r.lastTriggeredDay = timeinfo.tm_mday;
-        #if defined(ARDUINO)
-        Serial.printf("[SCHEDULE] ⏰ Scheduled ON fired for Pole 0x%04X Feeder %u\n", r.poleId, r.feederId);
-        #endif
-        uint32_t seq = 0;
-        if (r.feederId == 0) {
-          gwMesh.sendFeederCommand(r.poleId, 0x00, 1, 0x3F, seq);
-        } else {
-          gwMesh.sendFeederCommand(r.poleId, r.feederId, 1, 0, seq);
+        if (r.feederId != 0 || activeGroupMask != 0) {
+          #if defined(ARDUINO)
+          Serial.printf("[SCHEDULE] ⏰ Scheduled ON fired for Pole 0x%04X Feeder %u\n", r.poleId, r.feederId);
+          #endif
+          uint32_t seq = 0;
+          if (r.feederId == 0) {
+            gwMesh.sendFeederCommand(r.poleId, 0x00, 1, activeGroupMask, seq);
+          } else {
+            gwMesh.sendFeederCommand(r.poleId, r.feederId, 1, 0, seq);
+          }
         }
         if (!r.recurringDaily) {
           r.enabled = false; // Disable one-time schedule
@@ -293,7 +336,7 @@ void GwScheduleManager::evaluateSchedules(uint32_t nowEpoch) {
         #endif
         uint32_t seq = 0;
         if (r.feederId == 0) {
-          gwMesh.sendFeederCommand(r.poleId, 0x00, 0, 0x3F, seq);
+          gwMesh.sendFeederCommand(r.poleId, 0x00, 0, activeGroupMask ? activeGroupMask : 0x3F, seq);
         } else {
           gwMesh.sendFeederCommand(r.poleId, r.feederId, 0, 0, seq);
         }

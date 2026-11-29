@@ -69,6 +69,8 @@ public:
   bool cancelAutoOffTimer(uint16_t poleId, uint8_t feederId);
   bool toggleSchedule(uint8_t index);
   bool removeSchedule(uint8_t index);
+  void removeSchedulesForPole(uint16_t poleId);
+  void removeSchedulesForFeeder(uint16_t poleId, uint8_t feederId);
   void clearSchedules();
 
   uint8_t getScheduleCount() const { return ruleCount; }

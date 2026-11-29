@@ -59,6 +59,7 @@ calculateRegistryCrc(uint8_t activeCnt, const RegisteredPole *pPoles,
 GwNodeRegistry::GwNodeRegistry()
     : activeCount(0), pendingCount(0), revokedCount(0),
       currentGeneration(0), activeSlot(0), simulateInterruptedWrite(false),
+      feederStateCount(0),
       revokedAlertHead(0), revokedAlertTail(0), revokedAlertCount(0),
       revokedIncidentCount(0), detachedCount(0), lastRejectedTimestamp(0)
 #if defined(ARDUINO)
@@ -68,6 +69,8 @@ GwNodeRegistry::GwNodeRegistry()
   memset(poles, 0, sizeof(poles));
   memset(pending, 0, sizeof(pending));
   memset(revoked, 0, sizeof(revoked));
+  memset(pendingRevokeRoutes, 0, sizeof(pendingRevokeRoutes));
+  memset(feederStates, 0, sizeof(feederStates));
   memset(revokedAlertQueue, 0, sizeof(revokedAlertQueue));
   memset(revokedIncidents, 0, sizeof(revokedIncidents));
   memset(detachedHistory, 0, sizeof(detachedHistory));
@@ -102,6 +105,7 @@ bool GwNodeRegistry::begin() {
   bool regOk = loadRegistry();
   loadRevokedIncidents();
   loadDetachedHistory();
+  loadFeederStates();
   return regOk;
 }
 
@@ -387,6 +391,44 @@ uint32_t GwNodeRegistry::getRevokedIncidentOccurrences(const uint8_t mac[6]) con
   return 0;
 }
 
+void GwNodeRegistry::storePendingRevokeRoute(const RegisteredPole &snapshot) {
+  int slot = -1;
+  uint32_t oldestMs = 0xFFFFFFFFUL;
+  int oldestIdx = 0;
+  for (uint8_t i = 0; i < GW_MAX_PENDING_REVOKE_ROUTES; i++) {
+    if (pendingRevokeRoutes[i].inUse &&
+        (pendingRevokeRoutes[i].snapshot.poleId == snapshot.poleId ||
+         memcmp(pendingRevokeRoutes[i].snapshot.mac, snapshot.mac, 6) == 0)) {
+      slot = (int)i;
+      break;
+    }
+    if (!pendingRevokeRoutes[i].inUse && slot < 0) {
+      slot = (int)i;
+    }
+    if (pendingRevokeRoutes[i].inUse && pendingRevokeRoutes[i].createdMs <= oldestMs) {
+      oldestMs = pendingRevokeRoutes[i].createdMs;
+      oldestIdx = (int)i;
+    }
+  }
+  if (slot < 0) slot = oldestIdx;
+  pendingRevokeRoutes[slot].inUse = true;
+  pendingRevokeRoutes[slot].createdMs = millis();
+  pendingRevokeRoutes[slot].snapshot = snapshot;
+  pendingRevokeRoutes[slot].snapshot.status = POLE_STATUS_REVOKED;
+}
+
+void GwNodeRegistry::clearPendingRevokeRoute(const uint8_t mac[6], uint16_t poleId) {
+  for (uint8_t i = 0; i < GW_MAX_PENDING_REVOKE_ROUTES; i++) {
+    if (!pendingRevokeRoutes[i].inUse) continue;
+    bool match = (poleId != 0 && pendingRevokeRoutes[i].snapshot.poleId == poleId) ||
+                 (mac && memcmp(pendingRevokeRoutes[i].snapshot.mac, mac, 6) == 0);
+    if (match) {
+      pendingRevokeRoutes[i].inUse = false;
+      memset(&pendingRevokeRoutes[i].snapshot, 0, sizeof(RegisteredPole));
+    }
+  }
+}
+
 RegisteredPole *GwNodeRegistry::findPoleById(uint16_t poleId) {
   for (uint8_t i = 0; i < activeCount; i++) {
     if (poles[i].poleId == poleId &&
@@ -404,6 +446,11 @@ RegisteredPole *GwNodeRegistry::findPoleByIdIncludingRevoked(uint16_t poleId) {
          poles[i].status == POLE_STATUS_PENDING_ACK ||
          poles[i].status == POLE_STATUS_REVOKED)) {
       return &poles[i];
+    }
+  }
+  for (uint8_t i = 0; i < GW_MAX_PENDING_REVOKE_ROUTES; i++) {
+    if (pendingRevokeRoutes[i].inUse && pendingRevokeRoutes[i].snapshot.poleId == poleId) {
+      return &pendingRevokeRoutes[i].snapshot;
     }
   }
   return NULL;
@@ -448,7 +495,9 @@ int GwNodeRegistry::findPendingIndex(const uint8_t mac[6]) const {
 bool GwNodeRegistry::isPoleIdAvailableForAssignment(uint16_t poleId) const {
   if (!mscbIsValidAssignedPoleId(poleId)) return false;
   for (uint8_t i = 0; i < activeCount; i++) {
-    if (poles[i].poleId == poleId) return false;
+    if (poles[i].poleId == poleId && poles[i].status != POLE_STATUS_REVOKED) {
+      return false;
+    }
   }
   return true;
 }
@@ -1169,6 +1218,250 @@ bool GwNodeRegistry::loadDetachedHistory() {
 #endif
 }
 
+#if !defined(ARDUINO)
+struct SimFeederStateStore {
+  bool initialized;
+  uint32_t magic;
+  uint8_t count;
+  PoleFeederStateRecord items[GW_MAX_MANAGED_POLES];
+  uint32_t crc;
+};
+static SimFeederStateStore s_simFeederStates = {false, 0, 0, {}, 0};
+#endif
+
+bool GwNodeRegistry::saveFeederStates() {
+  uint32_t crc = (feederStateCount > 0)
+                     ? mscbStorageCrc32((const uint8_t *)feederStates,
+                                         feederStateCount * sizeof(PoleFeederStateRecord))
+                     : 0xFFFFFFFFUL;
+#if !defined(ARDUINO)
+  s_simFeederStates.initialized = true;
+  s_simFeederStates.magic = MSCB_SLOT_MAGIC;
+  s_simFeederStates.count = feederStateCount;
+  memcpy(s_simFeederStates.items, feederStates, sizeof(feederStates));
+  s_simFeederStates.crc = crc;
+  return true;
+#else
+#if defined(MSCB_HAS_FFAT)
+  if (ffatReady) {
+    const char *tmpPath = "/mscb_fdr_st.tmp";
+    const char *finalPath = "/mscb_fdr_st.bin";
+    File f = FFat.open(tmpPath, FILE_WRITE);
+    if (f) {
+      uint32_t magic = MSCB_SLOT_MAGIC;
+      bool ok = (f.write((const uint8_t *)&magic, sizeof(magic)) == sizeof(magic)) &&
+                (f.write(&feederStateCount, sizeof(feederStateCount)) == sizeof(feederStateCount)) &&
+                (f.write((const uint8_t *)&crc, sizeof(crc)) == sizeof(crc));
+      if (ok && feederStateCount > 0) {
+        size_t sz = feederStateCount * sizeof(PoleFeederStateRecord);
+        ok = (f.write((const uint8_t *)feederStates, sz) == sz);
+      }
+      f.flush();
+      f.close();
+      if (ok) {
+        if (FFat.exists(finalPath)) FFat.remove(finalPath);
+        if (FFat.rename(tmpPath, finalPath)) {
+          return true;
+        }
+      }
+      FFat.remove(tmpPath);
+    }
+  }
+#endif
+  Preferences pFdr;
+  if (!pFdr.begin("mscb_fdr_st", false)) return false;
+  pFdr.putUInt("magic", MSCB_SLOT_MAGIC);
+  pFdr.putUChar("cnt", feederStateCount);
+  bool ok = true;
+  if (feederStateCount > 0) {
+    size_t sz = feederStateCount * sizeof(PoleFeederStateRecord);
+    ok = (pFdr.putBytes("items", feederStates, sz) == sz);
+  }
+  pFdr.putUInt("crc", crc);
+  pFdr.end();
+  return ok;
+#endif
+}
+
+bool GwNodeRegistry::loadFeederStates() {
+  memset(feederStates, 0, sizeof(feederStates));
+  feederStateCount = 0;
+#if !defined(ARDUINO)
+  if (!s_simFeederStates.initialized || s_simFeederStates.magic != MSCB_SLOT_MAGIC ||
+      s_simFeederStates.count > GW_MAX_MANAGED_POLES) {
+    return false;
+  }
+  if (s_simFeederStates.count > 0) {
+    uint32_t expected = mscbStorageCrc32((const uint8_t *)s_simFeederStates.items,
+                                          s_simFeederStates.count * sizeof(PoleFeederStateRecord));
+    if (expected != s_simFeederStates.crc) return false;
+    feederStateCount = s_simFeederStates.count;
+    memcpy(feederStates, s_simFeederStates.items, sizeof(feederStates));
+  }
+  return true;
+#else
+#if defined(MSCB_HAS_FFAT)
+  if (ffatReady && FFat.exists("/mscb_fdr_st.bin")) {
+    File f = FFat.open("/mscb_fdr_st.bin", FILE_READ);
+    if (f) {
+      uint32_t magic = 0, storedCrc = 0;
+      uint8_t cnt = 0;
+      bool ok = (f.read((uint8_t *)&magic, sizeof(magic)) == sizeof(magic)) &&
+                (f.read(&cnt, sizeof(cnt)) == sizeof(cnt)) &&
+                (f.read((uint8_t *)&storedCrc, sizeof(storedCrc)) == sizeof(storedCrc)) &&
+                (magic == MSCB_SLOT_MAGIC && cnt <= GW_MAX_MANAGED_POLES);
+      if (ok && cnt > 0) {
+        size_t sz = cnt * sizeof(PoleFeederStateRecord);
+        ok = (f.read((uint8_t *)feederStates, sz) == sz);
+        if (ok) {
+          ok = (mscbStorageCrc32((const uint8_t *)feederStates, sz) == storedCrc);
+        }
+      }
+      f.close();
+      if (ok) {
+        feederStateCount = cnt;
+        return true;
+      }
+      memset(feederStates, 0, sizeof(feederStates));
+    }
+  }
+#endif
+  Preferences pFdr;
+  if (!pFdr.begin("mscb_fdr_st", true)) return false;
+  uint32_t magic = pFdr.getUInt("magic", 0);
+  uint8_t cnt = pFdr.getUChar("cnt", 0);
+  uint32_t storedCrc = pFdr.getUInt("crc", 0);
+  bool ok = (magic == MSCB_SLOT_MAGIC && cnt <= GW_MAX_MANAGED_POLES);
+  if (ok && cnt > 0) {
+    size_t sz = cnt * sizeof(PoleFeederStateRecord);
+    ok = (pFdr.getBytes("items", feederStates, sz) == sz);
+    if (ok) {
+      ok = (mscbStorageCrc32((const uint8_t *)feederStates, sz) == storedCrc);
+    }
+  }
+  pFdr.end();
+  if (!ok) {
+    memset(feederStates, 0, sizeof(feederStates));
+    return false;
+  }
+  feederStateCount = cnt;
+  return true;
+#endif
+}
+
+bool GwNodeRegistry::setFeederStatus(uint16_t poleId, uint8_t feederId,
+                                     FeederLifecycleStatus status, bool pendingAck) {
+  if (feederId < 1 || feederId > MSCB_FEEDERS_PER_POLE) return false;
+  RegisteredPole *pole = findPoleById(poleId);
+  if (!pole) return false;
+
+  int idx = -1;
+  for (uint8_t i = 0; i < feederStateCount; i++) {
+    if (memcmp(feederStates[i].mac, pole->mac, 6) == 0 ||
+        feederStates[i].poleId == poleId) {
+      idx = (int)i;
+      break;
+    }
+  }
+  if (idx < 0) {
+    if (feederStateCount >= GW_MAX_MANAGED_POLES) return false;
+    idx = (int)feederStateCount++;
+    memset(&feederStates[idx], 0, sizeof(PoleFeederStateRecord));
+  }
+  memcpy(feederStates[idx].mac, pole->mac, 6);
+  feederStates[idx].poleId = poleId;
+  feederStates[idx].status[feederId - 1] = (uint8_t)status;
+  if (pendingAck) {
+    feederStates[idx].pendingSyncMask |= (uint8_t)(1U << (feederId - 1));
+  } else {
+    feederStates[idx].pendingSyncMask &= (uint8_t)~(1U << (feederId - 1));
+  }
+  if (status != FEEDER_STATUS_ACTIVE) {
+    pole->feederStateMask &= (uint8_t)~(1U << (feederId - 1));
+  }
+  return saveFeederStates();
+}
+
+FeederLifecycleStatus GwNodeRegistry::getFeederStatus(uint16_t poleId, uint8_t feederId) const {
+  if (feederId < 1 || feederId > MSCB_FEEDERS_PER_POLE) return FEEDER_STATUS_ACTIVE;
+  const RegisteredPole *pole = nullptr;
+  for (uint8_t i = 0; i < activeCount; i++) {
+    if (poles[i].poleId == poleId && poles[i].status != POLE_STATUS_REVOKED) {
+      pole = &poles[i];
+      break;
+    }
+  }
+  if (!pole) return FEEDER_STATUS_ACTIVE;
+  for (uint8_t i = 0; i < feederStateCount; i++) {
+    if (memcmp(feederStates[i].mac, pole->mac, 6) == 0 ||
+        feederStates[i].poleId == poleId) {
+      uint8_t st = feederStates[i].status[feederId - 1];
+      if (st <= FEEDER_STATUS_REMOVED) return (FeederLifecycleStatus)st;
+      return FEEDER_STATUS_ACTIVE;
+    }
+  }
+  return FEEDER_STATUS_ACTIVE;
+}
+
+uint8_t GwNodeRegistry::getFeederDisabledMask(uint16_t poleId) const {
+  uint8_t mask = 0;
+  for (uint8_t f = 1; f <= MSCB_FEEDERS_PER_POLE; f++) {
+    if (getFeederStatus(poleId, f) != FEEDER_STATUS_ACTIVE) {
+      mask |= (uint8_t)(1U << (f - 1));
+    }
+  }
+  return mask;
+}
+
+uint8_t GwNodeRegistry::getFeederRemovedMask(uint16_t poleId) const {
+  uint8_t mask = 0;
+  for (uint8_t f = 1; f <= MSCB_FEEDERS_PER_POLE; f++) {
+    if (getFeederStatus(poleId, f) == FEEDER_STATUS_REMOVED) {
+      mask |= (uint8_t)(1U << (f - 1));
+    }
+  }
+  return mask;
+}
+
+bool GwNodeRegistry::isFeederControllable(uint16_t poleId, uint8_t feederId) const {
+  if (feederId < 1 || feederId > MSCB_FEEDERS_PER_POLE) return false;
+  return (getFeederStatus(poleId, feederId) == FEEDER_STATUS_ACTIVE);
+}
+
+void GwNodeRegistry::confirmFeederStatusAck(uint16_t poleId, uint8_t feederId, bool success) {
+  if (feederId < 1 || feederId > MSCB_FEEDERS_PER_POLE) return;
+  for (uint8_t i = 0; i < feederStateCount; i++) {
+    if (feederStates[i].poleId == poleId) {
+      feederStates[i].pendingSyncMask &= (uint8_t)~(1U << (feederId - 1));
+      if (success && feederStates[i].status[feederId - 1] != FEEDER_STATUS_ACTIVE) {
+        RegisteredPole *pole = findPoleById(poleId);
+        if (pole) {
+          pole->feederStateMask &= (uint8_t)~(1U << (feederId - 1));
+        }
+      }
+      saveFeederStates();
+      return;
+    }
+  }
+}
+
+void GwNodeRegistry::clearFeederStatesForPole(uint16_t poleId, const uint8_t mac[6]) {
+  bool changed = false;
+  for (int i = (int)feederStateCount - 1; i >= 0; i--) {
+    bool match = (poleId != 0 && feederStates[i].poleId == poleId) ||
+                 (mac && memcmp(feederStates[i].mac, mac, 6) == 0);
+    if (match) {
+      for (uint8_t j = (uint8_t)i; j + 1 < feederStateCount; j++) {
+        feederStates[j] = feederStates[j + 1];
+      }
+      feederStateCount--;
+      memset(&feederStates[feederStateCount], 0, sizeof(PoleFeederStateRecord));
+      changed = true;
+    }
+  }
+  if (changed) saveFeederStates();
+}
+
 const DetachedPoleHistory* GwNodeRegistry::getDetachedByIndex(uint8_t idx) const {
   if (idx >= detachedCount) return nullptr;
   return &detachedHistory[idx];
@@ -1242,9 +1535,13 @@ PoleDeleteResult GwNodeRegistry::removePoleTemporarily(uint16_t poleId, const ch
   d.sessionToken = removedCopy.sessionToken;
   d.reAdded = false;
 
-  RegisteredPole polesBackup[GW_MAX_MANAGED_POLES];
+  std::unique_ptr<RegisteredPole[]> polesBackup(
+      new (std::nothrow) RegisteredPole[GW_MAX_MANAGED_POLES]);
+  if (!polesBackup) {
+    return DELETE_ERR_REGISTRY_SAVE_FAILED;
+  }
   uint8_t activeCountBackup = activeCount;
-  memcpy(polesBackup, poles, sizeof(poles));
+  memcpy(polesBackup.get(), poles, sizeof(poles));
 
   for (uint8_t i = 0; i < activeCount; i++) {
     if (i == (uint8_t)targetIdx) continue;
@@ -1266,11 +1563,12 @@ PoleDeleteResult GwNodeRegistry::removePoleTemporarily(uint16_t poleId, const ch
   memset(&poles[activeCount], 0, sizeof(RegisteredPole));
 
   if (!saveRegistry()) {
-    memcpy(poles, polesBackup, sizeof(poles));
+    memcpy(poles, polesBackup.get(), sizeof(poles));
     activeCount = activeCountBackup;
     return DELETE_ERR_REGISTRY_SAVE_FAILED;
   }
   saveDetachedHistory();
+  clearFeederStatesForPole(poleId, removedCopy.mac);
 
   Serial.printf("[REGISTRY] 🔄 Pole 0x%04X temporarily detached (NOT blacklisted). Re-enrolment permitted.\n", poleId);
   return DELETE_SUCCESS;
@@ -1313,26 +1611,29 @@ PoleDeleteResult GwNodeRegistry::deleteAndRevokePoleEx(uint16_t poleId,
     return DELETE_ERR_REVOCATION_FULL;
   }
 
-  RegisteredPole polesBackup[GW_MAX_MANAGED_POLES];
+  std::unique_ptr<RegistrySlotScratch> backup(new (std::nothrow) RegistrySlotScratch());
+  if (!backup) {
+    Serial.println(F("[REGISTRY] ❌ Scratch heap allocation failed during pole deletion."));
+    return DELETE_ERR_REGISTRY_SAVE_FAILED;
+  }
   uint8_t activeCountBackup = activeCount;
-  PermanentRevocationRecord revokedBackup[MSCB_MAX_REVOCATION_RECORDS];
   uint8_t revokedCountBackup = revokedCount;
-  PendingRegistration pendingBackup[GW_MAX_PENDING_REGISTRATIONS];
-  uint8_t pendingCountBackup = pendingCount;
-  memcpy(polesBackup, poles, sizeof(poles));
-  memcpy(revokedBackup, revoked, sizeof(revoked));
-  memcpy(pendingBackup, pending, sizeof(pending));
+  memcpy(backup->poles, poles, sizeof(poles));
+  memcpy(backup->revoked, revoked, sizeof(revoked));
+
+  RegisteredPole revokedSnapshot = poles[targetIdx];
+  revokedSnapshot.status = POLE_STATUS_REVOKED;
 
   PermanentRevocationRecord &r = revoked[revokedCount++];
   memset(&r, 0, sizeof(PermanentRevocationRecord));
   char macHex[13];
   snprintf(macHex, sizeof(macHex), "%02X%02X%02X%02X%02X%02X",
-           poles[targetIdx].mac[0], poles[targetIdx].mac[1],
-           poles[targetIdx].mac[2], poles[targetIdx].mac[3],
-           poles[targetIdx].mac[4], poles[targetIdx].mac[5]);
+           revokedSnapshot.mac[0], revokedSnapshot.mac[1],
+           revokedSnapshot.mac[2], revokedSnapshot.mac[3],
+           revokedSnapshot.mac[4], revokedSnapshot.mac[5]);
   strncpy(r.hwId, macHex, sizeof(r.hwId) - 1);
   r.hwId[sizeof(r.hwId) - 1] = '\0';
-  strncpy(r.logicalId, poles[targetIdx].stringId, sizeof(r.logicalId) - 1);
+  strncpy(r.logicalId, revokedSnapshot.stringId, sizeof(r.logicalId) - 1);
   r.logicalId[sizeof(r.logicalId) - 1] = '\0';
   snprintf(r.txId, sizeof(r.txId), "TX_REV_%04X_%lu", poleId,
            (unsigned long)(millis() / 1000));
@@ -1353,32 +1654,44 @@ PoleDeleteResult GwNodeRegistry::deleteAndRevokePoleEx(uint16_t poleId,
   r.revokeRetries = 0;
   r.crc32 = calculateRevocationCrc(r);
 
-  poles[targetIdx].status = POLE_STATUS_REVOKED;
-
+  // Migrate any multi-hop children off the deleted pole BEFORE removing it
   for (uint8_t i = 0; i < activeCount; i++) {
+    if (i == (uint8_t)targetIdx) continue;
     if (poles[i].primaryParent == poleId) {
-      poles[i].primaryParent = MSCB_GATEWAY_NODE_ID;
-      poles[i].rank = 1;
+      poles[i].primaryParent =
+          (revokedSnapshot.primaryParent != 0 && revokedSnapshot.primaryParent != poleId)
+              ? revokedSnapshot.primaryParent
+              : MSCB_GATEWAY_NODE_ID;
+      poles[i].rank = (poles[i].primaryParent == MSCB_GATEWAY_NODE_ID) ? 1 : poles[i].rank;
     }
     if (poles[i].backupParent == poleId) {
       poles[i].backupParent = MSCB_GATEWAY_NODE_ID;
     }
   }
 
+  // Immediately remove revoked pole from active poles[] so activeCount and UI stay accurate
+  for (uint8_t i = (uint8_t)targetIdx; i + 1 < activeCount; i++) {
+    poles[i] = poles[i + 1];
+  }
+  activeCount--;
+  memset(&poles[activeCount], 0, sizeof(RegisteredPole));
+
   if (!saveRegistry()) {
     Serial.println(F("[REGISTRY] ❌ saveRegistry() failed! Rolling back delete "
                      "transaction."));
-    memcpy(poles, polesBackup, sizeof(poles));
+    memcpy(poles, backup->poles, sizeof(poles));
     activeCount = activeCountBackup;
-    memcpy(revoked, revokedBackup, sizeof(revoked));
+    memcpy(revoked, backup->revoked, sizeof(revoked));
     revokedCount = revokedCountBackup;
-    memcpy(pending, pendingBackup, sizeof(pending));
-    pendingCount = pendingCountBackup;
     return DELETE_ERR_REGISTRY_SAVE_FAILED;
   }
 
+  // Preserve transient first-hop/parent routing snapshot until REVOKE_ACK or UNREACHABLE
+  storePendingRevokeRoute(revokedSnapshot);
+  clearFeederStatesForPole(poleId, revokedSnapshot.mac);
+
   Serial.printf(
-      "[REGISTRY] ✅ Pole 0x%04X (MAC %s) marked REVOKED (delivery pending).\n",
+      "[REGISTRY] ✅ Pole 0x%04X (MAC %s) revoked & removed from active list (revoke delivery pending).\n",
       poleId, macHex);
   return DELETE_SUCCESS;
 }
@@ -1403,6 +1716,18 @@ void GwNodeRegistry::markRevokeSent(const uint8_t mac[6], uint16_t poleId) {
 void GwNodeRegistry::markRevokeUnreachable(const uint8_t mac[6], uint16_t poleId) {
   char macHex[13] = {0};
   if (mac) snprintf(macHex, sizeof(macHex), "%02X%02X%02X%02X%02X%02X", mac[0], mac[1], mac[2], mac[3], mac[4], mac[5]);
+  clearPendingRevokeRoute(mac, poleId);
+  bool modifiedPoles = false;
+  for (int i = (int)activeCount - 1; i >= 0; i--) {
+    bool match = (poleId != 0 && poles[i].poleId == poleId) ||
+                 (mac && memcmp(poles[i].mac, mac, 6) == 0);
+    if (match && poles[i].status == POLE_STATUS_REVOKED) {
+      for (uint8_t j = (uint8_t)i; j + 1 < activeCount; j++) poles[j] = poles[j + 1];
+      activeCount--;
+      memset(&poles[activeCount], 0, sizeof(RegisteredPole));
+      modifiedPoles = true;
+    }
+  }
   for (uint8_t i = 0; i < revokedCount; i++) {
     bool match = (mac && strncmp(revoked[i].hwId, macHex, 12) == 0) ||
                  (poleId != 0 && revoked[i].formerPoleId == poleId);
@@ -1414,6 +1739,7 @@ void GwNodeRegistry::markRevokeUnreachable(const uint8_t mac[6], uint16_t poleId
       return;
     }
   }
+  if (modifiedPoles) saveRegistry();
 }
 
 bool GwNodeRegistry::deleteAndRevokePole(uint16_t poleId, const char *adminId,
@@ -1590,10 +1916,8 @@ bool GwNodeRegistry::unrevokePole(const uint8_t mac[6], const char *adminId,
   if (targetIdx < 0)
     return false;
 
-  // Backup for rollback
-  PermanentRevocationRecord revokedBackup[MSCB_MAX_REVOCATION_RECORDS];
-  uint8_t revokedCountBackup = revokedCount;
-  memcpy(revokedBackup, revoked, sizeof(revoked));
+  // O(1) stack backup for rollback
+  PermanentRevocationRecord revokedEntryBackup = revoked[targetIdx];
 
   // Retain record in audit trail: mark un-revoked with admin, reason, timestamp
   revoked[targetIdx].deliveryStatus = REVOKE_STATUS_UNREVOKED;
@@ -1610,10 +1934,11 @@ bool GwNodeRegistry::unrevokePole(const uint8_t mac[6], const char *adminId,
 
   if (!saveRegistry()) {
     // Rollback
-    memcpy(revoked, revokedBackup, sizeof(revoked));
-    revokedCount = revokedCountBackup;
+    revoked[targetIdx] = revokedEntryBackup;
     return false;
   }
+
+  clearPendingRevokeRoute(mac, 0);
 
   Serial.printf(
       "[REGISTRY] ✅ MAC %s successfully un-revoked / re-authorized by %s.\n",
@@ -1646,23 +1971,31 @@ void GwNodeRegistry::confirmRevokeDelivery(const uint8_t mac[6], uint16_t poleId
     snprintf(polePrefix, sizeof(polePrefix), "TX_REV_%04X", poleId);
   }
 
+  clearPendingRevokeRoute(mac, poleId);
+
   // Update revocation delivery status to confirmed
+  bool revUpdated = false;
   for (uint8_t i = 0; i < revokedCount; i++) {
+    if (revoked[i].deliveryStatus == REVOKE_STATUS_UNREVOKED) continue;
     if ((mac && strncmp(revoked[i].hwId, macHex, 12) == 0) ||
-        (poleId != 0 && strstr(revoked[i].txId, polePrefix) != nullptr)) {
+        (poleId != 0 && (revoked[i].formerPoleId == poleId ||
+                         strstr(revoked[i].txId, polePrefix) != nullptr))) {
       revoked[i].deliveryStatus = REVOKE_DELIVERY_CONFIRMED;
       revoked[i].crc32 = calculateRevocationCrc(revoked[i]);
+      revUpdated = true;
       break;
     }
   }
 
-  // Remove pole from poles array now that delivery is confirmed
+  // Remove any residual pole slot (backward compatibility) from poles array
   int targetIdx = -1;
   for (uint8_t i = 0; i < activeCount; i++) {
     if ((poleId != 0 && poles[i].poleId == poleId) ||
         (mac && memcmp(poles[i].mac, mac, 6) == 0)) {
-      targetIdx = i;
-      break;
+      if (poles[i].status == POLE_STATUS_REVOKED) {
+        targetIdx = i;
+        break;
+      }
     }
   }
 
@@ -1671,7 +2004,11 @@ void GwNodeRegistry::confirmRevokeDelivery(const uint8_t mac[6], uint16_t poleId
       poles[i] = poles[i + 1];
     }
     activeCount--;
-    Serial.printf("[REGISTRY] 🏁 Revocation delivery confirmed. Removed pole 0x%04X from active routing.\n", poleId);
+    memset(&poles[activeCount], 0, sizeof(RegisteredPole));
+    Serial.printf("[REGISTRY] 🏁 Revocation delivery confirmed. Removed residual pole 0x%04X from active routing.\n", poleId);
+    saveRegistry();
+  } else if (revUpdated) {
+    Serial.printf("[REGISTRY] 🏁 Revocation delivery confirmed for pole 0x%04X.\n", poleId);
     saveRegistry();
   }
 }
@@ -1761,6 +2098,7 @@ void GwNodeRegistry::resetStorageToDefault() {
   currentGeneration = 0;
   activeSlot = 0;
   simulateInterruptedWrite = false;
+  feederStateCount = 0;
   memset(revokedAlertQueue, 0, sizeof(revokedAlertQueue));
   revokedAlertHead = 0;
   revokedAlertTail = 0;
@@ -1770,6 +2108,8 @@ void GwNodeRegistry::resetStorageToDefault() {
   memset(poles, 0, sizeof(poles));
   memset(pending, 0, sizeof(pending));
   memset(revoked, 0, sizeof(revoked));
+  memset(pendingRevokeRoutes, 0, sizeof(pendingRevokeRoutes));
+  memset(feederStates, 0, sizeof(feederStates));
   memset(detachedHistory, 0, sizeof(detachedHistory));
   detachedCount = 0;
   memset(lastRejectedMac, 0, sizeof(lastRejectedMac));
@@ -1784,8 +2124,9 @@ void GwNodeRegistry::resetStorageToDefault() {
   memset(&s_simSlotB, 0, sizeof(s_simSlotB));
   memset(&s_simRevokedIncidents, 0, sizeof(s_simRevokedIncidents));
   memset(&s_simDetached, 0, sizeof(s_simDetached));
+  memset(&s_simFeederStates, 0, sizeof(s_simFeederStates));
 #else
-  Preferences pA, pB, pInc;
+  Preferences pA, pB, pInc, pDet, pFdr;
   if (pA.begin("mscb_reg_a", false)) {
     pA.clear();
     pA.end();
@@ -1798,6 +2139,24 @@ void GwNodeRegistry::resetStorageToDefault() {
     pInc.clear();
     pInc.end();
   }
+  if (pDet.begin("mscb_detached", false)) {
+    pDet.clear();
+    pDet.end();
+  }
+  if (pFdr.begin("mscb_fdr_st", false)) {
+    pFdr.clear();
+    pFdr.end();
+  }
+#if defined(MSCB_HAS_FFAT)
+  if (ffatReady) {
+    FFat.remove("/mscb_reg_a.bin");
+    FFat.remove("/mscb_reg_b.bin");
+    FFat.remove("/mscb_reg_a.tmp");
+    FFat.remove("/mscb_reg_b.tmp");
+    FFat.remove("/mscb_fdr_st.bin");
+    FFat.remove("/mscb_fdr_st.tmp");
+  }
+#endif
 #endif
 }
 
@@ -1841,6 +2200,53 @@ bool GwNodeRegistry::saveRegistry() {
   return true;
 
 #else
+#if defined(MSCB_HAS_FFAT)
+  if (ffatReady) {
+    const char *finalPath = (targetSlot == 0) ? "/mscb_reg_a.bin" : "/mscb_reg_b.bin";
+    const char *tmpPath   = (targetSlot == 0) ? "/mscb_reg_a.tmp" : "/mscb_reg_b.tmp";
+    File f = FFat.open(tmpPath, FILE_WRITE);
+    if (f) {
+      RegistrySlotHeader hdr;
+      memset(&hdr, 0, sizeof(hdr));
+      hdr.magic = MSCB_SLOT_MAGIC;
+      hdr.generation = nextGen;
+      hdr.schemaVersion = MSCB_CURRENT_REG_SCHEMA;
+      hdr.activeCount = activeCount;
+      hdr.revokedCount = revokedCount;
+      hdr.pendingCount = pendingCount;
+      hdr.payloadCrc = payloadCrc;
+
+      bool writeOk = (f.write((const uint8_t *)&hdr, sizeof(hdr)) == sizeof(hdr));
+      if (writeOk && activeCount > 0) {
+        size_t sz = activeCount * sizeof(RegisteredPole);
+        writeOk = (f.write((const uint8_t *)poles, sz) == sz);
+      }
+      if (writeOk && revokedCount > 0) {
+        size_t sz = revokedCount * sizeof(PermanentRevocationRecord);
+        writeOk = (f.write((const uint8_t *)revoked, sz) == sz);
+      }
+      if (writeOk && pendingCount > 0) {
+        size_t sz = pendingCount * sizeof(PendingRegistration);
+        writeOk = (f.write((const uint8_t *)pending, sz) == sz);
+      }
+      if (simulateInterruptedWrite || !writeOk) {
+        f.close();
+        FFat.remove(tmpPath);
+        return false;
+      }
+      f.flush();
+      f.close();
+      if (FFat.exists(finalPath)) FFat.remove(finalPath);
+      if (FFat.rename(tmpPath, finalPath)) {
+        activeSlot = targetSlot;
+        currentGeneration = nextGen;
+        return true;
+      }
+      FFat.remove(tmpPath);
+    }
+    Serial.println(F("[REGISTRY] ⚠️ FFat slot write failed; falling back to NVS Preferences."));
+  }
+#endif
   const char *targetNs = (targetSlot == 0) ? "mscb_reg_a" : "mscb_reg_b";
   Preferences p;
   if (!p.begin(targetNs, false)) {
@@ -1891,6 +2297,27 @@ bool GwNodeRegistry::saveRegistry() {
 }
 
 bool GwNodeRegistry::loadRegistry() {
+  auto sanitizeLegacyRevoked = [this]() {
+    bool cleaned = false;
+    for (int i = (int)activeCount - 1; i >= 0; i--) {
+      if (poles[i].status == POLE_STATUS_REVOKED) {
+        const PermanentRevocationRecord *rr = findRevokedByMac(poles[i].mac);
+        if (rr && (rr->deliveryStatus == REVOKE_DELIVERY_PENDING ||
+                   rr->deliveryStatus == REVOKE_DELIVERY_SENT)) {
+          storePendingRevokeRoute(poles[i]);
+        }
+        for (uint8_t j = (uint8_t)i; j + 1 < activeCount; j++) {
+          poles[j] = poles[j + 1];
+        }
+        activeCount--;
+        memset(&poles[activeCount], 0, sizeof(RegisteredPole));
+        cleaned = true;
+      }
+    }
+    if (cleaned) {
+      Serial.println(F("[REGISTRY] 🧹 Cleaned legacy POLE_STATUS_REVOKED entries from active array."));
+    }
+  };
 #if !defined(ARDUINO)
   initSimSlotsOnce();
 
@@ -1945,20 +2372,22 @@ bool GwNodeRegistry::loadRegistry() {
   memcpy(poles, src.poles, sizeof(poles));
   memcpy(revoked, src.revoked, sizeof(revoked));
   memcpy(pending, src.pending, sizeof(pending));
+  sanitizeLegacyRevoked();
 
   Serial.printf("[REGISTRY] ✅ Loaded Slot %c (Gen %u, Active: %u, Revoked: %u, Pending: %u)\n",
                 selectedSlot == 0 ? 'A' : 'B', currentGeneration, activeCount, revokedCount, pendingCount);
   return true;
 
 #else
-  Preferences pA, pB;
-  bool aOpen = pA.begin("mscb_reg_a", true);
-  bool bOpen = pB.begin("mscb_reg_b", true);
+  std::unique_ptr<RegistrySlotScratch> scratch(new (std::nothrow) RegistrySlotScratch());
+  if (!scratch) {
+    Serial.println(F("[REGISTRY] ❌ Heap allocation failed in loadRegistry()!"));
+    return false;
+  }
 
-  auto validateSlot = [](Preferences &p, RegisteredPole *tempPoles,
-                         PermanentRevocationRecord *tempRev, PendingRegistration *tempPend,
-                         uint8_t &outAct, uint8_t &outRev, uint8_t &outPend,
-                         uint32_t &outGen) -> bool {
+  auto validateNvsSlot = [](Preferences &p, RegistrySlotScratch &buf,
+                            uint8_t &outAct, uint8_t &outRev, uint8_t &outPend,
+                            uint32_t &outGen) -> bool {
     uint32_t magic = p.getUInt("magic", 0);
     if (magic != MSCB_SLOT_MAGIC) return false;
     outGen = p.getUInt("generation", 0);
@@ -1972,34 +2401,111 @@ bool GwNodeRegistry::loadRegistry() {
 
     if (outAct > 0) {
       size_t expected = outAct * sizeof(RegisteredPole);
-      if (p.getBytes("poles", tempPoles, expected) != expected) return false;
+      if (p.getBytes("poles", buf.poles, expected) != expected) return false;
     }
     if (outRev > 0) {
       size_t expected = outRev * sizeof(PermanentRevocationRecord);
-      if (p.getBytes("revoked", tempRev, expected) != expected) return false;
+      if (p.getBytes("revoked", buf.revoked, expected) != expected) return false;
     }
     if (outPend > 0) {
       size_t expected = outPend * sizeof(PendingRegistration);
-      if (p.getBytes("pending", tempPend, expected) != expected) return false;
+      if (p.getBytes("pending", buf.pending, expected) != expected) return false;
     }
 
-    uint32_t computed = calculateRegistryCrc(outAct, tempPoles, outRev, tempRev, outPend, tempPend);
+    uint32_t computed = calculateRegistryCrc(outAct, buf.poles, outRev, buf.revoked, outPend, buf.pending);
     return (computed == storedCrc);
   };
 
-  RegisteredPole tempPoles[GW_MAX_MANAGED_POLES];
-  PermanentRevocationRecord tempRev[MSCB_MAX_REVOCATION_RECORDS];
-  PendingRegistration tempPend[GW_MAX_PENDING_REGISTRATIONS];
+  struct SlotCandidate {
+    bool valid;
+    bool fromFfat;
+    uint8_t slotIdx;
+    uint8_t act;
+    uint8_t rev;
+    uint8_t pend;
+    uint32_t gen;
+  };
+  SlotCandidate best = {false, false, 0, 0, 0, 0, 0};
 
-  uint8_t actA = 0, revA = 0, pendA = 0;
-  uint32_t genA = 0;
-  bool aValid = aOpen && validateSlot(pA, tempPoles, tempRev, tempPend, actA, revA, pendA, genA);
+  auto considerCandidate = [&best](bool isFfat, uint8_t idx, uint8_t a, uint8_t r, uint8_t pn, uint32_t g) {
+    if (!best.valid || g > best.gen) {
+      best.valid = true;
+      best.fromFfat = isFfat;
+      best.slotIdx = idx;
+      best.act = a;
+      best.rev = r;
+      best.pend = pn;
+      best.gen = g;
+    }
+  };
 
-  uint8_t actB = 0, revB = 0, pendB = 0;
-  uint32_t genB = 0;
-  bool bValid = bOpen && validateSlot(pB, tempPoles, tempRev, tempPend, actB, revB, pendB, genB);
+#if defined(MSCB_HAS_FFAT)
+  auto validateFfatSlot = [](const char *path, RegistrySlotScratch &buf,
+                             uint8_t &outAct, uint8_t &outRev, uint8_t &outPend,
+                             uint32_t &outGen) -> bool {
+    if (!FFat.exists(path)) return false;
+    File f = FFat.open(path, FILE_READ);
+    if (!f) return false;
+    RegistrySlotHeader hdr;
+    bool ok = (f.read((uint8_t *)&hdr, sizeof(hdr)) == sizeof(hdr));
+    if (!ok || hdr.magic != MSCB_SLOT_MAGIC ||
+        hdr.activeCount > GW_MAX_MANAGED_POLES ||
+        hdr.revokedCount > MSCB_MAX_REVOCATION_RECORDS ||
+        hdr.pendingCount > GW_MAX_PENDING_REGISTRATIONS) {
+      f.close();
+      return false;
+    }
+    if (hdr.activeCount > 0) {
+      size_t sz = hdr.activeCount * sizeof(RegisteredPole);
+      if (f.read((uint8_t *)buf.poles, sz) != sz) { f.close(); return false; }
+    }
+    if (hdr.revokedCount > 0) {
+      size_t sz = hdr.revokedCount * sizeof(PermanentRevocationRecord);
+      if (f.read((uint8_t *)buf.revoked, sz) != sz) { f.close(); return false; }
+    }
+    if (hdr.pendingCount > 0) {
+      size_t sz = hdr.pendingCount * sizeof(PendingRegistration);
+      if (f.read((uint8_t *)buf.pending, sz) != sz) { f.close(); return false; }
+    }
+    f.close();
+    uint32_t computed = calculateRegistryCrc(hdr.activeCount, buf.poles,
+                                             hdr.revokedCount, buf.revoked,
+                                             hdr.pendingCount, buf.pending);
+    if (computed != hdr.payloadCrc) return false;
+    outAct = hdr.activeCount;
+    outRev = hdr.revokedCount;
+    outPend = hdr.pendingCount;
+    outGen = hdr.generation;
+    return true;
+  };
 
-  if (!aValid && !bValid) {
+  if (ffatReady) {
+    uint8_t a = 0, r = 0, pn = 0;
+    uint32_t g = 0;
+    if (validateFfatSlot("/mscb_reg_a.bin", *scratch, a, r, pn, g)) {
+      considerCandidate(true, 0, a, r, pn, g);
+    }
+    if (validateFfatSlot("/mscb_reg_b.bin", *scratch, a, r, pn, g)) {
+      considerCandidate(true, 1, a, r, pn, g);
+    }
+  }
+#endif
+
+  Preferences pA, pB;
+  bool aOpen = pA.begin("mscb_reg_a", true);
+  bool bOpen = pB.begin("mscb_reg_b", true);
+  {
+    uint8_t a = 0, r = 0, pn = 0;
+    uint32_t g = 0;
+    if (aOpen && validateNvsSlot(pA, *scratch, a, r, pn, g)) {
+      considerCandidate(false, 0, a, r, pn, g);
+    }
+    if (bOpen && validateNvsSlot(pB, *scratch, a, r, pn, g)) {
+      considerCandidate(false, 1, a, r, pn, g);
+    }
+  }
+
+  if (!best.valid) {
     if (aOpen) pA.end();
     if (bOpen) pB.end();
     activeCount = 0;
@@ -2010,31 +2516,50 @@ bool GwNodeRegistry::loadRegistry() {
     return false;
   }
 
-  uint8_t selectedSlot = 0;
-  if (aValid && bValid) {
-    selectedSlot = (genB > genA) ? 1 : 0;
-  } else if (bValid) {
-    selectedSlot = 1;
-  } else {
-    selectedSlot = 0;
+  memset(poles, 0, sizeof(poles));
+  memset(revoked, 0, sizeof(revoked));
+  memset(pending, 0, sizeof(pending));
+
+#if defined(MSCB_HAS_FFAT)
+  if (best.fromFfat) {
+    const char *winPath = (best.slotIdx == 0) ? "/mscb_reg_a.bin" : "/mscb_reg_b.bin";
+    uint8_t a = 0, r = 0, pn = 0;
+    uint32_t g = 0;
+    if (!validateFfatSlot(winPath, *scratch, a, r, pn, g)) {
+      if (aOpen) pA.end();
+      if (bOpen) pB.end();
+      return false;
+    }
+    activeCount = a;
+    revokedCount = r;
+    pendingCount = pn;
+    currentGeneration = g;
+    activeSlot = best.slotIdx;
+    if (activeCount > 0) memcpy(poles, scratch->poles, activeCount * sizeof(RegisteredPole));
+    if (revokedCount > 0) memcpy(revoked, scratch->revoked, revokedCount * sizeof(PermanentRevocationRecord));
+    if (pendingCount > 0) memcpy(pending, scratch->pending, pendingCount * sizeof(PendingRegistration));
+  } else
+#endif
+  {
+    Preferences &selP = (best.slotIdx == 0) ? pA : pB;
+    activeCount = best.act;
+    revokedCount = best.rev;
+    pendingCount = best.pend;
+    currentGeneration = best.gen;
+    activeSlot = best.slotIdx;
+    if (activeCount > 0) selP.getBytes("poles", poles, activeCount * sizeof(RegisteredPole));
+    if (revokedCount > 0) selP.getBytes("revoked", revoked, revokedCount * sizeof(PermanentRevocationRecord));
+    if (pendingCount > 0) selP.getBytes("pending", pending, pendingCount * sizeof(PendingRegistration));
   }
-
-  Preferences &selP = (selectedSlot == 0) ? pA : pB;
-  activeCount = (selectedSlot == 0) ? actA : actB;
-  revokedCount = (selectedSlot == 0) ? revA : revB;
-  pendingCount = (selectedSlot == 0) ? pendA : pendB;
-  currentGeneration = (selectedSlot == 0) ? genA : genB;
-  activeSlot = selectedSlot;
-
-  if (activeCount > 0) selP.getBytes("poles", poles, activeCount * sizeof(RegisteredPole));
-  if (revokedCount > 0) selP.getBytes("revoked", revoked, revokedCount * sizeof(PermanentRevocationRecord));
-  if (pendingCount > 0) selP.getBytes("pending", pending, pendingCount * sizeof(PendingRegistration));
 
   if (aOpen) pA.end();
   if (bOpen) pB.end();
+  sanitizeLegacyRevoked();
 
-  Serial.printf("[REGISTRY] ✅ Loaded Slot %c (Gen %u, Active: %u, Revoked: %u, Pending: %u)\n",
-                selectedSlot == 0 ? 'A' : 'B', currentGeneration, activeCount, revokedCount, pendingCount);
+  Serial.printf("[REGISTRY] ✅ Loaded %s Slot %c (Gen %u, Active: %u, Revoked: %u, Pending: %u)\n",
+                best.fromFfat ? "FFat" : "NVS",
+                activeSlot == 0 ? 'A' : 'B',
+                currentGeneration, activeCount, revokedCount, pendingCount);
   return true;
 #endif
 }

@@ -63,6 +63,45 @@ GwMeshCoordinator::GwMeshCoordinator()
   memset(lastPoleAutoPingMs, 0, sizeof(lastPoleAutoPingMs));
 }
 
+static PersistentNonceRecord gwNvsBank0;
+static PersistentNonceRecord gwNvsBank1;
+static uint32_t gwLastSavedCeiling = 0;
+static uint32_t gwLastSavedEpoch = 0;
+
+static void loadGatewayNonceBanks() {
+#if defined(ARDUINO)
+  Preferences p;
+  if (p.begin("mscb_gw_nonce", true)) {
+    if (p.getBytesLength("bank0") == sizeof(PersistentNonceRecord)) {
+      p.getBytes("bank0", &gwNvsBank0, sizeof(gwNvsBank0));
+    }
+    if (p.getBytesLength("bank1") == sizeof(PersistentNonceRecord)) {
+      p.getBytes("bank1", &gwNvsBank1, sizeof(gwNvsBank1));
+    }
+    p.end();
+  }
+#endif
+}
+
+static void syncGatewayNonceBanks() {
+#if defined(ARDUINO)
+  if (gwNvsBank0.persistentCeiling == gwLastSavedCeiling &&
+      gwNvsBank0.keyEpoch == gwLastSavedEpoch &&
+      gwNvsBank0.commitState == NONCE_STATE_COMMITTED &&
+      gwNvsBank1.commitState == NONCE_STATE_COMMITTED) {
+    return;
+  }
+  Preferences p;
+  if (p.begin("mscb_gw_nonce", false)) {
+    p.putBytes("bank0", &gwNvsBank0, sizeof(gwNvsBank0));
+    p.putBytes("bank1", &gwNvsBank1, sizeof(gwNvsBank1));
+    p.end();
+    gwLastSavedCeiling = gwNvsBank0.persistentCeiling;
+    gwLastSavedEpoch = gwNvsBank0.keyEpoch;
+  }
+#endif
+}
+
 bool GwMeshCoordinator::begin() {
   lastBeaconMs = millis();
   initialBeaconSent = false;
@@ -85,14 +124,14 @@ bool GwMeshCoordinator::begin() {
 #if defined(ARDUINO) && defined(ESP32)
   seqCounter = (uint16_t)((esp_random() & 0x7FFFU) | 1U);
 #endif
-  static PersistentNonceRecord gwNvsBank0;
-  static PersistentNonceRecord gwNvsBank1;
+  loadGatewayNonceBanks();
   if (!replayProtector.isTransmitterStorageReady()) {
     if (!replayProtector.initTransmitterStorage(&gwNvsBank0, &gwNvsBank1)) {
       replayProtector.reprovisionStorage(
           cmdSecurity.getActiveKeyEpoch() ? cmdSecurity.getActiveKeyEpoch() : 1,
           &gwNvsBank0, &gwNvsBank1);
     }
+    syncGatewayNonceBanks();
   }
   return true;
 }
@@ -977,6 +1016,14 @@ bool GwMeshCoordinator::processIncomingWireFrame(const MeshWireFrame &frame,
             // Terminal state check for this feeder
             if (isTerminalFeederAck(ack.ackState)) {
               trackedCommands[i].terminalAckMask |= fBit;
+              if ((trackedCommands[i].action == MSCB_FEEDER_ACT_DEACTIVATE ||
+                   trackedCommands[i].action == MSCB_FEEDER_ACT_REMOVE ||
+                   trackedCommands[i].action == MSCB_FEEDER_ACT_ACTIVATE) &&
+                  ack.feederId >= 1 && ack.feederId <= MSCB_FEEDERS_PER_POLE) {
+                gwRegistry.confirmFeederStatusAck(
+                    ack.poleId, ack.feederId,
+                    !isRejectedFeederAck(ack.ackState));
+              }
             }
 
             // Mark completed ONLY when ALL expected feeders have a terminal ACK
@@ -984,12 +1031,14 @@ bool GwMeshCoordinator::processIncomingWireFrame(const MeshWireFrame &frame,
                  trackedCommands[i].expectedMask) ==
                 trackedCommands[i].expectedMask) {
               trackedCommands[i].completed = true;
-              // ON needs physical contactor/aux proof; output drive alone is not success.
+              // ON/TOGGLE needs physical contactor/aux proof; OFF/DEACTIVATE/REMOVE/ACTIVATE stay de-energized.
+              bool expectsAux = (trackedCommands[i].action == MSCB_FEEDER_ACT_ON ||
+                                 trackedCommands[i].action == MSCB_FEEDER_ACT_TOGGLE);
               if (trackedCommands[i].rejectedMask != 0 ||
                   (trackedCommands[i].outputConfirmedMask &
                    trackedCommands[i].expectedMask) !=
                       trackedCommands[i].expectedMask ||
-                  (trackedCommands[i].action != 0 &&
+                  (expectsAux &&
                    (trackedCommands[i].auxConfirmedMask &
                     trackedCommands[i].expectedMask) !=
                        trackedCommands[i].expectedMask)) {

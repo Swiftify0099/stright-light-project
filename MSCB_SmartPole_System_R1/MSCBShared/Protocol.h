@@ -93,6 +93,15 @@ enum PacketType : uint8_t {
 #define MSCB_FEEDER_ID_ALL          0x00U  // Target all 6 feeders (staggered execution)
 #define MSCB_FEEDER_ID_GROUP_MASK   0xF0U  // Target group via groupMask bitfield
 
+enum FeederCommandAction : uint8_t {
+  MSCB_FEEDER_ACT_OFF        = 0,
+  MSCB_FEEDER_ACT_ON         = 1,
+  MSCB_FEEDER_ACT_TOGGLE     = 2,
+  MSCB_FEEDER_ACT_DEACTIVATE = 3, // Maintenance lock: force relay OFF and reject ON/schedules
+  MSCB_FEEDER_ACT_REMOVE     = 4, // Feeder delete/remove: force relay OFF and reject ON/schedules
+  MSCB_FEEDER_ACT_ACTIVATE   = 5  // Feeder restore/reactivate: clear lock, keep relay OFF
+};
+
 // =====================================================================
 //  FIXED BINARY PACKET HEADER (23 BYTES - R3.2.2)
 // =====================================================================
@@ -294,7 +303,7 @@ struct PktTimeSyncPayload {
 struct PktFeederCmdPayload {
   uint16_t targetPoleId;
   uint8_t  feederId;             // 1..6 or 0 for ALL
-  uint8_t  commandAction;        // 0=OFF, 1=ON, 2=TOGGLE
+  uint8_t  commandAction;        // FeederCommandAction (0=OFF,1=ON,2=TOGGLE,3=DEACTIVATE,4=REMOVE,5=ACTIVATE)
   uint8_t  groupMask;            // bitmask for group control (bits 0..5)
   uint32_t sequenceNumber;
   uint32_t expiryEpochSec;

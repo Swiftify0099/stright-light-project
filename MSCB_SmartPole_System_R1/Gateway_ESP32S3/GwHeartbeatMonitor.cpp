@@ -523,3 +523,35 @@ uint32_t GwHeartbeatMonitor::getLastSeen(uint16_t poleId) const {
   if (idx < 0) return 0;
   return statuses[idx].lastSeenEpoch;
 }
+
+void GwHeartbeatMonitor::removePole(uint16_t poleId) {
+  int idx = findIndex(poleId);
+  if (idx >= 0) {
+    if (statuses[idx].hasPendingAlert && alertsPendingCount > 0) {
+      alertsPendingCount--;
+    }
+    for (uint8_t i = (uint8_t)idx; i + 1 < statusCount; i++) {
+      statuses[i] = statuses[i + 1];
+    }
+    statusCount--;
+    memset(&statuses[statusCount], 0, sizeof(PoleHeartbeatStatus));
+  }
+
+  if (alertQueueCount > 0) {
+    GwAlertEvent kept[GW_ALERT_QUEUE_CAPACITY];
+    uint8_t keptCount = 0;
+    for (uint8_t k = 0; k < alertQueueCount; k++) {
+      uint8_t pos = (uint8_t)((alertQueueTail + k) % GW_ALERT_QUEUE_CAPACITY);
+      if (alertQueue[pos].poleId != poleId) {
+        kept[keptCount++] = alertQueue[pos];
+      }
+    }
+    memset(alertQueue, 0, sizeof(alertQueue));
+    for (uint8_t k = 0; k < keptCount; k++) {
+      alertQueue[k] = kept[k];
+    }
+    alertQueueTail = 0;
+    alertQueueCount = keptCount;
+    alertQueueHead = (uint8_t)(keptCount % GW_ALERT_QUEUE_CAPACITY);
+  }
+}

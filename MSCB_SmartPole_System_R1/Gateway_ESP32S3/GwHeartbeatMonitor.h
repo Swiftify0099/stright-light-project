@@ -132,8 +132,9 @@ public:
   uint32_t getAlertsDeduplicatedCount() const { return alertsDeduplicatedCount; }
   uint8_t  getPendingPolesCount() const;
 
-  // Record heartbeat ping received
+  // Record heartbeat ping received & lifecycle cleanup
   void onHeartbeatReceived(uint16_t poleId, uint32_t nowEpoch);
+  void removePole(uint16_t poleId);
 
 private:
   int findIndex(uint16_t poleId) const;
