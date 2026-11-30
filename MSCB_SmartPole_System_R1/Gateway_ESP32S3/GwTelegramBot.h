@@ -51,6 +51,25 @@
 // the 16-entry ACK tracker.
 #define GW_TG_NET_BATCH_INTERVAL_MS  800UL
 #define GW_TG_NET_BATCH_MAX_POLES    50
+#define GW_TG_CB_DEDUP_SIZE          12
+#define GW_TG_CB_DEBOUNCE_MS         2000UL
+#define GW_TG_CONFIRM_EXPIRY_MS      120000UL
+#define GW_TG_CONFIRM_SLOTS          8
+
+struct TgRecentCallback {
+  bool     used;
+  int64_t  chatId;
+  char     data[64];
+  uint32_t tsMs;
+};
+
+struct TgPendingActionConfirm {
+  bool     active;
+  bool     consumed;
+  int64_t  chatId;
+  char     execCb[40];
+  uint32_t issuedMs;
+};
 
 enum TgNotifyEventType : uint8_t {
   TG_EVT_NONE             = 0,
@@ -190,6 +209,9 @@ public:
   // Interactive Quick-Reply Screen Builders
   void showMainMenu(int64_t chatId);
   void showDashboard(int64_t chatId);
+  void showTopologyMenu(int64_t chatId, uint8_t page = 0);
+  void showSubGatewaysMenu(int64_t chatId, uint8_t page = 0);
+  void showSubGatewayDetail(int64_t chatId, uint16_t poleId);
   void showPolesMenu(int64_t chatId, uint8_t page = 0);
   void showPoleDetail(int64_t chatId, uint16_t poleId);
   void showPoleFeederList(int64_t chatId, uint16_t poleId, uint8_t page = 0);
@@ -197,6 +219,8 @@ public:
   void showVoltageDashboard(int64_t chatId, uint16_t poleId = 0);
   void showFeederPoleSelectMenu(int64_t chatId, uint8_t page = 0);
   void showFeederDashboard(int64_t chatId, uint16_t poleId = 0);
+  void showFeederGroupsMenu(int64_t chatId, uint8_t page = 0);
+  void showFeederGroupDetail(int64_t chatId, uint8_t feederId);
   void showRegistrationsMenu(int64_t chatId, uint8_t page = 0);
   void showWizardPrompt(int64_t chatId, const uint8_t mac[6]);
   void showParentReassignPoleSelect(int64_t chatId, uint8_t page = 0);
@@ -220,8 +244,8 @@ public:
   bool saveFeederNames();
   bool loadFeederNames();
 
-  // Network-wide Execution
-  void executeAllPolesNetworkWide(int64_t chatId, uint8_t action);
+  // Network-wide & Logical Feeder Circuit Execution
+  void executeAllPolesNetworkWide(int64_t chatId, uint8_t action, uint8_t feederId = 0);
   void serviceNetworkBatch();
 
   bool isOnline() const { return telegramOnline; }
@@ -283,16 +307,22 @@ private:
   bool     notifyMetaDirty;
   void     markNotifySlotDirty(uint8_t idx);
 
-  // Asynchronous network-wide dispatch state
+  // Asynchronous network-wide & feeder-circuit dispatch state
   bool     netBatchActive;
   int64_t  netBatchChatId;
   uint8_t  netBatchAction;
+  uint8_t  netBatchFeederId; // 0 = all 6 feeders (0x3F), 1..6 = specific Feeder circuit across poles
   uint16_t netBatchPoleIds[GW_TG_NET_BATCH_MAX_POLES];
   uint16_t netBatchTotal;
   uint16_t netBatchCursor;
   uint16_t netBatchDispatched;
   uint16_t netBatchFailed;
   uint32_t netBatchNextMs;
+
+  TgRecentCallback       recentCallbacks[GW_TG_CB_DEDUP_SIZE];
+  uint8_t                recentCallbackCursor;
+  TgPendingActionConfirm pendingConfirms[GW_TG_CONFIRM_SLOTS];
+  uint8_t                pendingConfirmCursor;
 
   TgTlsStatus tlsStatus;
 #if !defined(ARDUINO)
@@ -345,6 +375,14 @@ private:
   void buildPendingRegAlertKeyboard(const uint8_t mac[6], char* outKb, size_t maxLen, bool isRetry = false) const;
   void escapeJsonText(const char* src, char* dst, size_t maxLen) const;
   void formatParentLabel(uint16_t parentId, char* out, size_t maxLen) const;
+  const char* getPoleHealthEmoji(const RegisteredPole* p) const;
+  const char* getPoleHealthLabel(const RegisteredPole* p) const;
+  uint8_t countSubGwChildren(uint16_t poleId) const;
+  uint16_t stepActivePoleId(uint16_t currentPoleId, int8_t delta) const;
+  bool isDuplicateActionCallback(int64_t chatId, const char* cbData);
+  void armActionConfirm(int64_t chatId, const char* execCb);
+  bool consumeActionConfirm(int64_t chatId, const char* execCb, const char*& outErrMsg);
+  void cancelActionConfirms(int64_t chatId, const char* prefix = nullptr);
   bool respondIfAlreadyRegisteredOrRevoked(int64_t chatId, const uint8_t mac[6], bool allowRetryButton = true);
   void executePendingApproval(int64_t chatId, const uint8_t mac[6]);
 

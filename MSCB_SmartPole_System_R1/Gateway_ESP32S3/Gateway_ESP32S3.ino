@@ -20,10 +20,31 @@
   #include <FFat.h>
 #endif
 #include <esp_chip_info.h>
+#include <esp_task_wdt.h>
+#if __has_include(<esp_idf_version.h>)
+  #include <esp_idf_version.h>
+#endif
 #include "GwConfig.h"
 
 // Increase loopTask stack from default 8192 to 16384 bytes for Telegram JSON + LoRa + NVS/FFat safety margin
 SET_LOOP_TASK_STACK_SIZE(16384);
+
+static void initGatewayLoopWatchdog(uint32_t timeoutSec) {
+#if defined(ESP_IDF_VERSION_MAJOR) && (ESP_IDF_VERSION_MAJOR >= 5)
+  esp_task_wdt_config_t cfg = {};
+  cfg.timeout_ms = timeoutSec * 1000UL;
+  cfg.idle_core_mask = 0;
+  cfg.trigger_panic = true;
+  if (esp_task_wdt_reconfigure(&cfg) == ESP_ERR_INVALID_STATE) {
+    esp_task_wdt_init(&cfg);
+  }
+#else
+  esp_task_wdt_init(timeoutSec, true);
+#endif
+  if (esp_task_wdt_status(NULL) != ESP_OK) {
+    esp_task_wdt_add(NULL);
+  }
+}
 #include "GwBoardPins.h"
 #include "GwRadioDriver.h"
 #include "GwNodeRegistry.h"
@@ -214,13 +235,20 @@ void setup() {
 
   // Execute post-boot OTA self-tests if pending verification
   gwFwMgr.performBootSelfTest(psramOk, radioOk);
+
+  // Arm 15-second FreeRTOS Task Watchdog on Core 1 loopTask
+  initGatewayLoopWatchdog(15);
 }
 
 // =====================================================================
 //  MAIN OPERATIONAL LOOP (NON-BLOCKING SAFE TICKER)
 // =====================================================================
 void loop() {
+  esp_task_wdt_reset();
   uint32_t currentMs = millis();
+
+  // Attempt bounded LoRa transceiver recovery if SPI/IRQ state dropped
+  gwRadio.reinitIfUnavailable(30000UL);
 
   // 1. Service Mesh Coordinator & Radio Packet Dispatch
   gwMesh.service();
@@ -254,8 +282,10 @@ void loop() {
     static uint8_t s_logDivider = 0;
     if (++s_logDivider >= 10) {
       s_logDivider = 0;
-      Serial.printf("[GW_DIAG] Uptime=%lus Heap=%uB PSRAM=%uB | WIFI_CONNECTED=%s (%s) | GATEWAY_LORA_DETECTED=%s RX_READY=%s TX_READY=%s RegVer=0x%02X Status=%s\n",
+      Serial.printf("[GW_DIAG] Uptime=%lus Heap=%uB MinHeap=%uB StackFree=%uW PSRAM=%uB | WIFI_CONNECTED=%s (%s) | GATEWAY_LORA_DETECTED=%s RX_READY=%s TX_READY=%s RegVer=0x%02X Status=%s\n",
                     (currentMs - s_bootTimeMs) / 1000UL, ESP.getFreeHeap(),
+                    ESP.getMinFreeHeap(),
+                    (unsigned)uxTaskGetStackHighWaterMark(NULL),
                     psramFound() ? ESP.getFreePsram() : 0,
                     gwWifi.isConnected() ? "YES" : "NO",
                     wifiStateToString(gwWifi.getState()),

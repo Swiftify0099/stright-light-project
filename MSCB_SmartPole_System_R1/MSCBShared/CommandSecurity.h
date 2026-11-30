@@ -249,6 +249,29 @@ public:
     const uint8_t localMac[6]
   ) const;
 
+  // Gateway-Coordinated Parent Reassignment & ACK Authentication (P6)
+  bool createSetParentCommand(
+    uint16_t targetPoleId,
+    uint16_t newParentId,
+    uint16_t backupParentId,
+    uint8_t  expectedRank,
+    uint8_t  lockHoldSec,
+    uint32_t expiryEpochSec,
+    PktSetParentCmdPayload &outPkt
+  );
+  CommandAuthResult verifySetParentCommand(
+    const PktSetParentCmdPayload &pkt,
+    uint16_t localNodeId,
+    uint32_t currentEpochSec
+  );
+  bool computeSetParentAckAuth(
+    const PktSetParentAckPayload &ack,
+    uint8_t outAuthTag[32]
+  ) const;
+  bool verifySetParentAckAuth(
+    const PktSetParentAckPayload &ack
+  ) const;
+
   // Non-secret key fingerprint (e.g. CRC16 hex, NEVER prints raw key bytes!)
   void getKeyFingerprint(char* outBuf, size_t maxLen) const;
 

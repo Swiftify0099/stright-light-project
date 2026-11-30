@@ -291,6 +291,10 @@ bool GwHeartbeatMonitor::hasHealthyAlternateRoute(const RegisteredPole* pole) co
   return false;
 }
 
+static inline bool hbEpochsInSameDomain(uint32_t a, uint32_t b) {
+  return (a == 0) || (b == 0) || ((a >= 1700000000UL) == (b >= 1700000000UL));
+}
+
 bool GwHeartbeatMonitor::recordOrUpdateTransitionAlert(uint8_t idx, uint16_t poleId,
                                                        PoleHealthStateMonitor targetState,
                                                        uint32_t durationSec, uint16_t parentId,
@@ -298,6 +302,7 @@ bool GwHeartbeatMonitor::recordOrUpdateTransitionAlert(uint8_t idx, uint16_t pol
   if (idx >= statusCount) return false;
   bool reportedUpdated = false;
   bool cooldownOk = (statuses[idx].lastAlertEpoch == 0) ||
+                    !hbEpochsInSameDomain(statuses[idx].lastAlertEpoch, nowEpoch) ||
                     (nowEpoch >= statuses[idx].lastAlertEpoch + alertCooldownSec);
 
   if (statuses[idx].reportedState != targetState && cooldownOk) {
@@ -413,6 +418,7 @@ void GwHeartbeatMonitor::drainPendingAlerts(uint32_t nowEpoch) {
     if (statuses[i].hasPendingAlert) {
       if (alertQueueCount >= GW_ALERT_QUEUE_CAPACITY) break;
       bool cooldownOk = (statuses[i].lastAlertEpoch == 0) ||
+                        !hbEpochsInSameDomain(statuses[i].lastAlertEpoch, evalEpoch) ||
                         (evalEpoch >= statuses[i].lastAlertEpoch + alertCooldownSec);
       if (cooldownOk) {
         if (queueAlert(statuses[i].poleId, statuses[i].pendingState,
@@ -530,6 +536,12 @@ void GwHeartbeatMonitor::checkHealth(uint32_t nowEpoch) {
                              ? (upNowSec - statuses[idx].stateChangeTimestamp)
                              : 0;
         statuses[idx].stateChangeTimestamp = (nowEpoch > scAge) ? (nowEpoch - scAge) : nowEpoch;
+      }
+      if (statuses[idx].lastAlertEpoch > 0 && statuses[idx].lastAlertEpoch < 1700000000UL) {
+        uint32_t alAge = (upNowSec >= statuses[idx].lastAlertEpoch)
+                             ? (upNowSec - statuses[idx].lastAlertEpoch)
+                             : 0;
+        statuses[idx].lastAlertEpoch = (nowEpoch > alAge) ? (nowEpoch - alAge) : nowEpoch;
       }
     }
 

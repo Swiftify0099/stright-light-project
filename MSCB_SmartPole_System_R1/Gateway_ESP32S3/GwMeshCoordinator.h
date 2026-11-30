@@ -137,6 +137,10 @@ public:
                                  uint16_t dstAddr = MSCB_BROADCAST_NODE_ID,
                                  uint16_t nextHop = 0);
   bool pollRestoreCompletedNotice(uint8_t outMac[6], uint16_t &outFormerPoleId);
+  uint16_t resolveCurrentDownlinkHop(uint16_t poleId) const;
+  bool sendSetParentCommand(uint16_t poleId, uint16_t newParentId,
+                            uint16_t initialNextHopOverride = 0,
+                            uint8_t lockHoldSec = 120);
   void serviceControlRetries();
 
   // Packet Processing

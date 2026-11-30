@@ -206,8 +206,8 @@ void GwMeshCoordinator::service() {
     }
   }
 
-  // 2. Poll Radio for incoming packets
-  if (gwRadio.hasPacket()) {
+  // 2. Poll Radio for incoming packets (bounded max 4 per tick so bursts never starve loop)
+  for (uint8_t rx = 0; rx < 4 && gwRadio.hasPacket(); rx++) {
     MeshWireFrame frame;
     int16_t rssi = 0;
     int8_t snr = 0;
@@ -665,6 +665,12 @@ bool GwMeshCoordinator::processIncomingWireFrame(const MeshWireFrame &frame,
         if (firstConfirm || wasDown) {
           gwSchedule.requestMeshTimeSyncSoon(800UL);
         }
+        uint16_t authPar = gwRegistry.getAuthorizedParentTarget(hb.poleId);
+        if (authPar != 0 && authPar != MSCB_GATEWAY_NODE_ID &&
+            authPar != hb.primaryParent &&
+            gwHeartbeat.isPoleConfirmedOffline(authPar)) {
+          gwRegistry.clearStaleParentLockIfNeeded(hb.poleId);
+        }
         gwRegistry.updateNodeTelemetry(
             hb.poleId, hb.primaryParent, hb.backupParent, hb.rank,
             hb.feederStateMask, hb.auxFeedbackMask, hb.mcbStatusMask,
@@ -935,6 +941,40 @@ bool GwMeshCoordinator::processIncomingWireFrame(const MeshWireFrame &frame,
               (pendingControls[c].poleId == ack.poleId || memcmp(pendingControls[c].mac, ack.macAddress, 6) == 0)) {
             pendingControls[c].inUse = false;
           }
+        }
+      }
+      break;
+    }
+
+    case PKT_CMD_SET_PARENT_ACK: {
+      if (frame.header.payloadLen >= sizeof(PktSetParentAckPayload)) {
+        PktSetParentAckPayload ack;
+        memcpy(&ack, frame.payload, sizeof(PktSetParentAckPayload));
+        if (!cmdSecurity.isKeyProvisioned() ||
+            !mscbIsValidAssignedPoleId(ack.poleId) ||
+            ack.poleId != frame.header.srcAddress ||
+            !cmdSecurity.verifySetParentAckAuth(ack)) {
+          hmacFailureCount++;
+          Serial.printf("[SECURITY] ❌ Unauthenticated PKT_CMD_SET_PARENT_ACK from 0x%04X rejected!\n",
+                        (unsigned)frame.header.srcAddress);
+          break;
+        }
+        for (uint8_t c = 0; c < GW_MAX_PENDING_CTRL; c++) {
+          if (pendingControls[c].inUse &&
+              pendingControls[c].type == PKT_CMD_SET_PARENT &&
+              pendingControls[c].poleId == ack.poleId) {
+            pendingControls[c].inUse = false;
+          }
+        }
+        if (ack.status == SET_PARENT_ACK_ACCEPTED) {
+          if (gwRegistry.confirmParentReassignAck(ack.poleId, ack.appliedParentId,
+                                                  ack.appliedRank, ack.backupParentId)) {
+            Serial.printf("[MESH] 🌲 Pole 0x%04X confirmed SET_PARENT ACK -> parent 0x%04X (rank %u)\n",
+                          (unsigned)ack.poleId, (unsigned)ack.appliedParentId, (unsigned)ack.appliedRank);
+          }
+        } else {
+          Serial.printf("[MESH] ⚠️ Pole 0x%04X rejected SET_PARENT (status=%u)\n",
+                        (unsigned)ack.poleId, (unsigned)ack.status);
         }
       }
       break;
@@ -1287,6 +1327,17 @@ uint16_t GwMeshCoordinator::resolveDownlinkFirstHop(
     if (par == 0 || par == MSCB_GATEWAY_NODE_ID) {
       return curr->poleId;
     }
+    if (par != MSCB_GATEWAY_NODE_ID &&
+        gwHeartbeat.isPoleConfirmedOffline(par) &&
+        curr->backupParent != 0 &&
+        curr->backupParent != curr->poleId &&
+        curr->backupParent != par &&
+        !gwHeartbeat.isPoleConfirmedOffline(curr->backupParent)) {
+      par = curr->backupParent;
+      if (par == MSCB_GATEWAY_NODE_ID) {
+        return curr->poleId;
+      }
+    }
     bool cycle = false;
     for (uint8_t v = 0; v < vCnt; v++) {
       if (visited[v] == curr->poleId) {
@@ -1368,6 +1419,93 @@ bool GwMeshCoordinator::pollRestoreCompletedNotice(uint8_t outMac[6], uint16_t &
   outFormerPoleId = restoreNoticeFormerId;
   restoreNoticePending = false;
   return true;
+}
+
+uint16_t GwMeshCoordinator::resolveCurrentDownlinkHop(uint16_t poleId) const {
+  RegisteredPole *p = const_cast<GwNodeRegistry &>(gwRegistry).findPoleById(poleId);
+  return resolveDownlinkFirstHop(poleId, p);
+}
+
+bool GwMeshCoordinator::sendSetParentCommand(uint16_t poleId, uint16_t newParentId,
+                                             uint16_t initialNextHopOverride,
+                                             uint8_t lockHoldSec) {
+  if (!cmdSecurity.isKeyProvisioned() || !mscbIsValidAssignedPoleId(poleId) ||
+      newParentId == 0 || newParentId == poleId) {
+    return false;
+  }
+  RegisteredPole *targetPole = gwRegistry.findPoleById(poleId);
+  if (!targetPole) return false;
+
+  uint8_t expectedRank = 1;
+  if (newParentId != MSCB_GATEWAY_NODE_ID) {
+    const RegisteredPole *par = gwRegistry.findActivePoleById(newParentId);
+    if (!par || par->rank == 0 || par->rank >= GW_MESH_MAX_HOPS) {
+      return false;
+    }
+    expectedRank = (uint8_t)(par->rank + 1U);
+  }
+  if (expectedRank == 0 || expectedRank > GW_MESH_MAX_HOPS) return false;
+
+  uint16_t bkpParent = targetPole->backupParent;
+  if (bkpParent == newParentId || bkpParent == poleId || bkpParent >= MSCB_EPHEMERAL_JOIN_MIN) {
+    bkpParent = 0;
+  }
+
+  uint32_t currentUtc = gwSchedule.getEpoch();
+  uint32_t expiryUtc = (currentUtc >= 1700000000UL) ? (currentUtc + 60) : 0;
+
+  PktSetParentCmdPayload cmd;
+  if (!cmdSecurity.createSetParentCommand(poleId, newParentId, bkpParent,
+                                          expectedRank, lockHoldSec, expiryUtc, cmd)) {
+    return false;
+  }
+
+  // Queue bounded retry tracker until pole confirms PKT_CMD_SET_PARENT_ACK
+  int slot = -1;
+  for (uint8_t i = 0; i < GW_MAX_PENDING_CTRL; i++) {
+    if (pendingControls[i].inUse &&
+        pendingControls[i].type == PKT_CMD_SET_PARENT &&
+        pendingControls[i].poleId == poleId) {
+      slot = (int)i;
+      break;
+    }
+    if (!pendingControls[i].inUse && slot < 0) slot = (int)i;
+  }
+  if (slot >= 0) {
+    pendingControls[slot].inUse = true;
+    pendingControls[slot].type = PKT_CMD_SET_PARENT;
+    pendingControls[slot].poleId = poleId;
+    memcpy(pendingControls[slot].mac, targetPole->mac, 6);
+    pendingControls[slot].nextHop = newParentId;
+    pendingControls[slot].txId = ((uint32_t)expectedRank << 8) | (uint32_t)lockHoldSec;
+    memset(pendingControls[slot].reason, 0, sizeof(pendingControls[slot].reason));
+    pendingControls[slot].attempts = 1;
+    pendingControls[slot].lastAttemptMs = millis();
+  }
+
+  MeshWireFrame frame;
+  memset(&frame, 0, sizeof(MeshWireFrame));
+  frame.header.magic[0] = MSCB_PROTOCOL_MAGIC_0;
+  frame.header.magic[1] = MSCB_PROTOCOL_MAGIC_1;
+  frame.header.version = MSCB_PROTOCOL_VERSION;
+  frame.header.type = PKT_CMD_SET_PARENT;
+  frame.header.priority = PRIO_CRITICAL;
+  frame.header.hopCount = 0;
+  frame.header.maxHops = GW_MESH_MAX_HOPS;
+  frame.header.seqNumber = seqCounter++;
+  frame.header.srcAddress = MSCB_GATEWAY_NODE_ID;
+  frame.header.dstAddress = poleId;
+  uint16_t resolvedHop =
+      (initialNextHopOverride != 0 && initialNextHopOverride != MSCB_GATEWAY_NODE_ID &&
+       initialNextHopOverride < MSCB_EPHEMERAL_JOIN_MIN)
+          ? initialNextHopOverride
+          : resolveDownlinkFirstHop(poleId, targetPole);
+  frame.header.nextHop = resolvedHop ? resolvedHop : poleId;
+  frame.header.previousHopAddress = MSCB_GATEWAY_NODE_ID;
+  frame.header.payloadLen = sizeof(PktSetParentCmdPayload);
+  memcpy(frame.payload, &cmd, sizeof(PktSetParentCmdPayload));
+  frame.header.hopAuthToken = cmdSecurity.computeFrameHopAuthToken(frame);
+  return gwRadio.sendPacket(frame);
 }
 
 bool GwMeshCoordinator::sendDownlinkPacket(uint16_t targetPoleId,
@@ -1937,6 +2075,22 @@ void GwMeshCoordinator::serviceControlRetries() {
                                (const uint8_t *)&cmd, sizeof(cmd), PRIO_CRITICAL)) {
           gwRegistry.markRevokeSent(pendingControls[i].mac, pendingControls[i].poleId);
         }
+      }
+    } else if (pendingControls[i].type == PKT_CMD_SET_PARENT) {
+      RegisteredPole *tp = gwRegistry.findPoleById(pendingControls[i].poleId);
+      uint16_t newPar = pendingControls[i].nextHop;
+      uint8_t expRank = (uint8_t)((pendingControls[i].txId >> 8) & 0xFFU);
+      uint8_t holdSec = (uint8_t)(pendingControls[i].txId & 0xFFU);
+      uint16_t bkp = (tp && tp->backupParent != newPar && tp->backupParent != pendingControls[i].poleId)
+                         ? tp->backupParent
+                         : 0;
+      uint32_t currentUtc = gwSchedule.getEpoch();
+      uint32_t expiryUtc = (currentUtc >= 1700000000UL) ? (currentUtc + 60) : 0;
+      PktSetParentCmdPayload cmd;
+      if (cmdSecurity.createSetParentCommand(pendingControls[i].poleId, newPar, bkp,
+                                             expRank, holdSec, expiryUtc, cmd)) {
+        sendDownlinkPacket(pendingControls[i].poleId, PKT_CMD_SET_PARENT,
+                           (const uint8_t *)&cmd, sizeof(cmd), PRIO_CRITICAL);
       }
     }
   }

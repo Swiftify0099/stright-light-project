@@ -54,6 +54,13 @@
 #define MESH_MAX_TRACKED_CHILDREN 12
 #define MESH_CHILD_SUSPECTED_MS 45000UL // 45 seconds without packet = suspected
 #define MESH_CHILD_TIMEOUT_MS 90000UL   // 90 seconds without packet = offline
+#define MESH_PARENT_SWITCH_HOLD_DOWN_MS 60000UL // Min hold-down between voluntary parent switches
+#define MESH_PARENT_HYSTERESIS_MARGIN   15      // Min composite score improvement required to switch
+#define MESH_BEACON_CONFIRM_COUNT       2       // Consecutive packets needed before voluntary upgrade
+#define MESH_FAILED_PARENT_COOLDOWN_MS  120000UL // Penalty window for recently failed parent
+#define MESH_GW_DIRECT_MIN_RSSI         (-90)   // Direct Gateway link considered sufficient
+#define MESH_GW_DIRECT_MIN_SNR          (-5)
+#define MESH_LINK_FAIL_PROACTIVE_THRESHOLD 3    // Consecutive TX/ACK failures triggering proactive failover
 
 enum NodeRoutingState : uint8_t {
   ROUTING_UNINITIALIZED = 0,
@@ -121,9 +128,15 @@ struct MeshNeighbor {
   uint16_t primaryParent;
   int16_t lastRssi;
   int8_t lastSnr;
+  int16_t emaRssi;
+  int8_t emaSnr;
+  uint8_t capacitySlotsFree;
+  uint16_t txAttempts;
+  uint16_t txFailures;
+  uint8_t consecutiveTxFailures;
   uint32_t lastSeenMs;
   uint16_t packetsReceived;
-  int16_t linkScore; // Calculated metric
+  int16_t linkScore; // Calculated composite score
 };
 
 struct DupCacheEntry {
@@ -151,10 +164,15 @@ public:
 
   // Parent Selection & Failover
   void updateNeighborsFromBeacon(uint16_t sender, uint8_t rank,
-                                 uint16_t priParent, int16_t rssi, int8_t snr);
+                                 uint16_t priParent, int16_t rssi, int8_t snr,
+                                 uint8_t capacitySlotsFree = 255);
   bool selectBestParents();
   void triggerFailover();
   void declareOrphan();
+  void reportParentDeliveryOutcome(uint16_t parentId, bool success);
+  bool applyAuthorizedParentAssignment(uint16_t newParentId, uint8_t expectedRank,
+                                       uint16_t bkpParentId = 0, uint8_t lockHoldSec = 120);
+  bool handleSetParentCommand(const PktSetParentCmdPayload &cmd);
 
   // Child Node Tracking (Parent monitors children)
   void onChildPacketReceived(uint16_t childId, uint32_t seq, int16_t rssi = 0,
@@ -224,6 +242,11 @@ private:
   int findNeighborIndex(uint16_t nodeAddr) const;
   void removeNeighbor(uint16_t nodeAddr);
   int16_t calculateLinkScore(int16_t rssi, int8_t snr, uint8_t rank) const;
+  int16_t calculateNeighborScore(const MeshNeighbor &n, uint32_t nowMs) const;
+  bool canVoluntarilySwitchParent(int candIdx, int curPriIdx, uint32_t nowMs) const;
+  void recordFailedParentCooldown(uint16_t parentId, uint32_t nowMs);
+  void clearFailedParentCooldown(uint16_t parentId);
+  bool isParentInCooldown(uint16_t parentId, uint32_t nowMs) const;
   bool wouldCreateCycle(uint16_t candidateNode) const;
   void recordKnownDescendant(uint16_t nodeId, uint16_t viaChildId);
   void removeKnownDescendant(uint16_t nodeId);
@@ -246,6 +269,15 @@ private:
   uint32_t lastPrimaryBeaconTs;
   bool routeChangeHeartbeatPending;
   uint32_t lastRouteChangeHeartbeatMs;
+  uint32_t lastParentSwitchMs;
+  uint32_t adminHoldUntilMs;
+  uint32_t lastOrphanRecoveryMs;
+  static const uint8_t MESH_MAX_FAILED_COOLDOWNS = 4;
+  struct FailedParentCooldown {
+    uint16_t nodeId;
+    uint32_t untilMs;
+  };
+  FailedParentCooldown failedCooldowns[MESH_MAX_FAILED_COOLDOWNS];
   uint32_t packetsForwarded;
   uint32_t packetsDropped;
   uint32_t packetsDroppedSelfLoop;

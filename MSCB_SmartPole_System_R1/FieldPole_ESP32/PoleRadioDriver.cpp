@@ -52,14 +52,15 @@ PoleRadioDriver poleRadio;
 PoleRadioDriver::PoleRadioDriver() :
   pinNss(POLE_LORA_NSS_PIN), pinRst(POLE_LORA_RST_PIN), pinDio0(POLE_LORA_DIO0_PIN),
 #if defined(ARDUINO)
-  radioDetected(false), rxReady(false), txReady(false), lastVersionReg(0x00),
+  radioDetected(false), rxReady(false), txReady(false), spiInitialized(false), lastVersionReg(0x00),
 #else
-  radioDetected(true), rxReady(true), txReady(true), lastVersionReg(0x12),
+  radioDetected(true), rxReady(true), txReady(true), spiInitialized(false), lastVersionReg(0x12),
   forceTxFail(false), mockVersionReg(0x12),
   capTxHead(0), capTxTail(0), capTxCount(0),
 #endif
   packetsTx(0), packetsRx(0), crcErrors(0), txFailures(0),
   dio0FallbackHits(0), lastReinitAttemptMs(0), lastIrqPollMs(0),
+  consecutiveTxTimeouts(0),
   lastRssi(-120), lastSnr(0)
 {
 }
@@ -120,6 +121,7 @@ void PoleRadioDriver::setModeRxContinuous() {
 
 bool PoleRadioDriver::begin() {
   lastReinitAttemptMs = millis();
+  consecutiveTxTimeouts = 0;
   rxReady = false;
   txReady = false;
 #if defined(ARDUINO)
@@ -130,7 +132,10 @@ bool PoleRadioDriver::begin() {
   digitalWrite(pinRst, HIGH);
 
   pinMode(pinDio0, INPUT);
-  SPI.begin(POLE_LORA_SCK_PIN, POLE_LORA_MISO_PIN, POLE_LORA_MOSI_PIN);
+  if (!spiInitialized) {
+    SPI.begin(POLE_LORA_SCK_PIN, POLE_LORA_MISO_PIN, POLE_LORA_MOSI_PIN);
+    spiInitialized = true;
+  }
 #endif
 
   resetRadio();
@@ -343,20 +348,34 @@ bool PoleRadioDriver::sendPacket(const MeshWireFrame &frame) {
   writeRegister(REG_IRQ_FLAGS, 0xFF);
   writeRegister(REG_OP_MODE, MODE_LONG_RANGE_MODE | MODE_LOW_FREQ_ON | MODE_TX);
 
+  // Yield-friendly TxDone wait (checks DIO0 first, sleeps 1ms between SPI polls so FreeRTOS WDT stays healthy)
   uint32_t startMs = millis();
-  while ((readRegister(REG_IRQ_FLAGS) & IRQ_TX_DONE_MASK) == 0) {
-    if (millis() - startMs > 2000) {
+  while ((digitalRead(pinDio0) != HIGH) &&
+         ((readRegister(REG_IRQ_FLAGS) & IRQ_TX_DONE_MASK) == 0)) {
+    if ((uint32_t)(millis() - startMs) > 2000UL) {
       txFailures++;
       txReady = false;
+      if (consecutiveTxTimeouts < 255) consecutiveTxTimeouts++;
       writeRegister(REG_IRQ_FLAGS, 0xFF);
       setModeStandby();
       setModeRxContinuous();
+      if (consecutiveTxTimeouts >= 2) {
+        begin();
+      }
       return false;
     }
-    yield();
+    delay(1);
+  }
+  if ((readRegister(REG_IRQ_FLAGS) & IRQ_TX_DONE_MASK) == 0) {
+    uint32_t latchStart = millis();
+    while ((readRegister(REG_IRQ_FLAGS) & IRQ_TX_DONE_MASK) == 0 &&
+           (uint32_t)(millis() - latchStart) < 50UL) {
+      delay(1);
+    }
   }
 
   writeRegister(REG_IRQ_FLAGS, 0xFF);
+  consecutiveTxTimeouts = 0;
   packetsTx++;
   txReady = true;
   setModeRxContinuous();

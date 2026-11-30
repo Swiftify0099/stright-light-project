@@ -60,9 +60,11 @@ GwRadioDriver::GwRadioDriver() :
   radioDetected(true), rxReady(true), txReady(true), spiInitialized(false),
   lastVersionReg(0x12),
   forceTxFail(false), mockVersionReg(0x12),
+  capTxHead(0), capTxTail(0), capTxCount(0),
 #endif
   packetsTx(0), packetsRx(0), crcErrors(0), txFailures(0),
   dio0FallbackHits(0), lastReinitAttemptMs(0), lastIrqPollMs(0),
+  consecutiveTxTimeouts(0),
   lastRssi(-120), lastSnr(0)
 #if defined(ARDUINO)
   , loraSpi(FSPI)
@@ -120,6 +122,7 @@ void GwRadioDriver::setModeRxContinuous() {
 
 bool GwRadioDriver::begin() {
   lastReinitAttemptMs = millis();
+  consecutiveTxTimeouts = 0;
   rxReady = false;
   txReady = false;
 #if defined(ARDUINO)
@@ -365,24 +368,38 @@ bool GwRadioDriver::sendPacket(const MeshWireFrame &frame) {
   writeRegister(REG_IRQ_FLAGS, 0xFF);
   writeRegister(REG_OP_MODE, MODE_LONG_RANGE_MODE | MODE_LOW_FREQ_ON | MODE_TX);
 
-  // Wait for TxDone
+  // Yield-friendly TxDone wait (checks DIO0 first, sleeps 1ms between SPI polls so FreeRTOS WDT stays healthy)
   uint32_t startMs = millis();
-  while ((readRegister(REG_IRQ_FLAGS) & IRQ_TX_DONE_MASK) == 0) {
-    if (millis() - startMs > 2000) {
-      // Timeout
+  while ((digitalRead(GW_LORA_DIO0_PIN) != HIGH) &&
+         ((readRegister(REG_IRQ_FLAGS) & IRQ_TX_DONE_MASK) == 0)) {
+    if ((uint32_t)(millis() - startMs) > 2000UL) {
+      // Timeout recovery
       txFailures++;
       txReady = false;
+      if (consecutiveTxTimeouts < 255) consecutiveTxTimeouts++;
       writeRegister(REG_IRQ_FLAGS, 0xFF);
       setModeStandby();
       setModeRxContinuous();
+      if (consecutiveTxTimeouts >= 2) {
+        begin();
+      }
       return false;
     }
-    yield();
+    delay(1);
+  }
+  if ((readRegister(REG_IRQ_FLAGS) & IRQ_TX_DONE_MASK) == 0) {
+    // DIO0 high transient guard: wait briefly for TxDone latch
+    uint32_t latchStart = millis();
+    while ((readRegister(REG_IRQ_FLAGS) & IRQ_TX_DONE_MASK) == 0 &&
+           (uint32_t)(millis() - latchStart) < 50UL) {
+      delay(1);
+    }
   }
 
   // Clear IRQ flags
   writeRegister(REG_IRQ_FLAGS, 0xFF);
 
+  consecutiveTxTimeouts = 0;
   packetsTx++;
   txReady = true;
   setModeRxContinuous();
@@ -395,6 +412,13 @@ bool GwRadioDriver::sendPacket(const MeshWireFrame &frame) {
   }
   txReady = true;
   packetsTx++;
+  capTxQueue[capTxTail] = frame;
+  capTxTail = (uint8_t)((capTxTail + 1) % CAP_TX_QUEUE_SIZE);
+  if (capTxCount < CAP_TX_QUEUE_SIZE) {
+    capTxCount++;
+  } else {
+    capTxHead = capTxTail;
+  }
   return true;
 #endif
 }

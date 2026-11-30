@@ -174,6 +174,7 @@ void PoleHeartbeatSender::handleHeartbeatAck(const PktHeartbeatAckPayload &ack) 
       Serial.println(F("[REGISTRATION] ⚠️ Gateway reports unknown node. Resetting local registration."));
       poleRegClient.clearRegistration(false);
     } else if (ack.ackStatus == HB_ACK_OK || ack.ackStatus == HB_ACK_CONFIG_OUTDATED) {
+      poleMesh.reportParentDeliveryOutcome(poleMesh.getPrimaryParent(), true);
       if (poleRegClient.getState() == REG_CLIENT_WAITING_FOR_HANDSHAKE ||
           poleRegClient.getState() == REG_CLIENT_APPROVAL_RECEIVED ||
           poleStorage.getRegState() == REG_CLIENT_WAITING_FOR_HANDSHAKE) {

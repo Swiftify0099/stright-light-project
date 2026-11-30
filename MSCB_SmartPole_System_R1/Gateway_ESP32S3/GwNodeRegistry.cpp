@@ -2503,6 +2503,75 @@ void GwNodeRegistry::recordElectricalFault(uint16_t poleId, uint8_t alertCode, u
   }
 }
 
+uint16_t GwNodeRegistry::getAuthorizedParentTarget(uint16_t poleId) const {
+  for (uint8_t i = 0; i < activeCount && i < GW_MAX_MANAGED_POLES; i++) {
+    if (poles[i].poleId == poleId) {
+      return authorizedParentTarget[i];
+    }
+  }
+  return 0;
+}
+
+void GwNodeRegistry::clearStaleParentLockIfNeeded(uint16_t poleId) {
+  RegisteredPole *pole = findPoleById(poleId);
+  if (!pole) return;
+  int idx = (int)(pole - poles);
+  if (idx >= 0 && idx < GW_MAX_MANAGED_POLES) {
+    authorizedParentTarget[idx] = 0;
+    authorizedRejectedOldParent[idx] = 0;
+  }
+}
+
+bool GwNodeRegistry::confirmParentReassignAck(uint16_t poleId, uint16_t appliedParentId,
+                                              uint8_t appliedRank, uint16_t backupParentId) {
+  RegisteredPole *pole = findPoleById(poleId);
+  if (!pole) return false;
+  if (!isValidEligibleParent(appliedParentId, poleId) ||
+      wouldCreateTopologyCycle(poleId, appliedParentId)) {
+    return false;
+  }
+
+  uint8_t calcRank = 1;
+  if (appliedParentId != MSCB_GATEWAY_NODE_ID) {
+    const RegisteredPole *par = findActivePoleById(appliedParentId);
+    if (!par) return false;
+    calcRank = (par->rank < 254) ? (uint8_t)(par->rank + 1) : 2;
+  }
+  uint8_t effRank = (appliedRank >= 1 && appliedRank <= MSCB_DEFAULT_MAX_HOPS && appliedRank == calcRank)
+                        ? appliedRank
+                        : calcRank;
+  if ((uint16_t)effRank + (uint16_t)getSubtreeMaxDepth(poleId) > MSCB_DEFAULT_MAX_HOPS) {
+    return false;
+  }
+
+  bool changed = (pole->primaryParent != appliedParentId || pole->rank != effRank);
+  pole->primaryParent = appliedParentId;
+  pole->rank = effRank;
+  pole->lastSeenTimestamp = millis() / 1000;
+  if (backupParentId != 0 &&
+      backupParentId != appliedParentId &&
+      backupParentId != poleId &&
+      isValidEligibleParent(backupParentId, poleId) &&
+      !wouldCreateTopologyCycle(poleId, backupParentId)) {
+    pole->backupParent = backupParentId;
+  } else if (pole->backupParent == appliedParentId || pole->backupParent == poleId) {
+    pole->backupParent = 0;
+  }
+
+  int idx = (int)(pole - poles);
+  if (idx >= 0 && idx < GW_MAX_MANAGED_POLES &&
+      authorizedParentTarget[idx] == appliedParentId) {
+    authorizedParentTarget[idx] = 0;
+    authorizedRejectedOldParent[idx] = 0;
+  }
+
+  refreshDescendantTopology(poleId);
+  if (changed) {
+    saveRegistry();
+  }
+  return true;
+}
+
 #if !defined(ARDUINO)
 struct SimulatedSlot {
   RegistrySlotHeader header;

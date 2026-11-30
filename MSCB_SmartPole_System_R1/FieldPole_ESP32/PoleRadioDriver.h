@@ -117,6 +117,7 @@ private:
   bool     radioDetected;
   bool     rxReady;
   bool     txReady;
+  bool     spiInitialized;
   uint8_t  lastVersionReg;
 #if !defined(ARDUINO)
   bool     forceTxFail;
@@ -134,6 +135,7 @@ private:
   uint32_t dio0FallbackHits;
   uint32_t lastReinitAttemptMs;
   uint32_t lastIrqPollMs;
+  uint8_t  consecutiveTxTimeouts;
   int16_t  lastRssi;
   int8_t   lastSnr;
 };

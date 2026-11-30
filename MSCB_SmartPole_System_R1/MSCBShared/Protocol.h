@@ -82,6 +82,8 @@ enum PacketType : uint8_t {
   PKT_CMD_RESTORE_CHALLENGE    = 0x28, // Gateway sends signed one-time restore challenge to locked Pole
   PKT_CMD_RESTORE_ACK          = 0x29, // Revoked Pole returns signed challenge response to Gateway
   PKT_CMD_RESTORE_COMPLETE     = 0x2A, // Gateway confirms recovery authorization complete
+  PKT_CMD_SET_PARENT           = 0x2B, // Gateway directs Field Pole to adopt authorized uplink parent
+  PKT_CMD_SET_PARENT_ACK       = 0x2C, // Field Pole confirms or rejects parent reassignment
 
   // Diagnostic & Maintenance
   PKT_DIAG_PING                = 0x30, // Link-budget round-trip measurement
@@ -286,6 +288,37 @@ struct PktRestoreCompletePayload {
   uint32_t keyEpoch;
   uint8_t  status;             // 0 = RESTORE_UNLOCKED_REJOIN, 1 = REJECTED
   uint32_t timestamp;
+  uint8_t  hmacTag[32];
+};
+
+struct PktSetParentCmdPayload {
+  uint16_t networkId;          // MSCB_CMD_NETWORK_MAGIC (0x4D53)
+  uint16_t gatewayNodeId;      // MSCB_GATEWAY_NODE_ID (0x0001)
+  uint16_t targetPoleId;       // Destination Field Pole ID
+  uint16_t newParentId;        // Gateway (0x0001) or eligible Sub-Gateway ID
+  uint16_t backupParentId;     // Optional backup parent (0 = auto/clear)
+  uint8_t  expectedRank;       // Monotonic rank >= 1
+  uint8_t  lockHoldSec;        // Hold-down seconds protecting authorized assignment
+  uint32_t sequenceNumber;     // Monotonic anti-replay sequence
+  uint32_t expiryEpochSec;     // 0 when gateway NTP unsynced; >0 absolute expiry
+  uint32_t keyEpoch;
+  uint8_t  hmacTag[32];
+};
+
+enum SetParentAckStatus : uint8_t {
+  SET_PARENT_ACK_ACCEPTED            = 0,
+  SET_PARENT_ACK_REJECTED_AUTH       = 1,
+  SET_PARENT_ACK_REJECTED_CYCLE_RANK = 2
+};
+
+struct PktSetParentAckPayload {
+  uint16_t poleId;
+  uint16_t appliedParentId;
+  uint16_t backupParentId;
+  uint8_t  appliedRank;
+  uint8_t  status;             // SetParentAckStatus
+  uint32_t sequenceNumber;
+  uint32_t timestampSec;
   uint8_t  hmacTag[32];
 };
 

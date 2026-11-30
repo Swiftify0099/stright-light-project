@@ -90,6 +90,19 @@ public:
       txReady = false;
     }
   }
+  void clearCapturedTx() {
+    capTxHead = 0;
+    capTxTail = 0;
+    capTxCount = 0;
+  }
+  uint8_t getCapturedTxCount() const { return capTxCount; }
+  bool popCapturedTx(MeshWireFrame &outFrame) {
+    if (capTxCount == 0) return false;
+    outFrame = capTxQueue[capTxHead];
+    capTxHead = (uint8_t)((capTxHead + 1) % CAP_TX_QUEUE_SIZE);
+    capTxCount--;
+    return true;
+  }
 #endif
 
 private:
@@ -101,6 +114,11 @@ private:
 #if !defined(ARDUINO)
   bool     forceTxFail;
   uint8_t  mockVersionReg;
+  static const uint8_t CAP_TX_QUEUE_SIZE = 12;
+  MeshWireFrame capTxQueue[CAP_TX_QUEUE_SIZE];
+  uint8_t  capTxHead;
+  uint8_t  capTxTail;
+  uint8_t  capTxCount;
 #endif
   uint32_t packetsTx;
   uint32_t packetsRx;
@@ -109,6 +127,7 @@ private:
   uint32_t dio0FallbackHits;
   uint32_t lastReinitAttemptMs;
   uint32_t lastIrqPollMs;
+  uint8_t  consecutiveTxTimeouts;
   int16_t  lastRssi;
   int8_t   lastSnr;
 

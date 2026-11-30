@@ -1880,6 +1880,778 @@ int main() {
   poleFeederMgr.setSimulatedAuxHardware(false, 0x00, 0x00);
   poleMetrology.begin();
 
+  // ------------------------------------------------------------------
+  // 12. P6: Automatic Parent Selection, Hysteresis & Network Recovery
+  // ------------------------------------------------------------------
+  std::cout << "\n[12. P6 AUTOMATIC PARENT SELECTION & NETWORK RECOVERY]\n";
+  // Ensure Gateway epoch/schedule synced or unsynced test works and A/B/C are cleanly ONLINE
+  uint32_t p6BaseSec = (uint32_t)(g_simulatedMillis / 1000UL) + 500UL;
+  g_simulatedMillis = p6BaseSec * 1000UL;
+  for (int r = 0; r < 2; r++) {
+    gwHeartbeat.onHeartbeatReceived(poleA->poleId, p6BaseSec + (uint32_t)r);
+    gwHeartbeat.onHeartbeatReceived(poleB->poleId, p6BaseSec + (uint32_t)r);
+    gwHeartbeat.onHeartbeatReceived(poleC->poleId, p6BaseSec + (uint32_t)r);
+  }
+
+  // R4.12a: Direct GW preference, Sub-GW A/B selection, and child-capacity awareness
+  {
+    PoleMeshRouter rDirectGw;
+    rDirectGw.begin();
+    rDirectGw.setNodeIdentity(0x0009, 0, 255);
+    rDirectGw.updateNeighborsFromBeacon(MSCB_GATEWAY_NODE_ID, 0, 0, -68, 9, 48);
+    rDirectGw.updateNeighborsFromBeacon(poleA->poleId, 1, MSCB_GATEWAY_NODE_ID, -60, 10, 8);
+    rDirectGw.updateNeighborsFromBeacon(poleB->poleId, 1, MSCB_GATEWAY_NODE_ID, -72, 7, 8);
+    rDirectGw.selectBestParents();
+    bool directChosen = (rDirectGw.getPrimaryParent() == MSCB_GATEWAY_NODE_ID &&
+                         rDirectGw.getMyRank() == 1 &&
+                         rDirectGw.getBackupParent() == poleA->poleId);
+
+    // Weak GW (-108), Full Sub-GW B (cap 0, -55), Healthy Sub-GW A (cap 8, -62) -> chooses Pole A!
+    PoleMeshRouter rCapAware;
+    rCapAware.begin();
+    rCapAware.setNodeIdentity(0x0009, 0, 255);
+    rCapAware.updateNeighborsFromBeacon(MSCB_GATEWAY_NODE_ID, 0, 0, -108, -8, 48);
+    rCapAware.updateNeighborsFromBeacon(poleB->poleId, 1, MSCB_GATEWAY_NODE_ID, -55, 11, 0);
+    rCapAware.updateNeighborsFromBeacon(poleA->poleId, 1, MSCB_GATEWAY_NODE_ID, -62, 10, 8);
+    rCapAware.selectBestParents();
+    bool capPickedA = (rCapAware.getPrimaryParent() == poleA->poleId && rCapAware.getMyRank() == 2);
+
+    // Healthy Sub-GW B stronger than weak A and weak GW -> chooses Pole B!
+    PoleMeshRouter rPickB;
+    rPickB.begin();
+    rPickB.setNodeIdentity(0x0009, 0, 255);
+    rPickB.updateNeighborsFromBeacon(MSCB_GATEWAY_NODE_ID, 0, 0, -108, -8, 48);
+    rPickB.updateNeighborsFromBeacon(poleA->poleId, 1, MSCB_GATEWAY_NODE_ID, -88, 1, 8);
+    rPickB.updateNeighborsFromBeacon(poleB->poleId, 1, MSCB_GATEWAY_NODE_ID, -56, 11, 8);
+    rPickB.selectBestParents();
+    bool pickedB = (rPickB.getPrimaryParent() == poleB->poleId && rPickB.getMyRank() == 2);
+
+    CHECK(directChosen && capPickedA && pickedB,
+          "R4.12a Parent selection prefers sufficient Direct GW, respects capacity, and selects best Sub-GW A/B");
+  }
+
+  // R4.12b: Minor RSSI fluctuations + hold-down guard prevent ping-pong parent churn
+  {
+    PoleMeshRouter rStable;
+    rStable.begin();
+    rStable.setNodeIdentity(0x0009, 0, 255);
+    rStable.updateNeighborsFromBeacon(poleA->poleId, 1, MSCB_GATEWAY_NODE_ID, -68, 8, 8);
+    rStable.updateNeighborsFromBeacon(poleB->poleId, 1, MSCB_GATEWAY_NODE_ID, -72, 7, 8);
+    rStable.selectBestParents();
+    bool startedOnA = (rStable.getPrimaryParent() == poleA->poleId);
+
+    // Fluctuate B mildly stronger by 4..7 dB (below 15-pt hysteresis margin) both inside & beyond 60s hold-down
+    g_simulatedMillis += 20000UL;
+    rStable.updateNeighborsFromBeacon(poleB->poleId, 1, MSCB_GATEWAY_NODE_ID, -64, 9, 8);
+    bool heldInsideHoldDown = (rStable.getPrimaryParent() == poleA->poleId);
+
+    g_simulatedMillis += 50000UL; // 70s total > 60s hold-down
+    rStable.updateNeighborsFromBeacon(poleA->poleId, 1, MSCB_GATEWAY_NODE_ID, -68, 8, 8);
+    rStable.updateNeighborsFromBeacon(poleB->poleId, 1, MSCB_GATEWAY_NODE_ID, -62, 8, 8);
+    rStable.updateNeighborsFromBeacon(poleB->poleId, 1, MSCB_GATEWAY_NODE_ID, -64, 8, 8);
+    CHECK(startedOnA && heldInsideHoldDown &&
+              rStable.getPrimaryParent() == poleA->poleId,
+          "R4.12b Hold-down timer and 15-pt EWMA hysteresis prevent minor RSSI flapping");
+  }
+
+  // R4.12c & R4.12d: Parent failure cooldown, Orphan loss/recovery, and Direct GW proactive recovery
+  {
+    PoleMeshRouter rRec;
+    rRec.begin();
+    rRec.setNodeIdentity(0x0009, 0, 255);
+    rRec.updateNeighborsFromBeacon(poleA->poleId, 1, MSCB_GATEWAY_NODE_ID, -66, 9, 8);
+    rRec.updateNeighborsFromBeacon(poleB->poleId, 1, MSCB_GATEWAY_NODE_ID, -74, 7, 8);
+    rRec.selectBestParents();
+    // Keep B fresh while A goes silent (> 90s)
+    g_simulatedMillis += 50000UL;
+    rRec.updateNeighborsFromBeacon(poleB->poleId, 1, MSCB_GATEWAY_NODE_ID, -74, 7, 8);
+    g_simulatedMillis += 50000UL; // A now 100s silent > 90s; B is 50s (<90s)
+    rRec.service();
+    bool failedOverToB = (rRec.getState() == ROUTING_FAILOVER &&
+                          rRec.getPrimaryParent() == poleB->poleId);
+
+    // Failed A sputters 2 strong beacons immediately inside its 120s cooldown -> must NOT ping-pong back to A!
+    g_simulatedMillis += 5000UL;
+    rRec.updateNeighborsFromBeacon(poleA->poleId, 1, MSCB_GATEWAY_NODE_ID, -52, 12, 8);
+    rRec.updateNeighborsFromBeacon(poleA->poleId, 1, MSCB_GATEWAY_NODE_ID, -52, 12, 8);
+    bool cooldownHeldB = (rRec.getPrimaryParent() == poleB->poleId);
+
+    // Now B also times out -> enters ROUTING_ORPHAN honestly (rank 255, !isGatewayReachable)
+    g_simulatedMillis += 95000UL; // 100s total; B > 90s silent
+    rRec.service();
+    bool enteredOrphan = (rRec.getState() == ROUTING_ORPHAN &&
+                          rRec.getMyRank() == 255 &&
+                          !rRec.isGatewayReachable());
+
+    // Recovered B beacons weakly (-82, SNR 3, rank 1), then Gateway recovers strongly (-52, SNR 12, rank 0) past hold-down
+    g_simulatedMillis += 10000UL;
+    rRec.updateNeighborsFromBeacon(poleB->poleId, 1, MSCB_GATEWAY_NODE_ID, -82, 3, 8);
+    bool recoveredToB = (rRec.getState() == ROUTING_CONNECTED &&
+                         rRec.getPrimaryParent() == poleB->poleId &&
+                         rRec.getMyRank() == 2);
+
+    g_simulatedMillis += 65000UL; // past 60s hold-down
+    rRec.updateNeighborsFromBeacon(poleB->poleId, 1, MSCB_GATEWAY_NODE_ID, -82, 3, 8); // keep B alive
+    rRec.updateNeighborsFromBeacon(MSCB_GATEWAY_NODE_ID, 0, 0, -52, 12, 48);
+    bool stillNeeds2ndBeacon = (rRec.getPrimaryParent() == poleB->poleId);
+    rRec.updateNeighborsFromBeacon(MSCB_GATEWAY_NODE_ID, 0, 0, -52, 12, 48); // 2nd confirming beacon
+    bool upgradedDirectGw = (rRec.getPrimaryParent() == MSCB_GATEWAY_NODE_ID &&
+                             rRec.getMyRank() == 1 &&
+                             rRec.consumeHeartbeatTrigger());
+
+    CHECK(failedOverToB && cooldownHeldB && enteredOrphan && recoveredToB &&
+              stillNeeds2ndBeacon && upgradedDirectGw,
+          "R4.12c-d Failover cooldown, Orphan state, Orphan recovery, and 2-beacon Direct GW recovery verified");
+  }
+
+  // R4.12e: Proactive 3-failure delivery reliability failover before 90s timeout
+  {
+    PoleMeshRouter rRel;
+    rRel.begin();
+    rRel.setNodeIdentity(0x0009, 0, 255);
+    rRel.updateNeighborsFromBeacon(poleA->poleId, 1, MSCB_GATEWAY_NODE_ID, -64, 9, 8);
+    rRel.updateNeighborsFromBeacon(poleB->poleId, 1, MSCB_GATEWAY_NODE_ID, -70, 8, 8);
+    rRel.selectBestParents();
+    g_simulatedMillis += 1000UL; // well under 90s timeout!
+    rRel.reportParentDeliveryOutcome(poleA->poleId, false);
+    rRel.reportParentDeliveryOutcome(poleA->poleId, false);
+    bool keptBeforeThreshold = (rRel.getPrimaryParent() == poleA->poleId);
+    rRel.reportParentDeliveryOutcome(poleA->poleId, false); // 3rd failure triggers proactive failover
+    CHECK(keptBeforeThreshold &&
+              rRel.getPrimaryParent() == poleB->poleId &&
+              rRel.getState() == ROUTING_FAILOVER,
+          "R4.12e Three consecutive parent delivery failures proactively fail over to backup before 90s timeout");
+  }
+
+  // R4.12f: Gateway-coordinated PKT_CMD_SET_PARENT -> FieldPole persistence -> signed SET_PARENT_ACK + reboot survival + offline-parent downlink routing
+  {
+    uint16_t oldParC = poleC->primaryParent;
+    uint16_t targetPar = (oldParC == poleA->poleId) ? poleB->poleId : poleA->poleId;
+    uint16_t expectedNewRank = 2;
+
+    poleStorage.begin();
+    poleStorage.reprovisionRxReplayStorage();
+    poleStorage.saveRegistration(poleC->poleId, "Pole C P6", oldParC,
+                                 poleC->sessionToken ? poleC->sessionToken : 0xC6001234UL, false, 2);
+    poleRadio.setRadioDetected(true);
+    poleRadio.clearCapturedTx();
+    poleMesh.begin();
+    poleMesh.setNodeIdentity(poleC->poleId, oldParC, 2);
+
+    gwRadio.clearCapturedTx();
+    char assignCmd[48];
+    snprintf(assignCmd, sizeof(assignCmd), "/reassign %u %u", (unsigned)poleC->poleId, (unsigned)targetPar);
+    gwTelegram.handleCommand(chatId, assignCmd);
+
+    MeshWireFrame gwOut, capturedSetParentFrame;
+    bool capturedSetParent = false;
+    PktSetParentCmdPayload capturedCmd;
+    memset(&capturedSetParentFrame, 0, sizeof(capturedSetParentFrame));
+    while (gwRadio.popCapturedTx(gwOut)) {
+      if (gwOut.header.type == PKT_CMD_SET_PARENT &&
+          gwOut.header.dstAddress == poleC->poleId &&
+          gwOut.header.payloadLen >= sizeof(PktSetParentCmdPayload)) {
+        memcpy(&capturedCmd, gwOut.payload, sizeof(capturedCmd));
+        capturedSetParentFrame = gwOut;
+        capturedSetParent = true;
+      }
+    }
+
+    // Tampered copy MUST fail auth & preserve old parent
+    PktSetParentCmdPayload badCmd = capturedCmd;
+    badCmd.newParentId = MSCB_GATEWAY_NODE_ID;
+    bool rejectedTamper = !poleMesh.handleSetParentCommand(badCmd);
+    bool parentUnchangedOnTamper = (poleMesh.getPrimaryParent() == oldParC);
+    poleRadio.clearCapturedTx(); // clear rejected ACK
+
+    // Valid directive routed via old hop updates Pole C, persists to storage, locks against immediate override & emits SET_PARENT_ACK
+    MeshWireFrame dlViaOldPar = capturedSetParentFrame;
+    dlViaOldPar.header.hopCount = 1;
+    dlViaOldPar.header.nextHop = poleC->poleId;
+    dlViaOldPar.header.previousHopAddress = oldParC;
+    dlViaOldPar.header.hopAuthToken = cmdSecurity.computeFrameHopAuthToken(dlViaOldPar);
+    bool acceptedOnPole = poleMesh.handleReceivedWireFrame(dlViaOldPar, -63, 9, outAct, sendAct) &&
+                          poleMesh.handleSetParentCommand(capturedCmd);
+    // Replay of same SET_PARENT packet MUST be blocked!
+    bool rejectedReplay = !poleMesh.handleSetParentCommand(capturedCmd);
+
+    // Pop signed PKT_CMD_SET_PARENT_ACK and deliver to Gateway
+    MeshWireFrame poleUp;
+    bool capturedAck = false;
+    while (poleRadio.popCapturedTx(poleUp)) {
+      if (poleUp.header.type == PKT_CMD_SET_PARENT_ACK &&
+          poleUp.header.payloadLen >= sizeof(PktSetParentAckPayload)) {
+        MeshWireFrame gwInAck = poleUp;
+        gwInAck.header.hopCount = 1;
+        gwInAck.header.nextHop = MSCB_GATEWAY_NODE_ID;
+        gwInAck.header.previousHopAddress = targetPar;
+        gwInAck.header.hopAuthToken = cmdSecurity.computeFrameHopAuthToken(gwInAck);
+        capturedAck = gwMesh.processIncomingWireFrame(gwInAck, -62, 10);
+      }
+    }
+
+    // Admin lock protects assigned parent from strong competing beacon during hold-down
+    g_simulatedMillis += 2000UL;
+    poleMesh.updateNeighborsFromBeacon(MSCB_GATEWAY_NODE_ID, 0, 0, -45, 13, 48);
+    poleMesh.updateNeighborsFromBeacon(MSCB_GATEWAY_NODE_ID, 0, 0, -45, 13, 48);
+    bool heldDuringAdminLock = (poleMesh.getPrimaryParent() == targetPar);
+
+    // Simulated FieldPole reboot preserves reassigned parent & rank cleanly
+    poleMesh.begin();
+    bool persistedReboot = (poleMesh.getPrimaryParent() == targetPar &&
+                            poleMesh.getMyRank() == expectedNewRank);
+
+    // Offline primary parent failover in Gateway resolveCurrentDownlinkHop:
+    // Give Pole C a backup parent (Gateway or Pole A != targetPar), mark targetPar OFFLINE -> resolves via backup!
+    uint16_t bkpForC = (targetPar == poleB->poleId) ? poleA->poleId : poleB->poleId;
+    poleC->backupParent = bkpForC;
+    uint32_t offSec = (uint32_t)(g_simulatedMillis / 1000UL);
+    gwHeartbeat.onHeartbeatReceived(targetPar, offSec);
+    gwHeartbeat.onHeartbeatReceived(bkpForC, offSec + 125UL);
+    gwHeartbeat.onHeartbeatReceived(poleC->poleId, offSec + 125UL);
+    gwHeartbeat.checkHealth(offSec + 135UL); // ONLY targetPar crosses >120s -> OFFLINE
+    uint16_t resolvedWhenPriDown = gwMesh.resolveCurrentDownlinkHop(poleC->poleId);
+
+    CHECK(capturedSetParent && rejectedTamper && parentUnchangedOnTamper &&
+              acceptedOnPole && rejectedReplay && capturedAck &&
+              heldDuringAdminLock && persistedReboot &&
+              poleC->primaryParent == targetPar &&
+              resolvedWhenPriDown == bkpForC,
+          "R4.12f Gateway SET_PARENT / SET_PARENT_ACK sync, anti-replay, admin hold, reboot NVS persistence & offline-parent downlink backup verified");
+
+    // Leave heartbeat states clean afterwards
+    gwHeartbeat.onHeartbeatReceived(targetPar, offSec + 140UL);
+    gwHeartbeat.onHeartbeatReceived(targetPar, offSec + 141UL);
+  }
+
+  // ------------------------------------------------------------------
+  // 13. P7: Telegram UI, Pole / Feeder / Sub-Gateway Separation & Guards
+  // ------------------------------------------------------------------
+  std::cout << "\n[13. P7 TELEGRAM UI, ENTITY SEPARATION & CALLBACK GUARDS]\n";
+
+  // Helper: validate strict Telegram inline keyboard JSON syntax (escaped strings, balanced braces/brackets, <=6 btns)
+  auto validateInlineKbJson = [](const char *kbJson, int &outBtns, std::set<std::string> &outCbs) -> bool {
+    outCbs.clear();
+    outBtns = 0;
+    if (!kbJson || strlen(kbJson) < 4) return false;
+    int braceDepth = 0, bracketDepth = 0;
+    bool inStr = false, esc = false;
+    for (const char *p = kbJson; *p; p++) {
+      unsigned char ch = (unsigned char)(*p);
+      if (inStr) {
+        if (ch < 0x20) return false; // Raw control chars forbidden inside JSON strings
+        if (esc) {
+          esc = false;
+        } else if (ch == '\\') {
+          esc = true;
+        } else if (ch == '"') {
+          inStr = false;
+        }
+      } else {
+        if (ch == '"') inStr = true;
+        else if (ch == '{') braceDepth++;
+        else if (ch == '}') { if (--braceDepth < 0) return false; }
+        else if (ch == '[') bracketDepth++;
+        else if (ch == ']') { if (--bracketDepth < 0) return false; }
+      }
+    }
+    if (inStr || esc || braceDepth != 0 || bracketDepth != 0) return false;
+    outBtns = countKeyboardButtons(kbJson, outCbs);
+    if (outBtns <= 0 || outBtns > 6 || outCbs.size() != (size_t)outBtns) return false;
+    for (const auto &cb : outCbs) {
+      if (cb.empty() || cb.size() > 64) return false;
+    }
+    return true;
+  };
+
+  // R4.13a: Dashboard navigation + Network Topology (/topology & MENU:TOPO)
+  {
+    gwTelegram.clearLastSent();
+    gwTelegram.handleCallback(chatId, "MENU:DASH");
+    int dashBtns = 0;
+    std::set<std::string> dashCbs;
+    bool dashValid = validateInlineKbJson(gwTelegram.getLastSentKeyboardJson(), dashBtns, dashCbs);
+    bool dashHasEntities = (dashCbs.count("MENU:TOPO:0") > 0 &&
+                            dashCbs.count("MENU:SUBGW:0") > 0 &&
+                            dashCbs.count("MENU:FDR:0") > 0 &&
+                            dashCbs.count("MENU:VOLT:0") > 0);
+
+    gwTelegram.clearLastSent();
+    gwTelegram.handleCommand(chatId, "/topology");
+    int topoBtns = 0;
+    std::set<std::string> topoCbs;
+    bool topoValid = validateInlineKbJson(gwTelegram.getLastSentKeyboardJson(), topoBtns, topoCbs);
+    const char *topoTxt = gwTelegram.getLastSentMessageText();
+    bool topoShowsHierarchy = (strstr(topoTxt, "MAIN GATEWAY") != nullptr &&
+                               strstr(topoTxt, "0x0001") != nullptr &&
+                               strstr(topoTxt, "Sub-GW") != nullptr &&
+                               strstr(topoTxt, "Routing") != nullptr &&
+                               topoCbs.count("MENU:SUBGW:0") > 0);
+    CHECK(dashValid && dashHasEntities && topoValid && topoShowsHierarchy,
+          "R4.13a Dashboard & Topology UI separate Network, Sub-Gateways, Feeders & valid <=6 button JSON");
+  }
+
+  // R4.13b: Sub-Gateway directory & independent own-pole relay control (never switches children)
+  {
+    gwTelegram.clearLastSent();
+    gwTelegram.handleCommand(chatId, "/subgateways");
+    int sgBtns = 0;
+    std::set<std::string> sgCbs;
+    bool sgValid = validateInlineKbJson(gwTelegram.getLastSentKeyboardJson(), sgBtns, sgCbs);
+    const char *sgTxt = gwTelegram.getLastSentMessageText();
+    bool sgListed = (strstr(sgTxt, "SUB-GATEWAYS") != nullptr &&
+                     sgCbs.count("SUBGW_SEL:2") > 0);
+
+    gwTelegram.clearLastSent();
+    gwTelegram.handleCallback(chatId, "SUBGW_SEL:2");
+    int sgDetBtns = 0;
+    std::set<std::string> sgDetCbs;
+    bool sgDetValid = validateInlineKbJson(gwTelegram.getLastSentKeyboardJson(), sgDetBtns, sgDetCbs);
+    const char *sgDetTxt = gwTelegram.getLastSentMessageText();
+    bool sgSeparated = (strstr(sgDetTxt, "1. MESH ROUTING ROLE") != nullptr &&
+                        strstr(sgDetTxt, "2. LOCAL PHYSICAL RELAYS") != nullptr &&
+                        sgDetCbs.count("SUBGW_CONF:2:1") > 0 &&
+                        sgDetCbs.count("P_FDRS:2") > 0);
+
+    // Leaf pole refusal on /subgw_on <leafId>
+    RegisteredPole *leafNode = poleD ? poleD : poleE;
+    uint16_t leafId = leafNode ? leafNode->poleId : 0;
+    gwRadio.clearCapturedTx();
+    gwTelegram.clearLastSent();
+    char leafCmd[32];
+    snprintf(leafCmd, sizeof(leafCmd), "/subgw_on %u", (unsigned)leafId);
+    gwTelegram.handleCommand(chatId, leafCmd);
+    MeshWireFrame unusedTx;
+    bool leafRefused = (!gwRadio.popCapturedTx(unusedTx) &&
+                        strstr(gwTelegram.getLastSentMessageText(), "Leaf Pole") != nullptr);
+
+    // Sub-GW relay switch executes ONLY against Pole A (0x0002), untouched children
+    gwTelegram.handleCallback(chatId, "SUBGW_CONF:2:1");
+    gwRadio.clearCapturedTx();
+    g_simulatedMillis += 3000UL;
+    gwTelegram.handleCallback(chatId, "SUBGW_EXEC:2:1");
+    MeshWireFrame txOut;
+    bool subGwTargetedOnlySelf = false;
+    bool anyChildTargeted = false;
+    while (gwRadio.popCapturedTx(txOut)) {
+      if (txOut.header.type == PKT_CMD_FEEDER_SWITCH) {
+        if (txOut.header.dstAddress == poleA->poleId) subGwTargetedOnlySelf = true;
+        else anyChildTargeted = true;
+      }
+    }
+    CHECK(sgValid && sgListed && sgDetValid && sgSeparated && leafRefused &&
+              subGwTargetedOnlySelf && !anyChildTargeted,
+          "R4.13b Sub-Gateways view, leaf-pole entity guard & independent Sub-GW relay TX verified");
+  }
+
+  // R4.13c: Logical Feeder Circuits (F1-F6 Grid) control vs Single-Pole feeder control
+  {
+    // Flush any timed-out tracked commands from earlier tests so ACK tracker has full capacity
+    g_simulatedMillis += 25000UL;
+    gwMesh.service();
+    gwTelegram.service();
+
+    gwTelegram.clearLastSent();
+    gwTelegram.handleCallback(chatId, "MENU:FDR:0");
+    int fdrSelBtns = 0;
+    std::set<std::string> fdrSelCbs;
+    bool fdrSelValid = validateInlineKbJson(gwTelegram.getLastSentKeyboardJson(), fdrSelBtns, fdrSelCbs);
+    bool hasFdrGroupsLink = (fdrSelCbs.count("MENU:FGRP:0") > 0);
+
+    gwTelegram.handleCallback(chatId, "MENU:FGRP:0");
+    int fgrpBtns = 0;
+    std::set<std::string> fgrpCbs;
+    bool fgrpValid = validateInlineKbJson(gwTelegram.getLastSentKeyboardJson(), fgrpBtns, fgrpCbs);
+
+    gwTelegram.handleCallback(chatId, "FDR_GRP_VIEW:2");
+    gwTelegram.handleCallback(chatId, "FDR_GRP_CONF:2:1");
+    gwRadio.clearCapturedTx();
+    g_simulatedMillis += 3000UL;
+    gwTelegram.handleCallback(chatId, "FDR_GRP_EXEC:2:1");
+    uint16_t f2CommandsSent = 0;
+    bool wrongFeederSent = false;
+    MeshWireFrame txFrame;
+    for (int step = 0; step < 25; step++) {
+      g_simulatedMillis += 900UL;
+      gwMesh.service();
+      gwTelegram.service();
+      while (gwRadio.popCapturedTx(txFrame)) {
+        if (txFrame.header.type == PKT_CMD_FEEDER_SWITCH &&
+            txFrame.header.payloadLen >= sizeof(PktFeederCmdPayload)) {
+          PktFeederCmdPayload cmd;
+          memcpy(&cmd, txFrame.payload, sizeof(cmd));
+          if (cmd.feederId == 2 && cmd.groupMask == 0x00) f2CommandsSent++;
+          else wrongFeederSent = true;
+        }
+      }
+    }
+    // Expire and drain batch tracked slots so R4.13f starts with empty ACK tracker
+    g_simulatedMillis += 25000UL;
+    gwMesh.service();
+    gwTelegram.service();
+    CHECK(fdrSelValid && hasFdrGroupsLink && fgrpValid &&
+              f2CommandsSent == gwRegistry.getActiveCount() && !wrongFeederSent,
+          "R4.13c Logical Feeder Circuit (F2 grid-wide) targets Channel 2 across all active poles");
+  }
+
+  // R4.13d: Dynamic JSON escaping across all Telegram inline keyboards with quotes/backslashes/newlines
+  {
+    char origDisp[32], origF1[24];
+    strncpy(origDisp, poleA->displayName, sizeof(origDisp) - 1);
+    origDisp[sizeof(origDisp) - 1] = '\0';
+    strncpy(origF1, gwTelegram.getFeederName(poleA->poleId, 1), sizeof(origF1) - 1);
+    origF1[sizeof(origF1) - 1] = '\0';
+
+    snprintf(poleA->displayName, sizeof(poleA->displayName), "North \"G\"\n\\A");
+    gwTelegram.setFeederName(poleA->poleId, 1, "Road \"LED\"\t\\1");
+
+    int bCnt = 0;
+    std::set<std::string> cbs;
+    bool allValid = true;
+    gwTelegram.showPolesMenu(chatId, 0);
+    allValid = allValid && validateInlineKbJson(gwTelegram.getLastSentKeyboardJson(), bCnt, cbs);
+    gwTelegram.showPoleFeederList(chatId, poleA->poleId, 0);
+    allValid = allValid && validateInlineKbJson(gwTelegram.getLastSentKeyboardJson(), bCnt, cbs);
+    gwTelegram.showFeederPoleSelectMenu(chatId, 0);
+    allValid = allValid && validateInlineKbJson(gwTelegram.getLastSentKeyboardJson(), bCnt, cbs);
+    gwTelegram.showSubGatewaysMenu(chatId, 0);
+    allValid = allValid && validateInlineKbJson(gwTelegram.getLastSentKeyboardJson(), bCnt, cbs);
+    gwTelegram.showSchedulePoleSelect(chatId, 0);
+    allValid = allValid && validateInlineKbJson(gwTelegram.getLastSentKeyboardJson(), bCnt, cbs);
+    gwTelegram.showScheduleFeederSelect(chatId, poleA->poleId, 0);
+    allValid = allValid && validateInlineKbJson(gwTelegram.getLastSentKeyboardJson(), bCnt, cbs);
+
+    strncpy(poleA->displayName, origDisp, sizeof(poleA->displayName) - 1);
+    poleA->displayName[sizeof(poleA->displayName) - 1] = '\0';
+    gwTelegram.setFeederName(poleA->poleId, 1, origF1);
+
+    CHECK(allValid,
+          "R4.13d All Telegram inline keyboards escape quotes, backslashes & control chars safely");
+  }
+
+  // R4.13e: RECOVERING/UNREACHABLE badges + non-contiguous & wraparound VOLT_PREV / VOLT_NEXT
+  {
+    uint32_t hSec = (uint32_t)(g_simulatedMillis / 1000UL) + 50UL;
+    gwHeartbeat.onHeartbeatReceived(poleB->poleId, hSec);
+    gwHeartbeat.onHeartbeatReceived(poleE->poleId, hSec);
+    gwHeartbeat.onHeartbeatReceived(poleB->poleId, hSec + 125UL); // Keep parent B online so E fails independently
+    gwHeartbeat.checkHealth(hSec + 135UL); // poleE transitions cleanly to OFFLINE
+    gwHeartbeat.onHeartbeatReceived(poleE->poleId, hSec + 140UL); // 1st recovery HB -> RECOVERING
+    gwTelegram.showPoleDetail(chatId, poleE->poleId);
+    bool showsRecoveringDetail = (strstr(gwTelegram.getLastSentMessageText(), "RECOVERING") != nullptr &&
+                                  strstr(gwTelegram.getLastSentMessageText(), "OFFLINE") == nullptr);
+    // Restore poleE to ONLINE cleanly
+    gwHeartbeat.onHeartbeatReceived(poleE->poleId, hSec + 142UL);
+    gwHeartbeat.onHeartbeatReceived(poleE->poleId, hSec + 143UL);
+
+    // Non-contiguous wraparound: stepping VOLT_PREV from index 0 wraps to last active pole; VOLT_NEXT wraps back to index 0
+    const RegisteredPole *firstP = gwRegistry.getPoleByIndex(0);
+    const RegisteredPole *lastP = gwRegistry.getPoleByIndex(gwRegistry.getActiveCount() - 1);
+    char voltCbPrev[32], voltCbNext[32], expectedLast[32], expectedFirst[32];
+    snprintf(voltCbPrev, sizeof(voltCbPrev), "VOLT_PREV:%u", (unsigned)firstP->poleId);
+    snprintf(expectedLast, sizeof(expectedLast), "0x%04X", (unsigned)lastP->poleId);
+    gwTelegram.handleCallback(chatId, voltCbPrev);
+    bool wrappedBack = (strstr(gwTelegram.getLastSentMessageText(), expectedLast) != nullptr);
+
+    snprintf(voltCbNext, sizeof(voltCbNext), "VOLT_NEXT:%u", (unsigned)lastP->poleId);
+    snprintf(expectedFirst, sizeof(expectedFirst), "0x%04X", (unsigned)firstP->poleId);
+    gwTelegram.handleCallback(chatId, voltCbNext);
+    bool wrappedFwd = (strstr(gwTelegram.getLastSentMessageText(), expectedFirst) != nullptr);
+
+    CHECK(showsRecoveringDetail && wrappedBack && wrappedFwd,
+          "R4.13e RECOVERING state badge accurate & VOLT_PREV/VOLT_NEXT wrap via active registry indices");
+  }
+
+  // R4.13f: Duplicate double-tap debounce, cancelled confirmation & 120s stale button guards
+  {
+    // 1. Rapid double-tap within <2000ms blocked
+    gwRadio.clearCapturedTx();
+    g_simulatedMillis += 5000UL;
+    gwTelegram.handleCallback(chatId, "F_OFF:2:1");
+    int firstTapTx = 0;
+    MeshWireFrame txDup;
+    while (gwRadio.popCapturedTx(txDup)) { if (txDup.header.type == PKT_CMD_FEEDER_SWITCH) firstTapTx++; }
+    g_simulatedMillis += 300UL;
+    gwTelegram.handleCallback(chatId, "F_OFF:2:1");
+    bool secondTapBlocked = (!gwRadio.popCapturedTx(txDup) &&
+                             strstr(gwTelegram.getLastSentMessageText(), "Duplicate button tap ignored") != nullptr);
+
+    // 2. Cancelled confirmation makes old EXEC button stale
+    g_simulatedMillis += 5000UL;
+    gwTelegram.handleCallback(chatId, "P_ALL_ON_CONFIRM:2");
+    gwTelegram.handleCallback(chatId, "P_SEL:2"); // Cancel back to Pole Detail
+    g_simulatedMillis += 5000UL;
+    gwTelegram.handleCallback(chatId, "P_ALL_ON:2");
+    bool cancelledStaleBlocked = (!gwRadio.popCapturedTx(txDup) &&
+                                  strstr(gwTelegram.getLastSentMessageText(), "Stale Confirmation Ignored") != nullptr);
+
+    // 3. Re-pressing already-executed confirm button is blocked as stale
+    g_simulatedMillis += 5000UL;
+    gwTelegram.handleCallback(chatId, "P_ALL_OFF_CONFIRM:2");
+    gwTelegram.handleCallback(chatId, "P_ALL_OFF:2");
+    while (gwRadio.popCapturedTx(txDup)) {}
+    g_simulatedMillis += 5000UL; // past 2s tap debounce
+    gwTelegram.handleCallback(chatId, "P_ALL_OFF:2");
+    bool reuseBlocked = (!gwRadio.popCapturedTx(txDup) &&
+                         strstr(gwTelegram.getLastSentMessageText(), "Stale Confirmation Ignored") != nullptr);
+
+    // 4. Expired confirmation (>120s) rejected cleanly
+    g_simulatedMillis += 5000UL;
+    gwTelegram.handleCallback(chatId, "F_CONF_ON:2:1");
+    g_simulatedMillis += 125000UL; // > 120s
+    gwTelegram.handleCallback(chatId, "F_ON:2:1");
+    bool expiredBlocked = (!gwRadio.popCapturedTx(txDup) &&
+                           strstr(gwTelegram.getLastSentMessageText(), "Confirmation Expired") != nullptr);
+
+    CHECK(firstTapTx == 1 && secondTapBlocked && cancelledStaleBlocked &&
+              reuseBlocked && expiredBlocked,
+          "R4.13f Rapid double-tap, cancelled confirmation, single-use replay & 120s expiry guards verified");
+  }
+
+  // ------------------------------------------------------------------
+  // 14. P8: Complete System Integration, Sustained Operation & Memory Audit
+  // ------------------------------------------------------------------
+  std::cout << "\n[14. P8 SYSTEM INTEGRATION, SUSTAINED OPERATION & MEMORY BOUNDS]\n";
+
+  // Refresh all active poles back to clean ONLINE baseline after R4.13f time advance
+  uint32_t s14BaseSec = (uint32_t)(g_simulatedMillis / 1000UL) + 100UL;
+  g_simulatedMillis = s14BaseSec * 1000UL;
+  for (uint8_t r = 0; r < 2; r++) {
+    for (uint8_t idx = 0; idx < gwRegistry.getActiveCount(); idx++) {
+      const RegisteredPole *ap = gwRegistry.getPoleByIndex(idx);
+      if (ap && ap->status == POLE_STATUS_ACTIVE) {
+        gwHeartbeat.onHeartbeatReceived(ap->poleId, s14BaseSec + (uint32_t)r);
+      }
+    }
+  }
+  gwHeartbeat.checkHealth(s14BaseSec + 3UL);
+  gwTelegram.resetNotificationQueue();
+  while (gwHeartbeat.hasPendingAlert()) {
+    gwHeartbeat.confirmAlertsDelivered(1);
+  }
+
+  // R4.14a: TEST 1-6 Integrated Multi-Hop Isolation, Duplicate Registration Guard & Physical vs Unverified ACK
+  {
+    uint8_t activeBefore = gwRegistry.getActiveCount();
+    PktRegisterRequestPayload dupJoin = makeJoinPayload(poleA->mac, MSCB_GATEWAY_NODE_ID, 0xCAFE0001UL, 0x44556677UL);
+    PktRegisterResponsePayload dupResp;
+    memset(&dupResp, 0, sizeof(dupResp));
+    uint8_t dupSt = gwRegistry.handleJoinRequest(dupJoin, -58, 11, dupResp);
+    bool dupGuarded = (gwRegistry.getActiveCount() == activeBefore &&
+                       dupResp.assignedPoleId == poleA->poleId &&
+                       dupSt == REG_RESP_APPROVED);
+
+    // Multi-hop downlink forwarding test on Sub-Gateway A towards child D without affecting A's local dispatch:
+    PoleMeshRouter subGwA;
+    subGwA.begin();
+    subGwA.setNodeIdentity(poleA->poleId, MSCB_GATEWAY_NODE_ID, 1);
+    subGwA.updateNeighborsFromBeacon(MSCB_GATEWAY_NODE_ID, 0, 0, -58, 10, 48);
+    uint8_t dummyUp[8] = {0};
+    MeshWireFrame fwdOut;
+    bool needFwd = false;
+    MeshWireFrame upFromD = makeFrame(PKT_HEARTBEAT_PING, poleD->poleId, MSCB_GATEWAY_NODE_ID,
+                                      poleA->poleId, poleD->poleId, dummyUp, sizeof(dummyUp), 0);
+    subGwA.handleReceivedWireFrame(upFromD, -66, 8, fwdOut, needFwd);
+
+    PktFeederCmdPayload cmdForD;
+    memset(&cmdForD, 0, sizeof(cmdForD));
+    cmdForD.targetPoleId = poleD->poleId;
+    cmdForD.feederId = 1;
+    cmdForD.commandAction = MSCB_FEEDER_ACT_OFF;
+    MeshWireFrame dlForD = makeFrame(PKT_CMD_FEEDER_SWITCH, MSCB_GATEWAY_NODE_ID,
+                                     poleD->poleId, poleA->poleId, MSCB_GATEWAY_NODE_ID,
+                                     &cmdForD, sizeof(cmdForD), 0);
+    needFwd = false;
+    uint32_t fwdBeforeA = subGwA.getPacketsForwarded();
+    bool fwdHandled = subGwA.handleReceivedWireFrame(dlForD, -60, 9, fwdOut, needFwd);
+    bool subGwForwardsToDWithoutSelfExec = (fwdHandled && needFwd &&
+                                            subGwA.getPacketsForwarded() == fwdBeforeA + 1 &&
+                                            fwdOut.header.dstAddress == poleD->poleId &&
+                                            fwdOut.header.nextHop == poleD->poleId &&
+                                            fwdOut.header.hopCount == 1);
+
+    // Command directly targeting Sub-Gateway A IS delivered locally without corrupting routing
+    PktFeederCmdPayload cmdForA;
+    memset(&cmdForA, 0, sizeof(cmdForA));
+    cmdForA.targetPoleId = poleA->poleId;
+    cmdForA.feederId = 1;
+    cmdForA.commandAction = MSCB_FEEDER_ACT_ON;
+    MeshWireFrame dlForA = makeFrame(PKT_CMD_FEEDER_SWITCH, MSCB_GATEWAY_NODE_ID,
+                                     poleA->poleId, poleA->poleId, MSCB_GATEWAY_NODE_ID,
+                                     &cmdForA, sizeof(cmdForA), 0);
+    needFwd = false;
+    bool forA = subGwA.handleReceivedWireFrame(dlForA, -60, 9, fwdOut, needFwd);
+    bool subGwAcceptsOwnCmd = (forA && !needFwd && subGwA.isKnownDescendant(poleD->poleId));
+
+    // Multi-stage ACK distinction over Gateway: AUX verified vs FEEDBACK_NOT_CONNECTED
+    uint32_t seqAux = 0, seqNoAux = 0;
+    bool tx1 = gwMesh.sendFeederCommand(poleD->poleId, 1, 1, 0, seqAux, chatId);
+    bool tx2 = gwMesh.sendFeederCommand(poleE->poleId, 1, 1, 0, seqNoAux, chatId);
+
+    PktFeederAckPayload ackClosed;
+    memset(&ackClosed, 0, sizeof(ackClosed));
+    ackClosed.poleId = poleD->poleId;
+    ackClosed.feederId = 1;
+    ackClosed.sequenceNumber = seqAux;
+    ackClosed.ackState = FEEDER_ACK_CONTACTOR_CLOSED;
+    ackClosed.currentRelayMask = 0x01;
+    ackClosed.currentAuxMask = 0x01;
+    ackClosed.auxFeedbackValid = 1;
+    gwMesh.processIncomingWireFrame(makeFrame(PKT_CMD_FEEDER_ACK, poleD->poleId, MSCB_GATEWAY_NODE_ID,
+                                              MSCB_GATEWAY_NODE_ID, poleA->poleId,
+                                              &ackClosed, sizeof(ackClosed), 1), -64, 8);
+
+    PktFeederAckPayload ackNoAux;
+    memset(&ackNoAux, 0, sizeof(ackNoAux));
+    ackNoAux.poleId = poleE->poleId;
+    ackNoAux.feederId = 1;
+    ackNoAux.sequenceNumber = seqNoAux;
+    ackNoAux.ackState = FEEDER_ACK_FEEDBACK_NOT_CONNECTED;
+    ackNoAux.currentRelayMask = 0x01;
+    ackNoAux.auxFeedbackValid = 0;
+    gwMesh.processIncomingWireFrame(makeFrame(PKT_CMD_FEEDER_ACK, poleE->poleId, MSCB_GATEWAY_NODE_ID,
+                                              MSCB_GATEWAY_NODE_ID, poleB->poleId,
+                                              &ackNoAux, sizeof(ackNoAux), 1), -66, 8);
+
+    gwTelegram.service();
+    bool auxDistinguished = (tx1 && tx2 &&
+                             (gwRegistry.findPoleById(poleD->poleId)->auxFeedbackValid == 1) &&
+                             (gwRegistry.findPoleById(poleE->poleId)->auxFeedbackValid == 0));
+
+    if (!(dupGuarded && subGwForwardsToDWithoutSelfExec && subGwAcceptsOwnCmd && auxDistinguished)) {
+      std::cout << "  [DBG R4.14a] dupGuarded=" << dupGuarded << "(st=" << (int)dupSt
+                << ",id=" << dupResp.assignedPoleId << " vs " << poleA->poleId << ")"
+                << " subGwFwd=" << subGwForwardsToDWithoutSelfExec << "(ret=" << fwdHandled << ",needFwd=" << needFwd << ")"
+                << " subGwOwn=" << subGwAcceptsOwnCmd << "(forA=" << forA << ")"
+                << " auxDist=" << auxDistinguished << "(tx1=" << tx1 << ",tx2=" << tx2 << ")\n";
+    }
+    CHECK(dupGuarded && subGwForwardsToDWithoutSelfExec && subGwAcceptsOwnCmd && auxDistinguished,
+          "R4.14a TEST 1-6: Duplicate ID protection, Sub-GW isolation/routing & physical vs no-aux ACK verified");
+  }
+
+  // R4.14b: Sustained 600s Mesh Operation, Packet-Loss Stability, Exact-Once Notifications & Reboot Persistence (TEST 7-10)
+  {
+    gwHeartbeat.checkHealth(s14BaseSec + 5UL);
+    while (gwHeartbeat.hasPendingAlert()) { gwHeartbeat.confirmAlertsDelivered(1); }
+    gwTelegram.resetNotificationQueue();
+    g_mockHookCalls = 0;
+
+    uint32_t simSec = s14BaseSec + 10UL;
+    bool cStayedNonOfflineOnOneDrop = true;
+    int offlineNotifications = 0;
+    int recoveryNotifications = 0;
+
+    // 120 x 5s ticks = 600 seconds continuous network run
+    for (int tick = 0; tick < 120; tick++) {
+      simSec += 5;
+      g_simulatedMillis = simSec * 1000UL;
+      if (tick % 6 == 0) { // every 30s heartbeat interval
+        for (uint8_t idx = 0; idx < gwRegistry.getActiveCount(); idx++) {
+          const RegisteredPole *ap = gwRegistry.getPoleByIndex(idx);
+          if (!ap || ap->status != POLE_STATUS_ACTIVE) continue;
+          // Drop single heartbeat for poleC at tick 18 (90s); drop poleD completely during ticks 24..60 (180s)
+          if (ap->poleId == poleC->poleId && tick == 18) continue;
+          if (ap->poleId == poleD->poleId && tick >= 24 && tick <= 60) continue;
+          gwHeartbeat.onHeartbeatReceived(ap->poleId, simSec);
+        }
+      }
+      gwHeartbeat.checkHealth(simSec);
+      if (poleC->poleId && gwHeartbeat.getPoleState(poleC->poleId) == POLE_STATE_OFFLINE) {
+        cStayedNonOfflineOnOneDrop = false;
+      }
+      while (gwHeartbeat.hasPendingAlert()) {
+        GwAlertEvent ev;
+        if (gwHeartbeat.peekNextAlert(ev) && ev.poleId == poleD->poleId) {
+          if (ev.newState == POLE_STATE_OFFLINE || ev.newState == POLE_STATE_UNREACHABLE_VIA_PARENT) {
+            offlineNotifications++;
+          } else if (ev.newState == POLE_STATE_RECOVERING || ev.newState == POLE_STATE_ONLINE) {
+            recoveryNotifications++;
+          }
+        }
+        gwHeartbeat.confirmAlertsDelivered(1);
+      }
+    }
+
+    bool dRecoveredOnline = (gwHeartbeat.getPoleState(poleD->poleId) == POLE_STATE_ONLINE);
+    uint8_t countBeforeReboot = gwRegistry.getActiveCount();
+    uint16_t savedParentD = poleD->primaryParent;
+    gwRegistry.saveRegistry();
+    gwRegistry.loadRegistry();
+    gwHeartbeat.begin();
+    const RegisteredPole *reloadedD = gwRegistry.findPoleById(poleD->poleId);
+    bool persistedClean = (gwRegistry.getActiveCount() == countBeforeReboot &&
+                           reloadedD != nullptr &&
+                           reloadedD->primaryParent == savedParentD);
+
+    if (!(cStayedNonOfflineOnOneDrop && offlineNotifications == 1 && recoveryNotifications == 1 &&
+          dRecoveredOnline && persistedClean)) {
+      std::cout << "  [DBG R4.14b] cOk=" << cStayedNonOfflineOnOneDrop
+                << " offNotif=" << offlineNotifications << " recNotif=" << recoveryNotifications
+                << " dOnline=" << dRecoveredOnline << "(st=" << (int)gwHeartbeat.getPoleState(poleD->poleId) << ")"
+                << " persOk=" << persistedClean << " parD=" << savedParentD << "\n";
+    }
+    CHECK(cStayedNonOfflineOnOneDrop && offlineNotifications == 1 && recoveryNotifications == 1 &&
+              dRecoveredOnline && persistedClean,
+          "R4.14b TEST 7-10: 600s sustained run, 1-drop hysteresis, exact-once alerts & Gateway reboot persistence");
+  }
+
+  // R4.14c: Static RAM Footprint, SX1278 255B Frame Bound & Duplicate Packet Flood Immunity
+  {
+    bool frameFitsSx1278 = (sizeof(MeshPacketHeader) == 23 && sizeof(MeshWireFrame) <= 255);
+    bool controllersBounded = (sizeof(GwNodeRegistry) < 65536 &&
+                               sizeof(GwMeshCoordinator) < 16384 &&
+                               sizeof(GwHeartbeatMonitor) < 16384 &&
+                               sizeof(GwTelegramBot) < 65536 &&
+                               sizeof(PoleMeshRouter) < 8192);
+    std::cout << "  [FOOTPRINT] Header=" << sizeof(MeshPacketHeader) << "B WireFrame=" << sizeof(MeshWireFrame)
+              << "B | GwReg=" << sizeof(GwNodeRegistry) << "B GwMesh=" << sizeof(GwMeshCoordinator)
+              << "B GwHb=" << sizeof(GwHeartbeatMonitor) << "B GwTg=" << sizeof(GwTelegramBot)
+              << "B PoleMesh=" << sizeof(PoleMeshRouter) << "B\n";
+
+    uint32_t dupBefore = gwMesh.getDuplicatesSuppressed();
+    uint32_t floodTs = (uint32_t)(g_simulatedMillis / 1000UL);
+    PktHeartbeatPingPayload floodHb;
+    memset(&floodHb, 0, sizeof(floodHb));
+    floodHb.poleId = poleA->poleId;
+    memcpy(floodHb.macAddress, poleA->mac, 6);
+    floodHb.sessionToken = poleA->sessionToken;
+    floodHb.seqNonce = 0x99887766UL;
+    floodHb.primaryParent = MSCB_GATEWAY_NODE_ID;
+    floodHb.rank = 1;
+    floodHb.healthState = POLE_STATE_ONLINE;
+    floodHb.busVoltageV = NAN;
+    floodHb.totalCurrentA = NAN;
+    cmdSecurity.computeHeartbeatAuth(floodHb, floodHb.authTag);
+    MeshWireFrame dupFrame = makeFrame(PKT_HEARTBEAT_PING, poleA->poleId, MSCB_GATEWAY_NODE_ID,
+                                       MSCB_GATEWAY_NODE_ID, poleA->poleId, &floodHb, sizeof(floodHb), 0);
+    gwMesh.processIncomingWireFrame(dupFrame, -60, 9);
+    for (int f = 0; f < 64; f++) {
+      gwMesh.processIncomingWireFrame(dupFrame, -60, 9);
+    }
+    (void)floodTs;
+    uint32_t dupAfter = gwMesh.getDuplicatesSuppressed();
+    CHECK(frameFitsSx1278 && controllersBounded && (dupAfter >= dupBefore + 64),
+          "R4.14c SX1278 FIFO bound, controller RAM budgets & 64-frame duplicate flood suppression verified");
+  }
+
+  // R4.14d: LoRa Driver Recovery & Fault Isolation Self-Check
+  {
+    gwRadio.setRadioDetected(false);
+    bool gwDownTruthful = (!gwRadio.isDetected() && !gwRadio.isRxReady() && !gwRadio.isTxReady());
+    gwRadio.setRadioDetected(true);
+    gwRadio.setMockVersionReg(0x12);
+    bool gwRecovered = gwRadio.reinitIfUnavailable(0) && gwRadio.isRxReady() && gwRadio.isTxReady();
+
+    poleRadio.setRadioDetected(false);
+    bool poleDownTruthful = (!poleRadio.isDetected() && !poleRadio.isRxReady() && !poleRadio.isTxReady());
+    poleRadio.setRadioDetected(true);
+    poleRadio.setMockVersionReg(0x12);
+    bool poleRecovered = poleRadio.reinitIfUnavailable(0) && poleRadio.isRxReady() && poleRadio.isTxReady();
+
+    CHECK(gwDownTruthful && gwRecovered && poleDownTruthful && poleRecovered,
+          "R4.14d Gateway & FieldPole LoRa radio fault detection and reinitIfUnavailable recovery verified");
+  }
+
   std::cout << "\n============================================================"
                "==========\n";
   std::cout << " R4 SUMMARY: " << g_pass << " PASSED, " << g_fail << " FAILED\n";

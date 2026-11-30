@@ -907,3 +907,105 @@ CommandAuthResult CommandSecurity::verifyRestoreComplete(
   if (!constantTimeCompare(expectedTag, pkt.hmacTag, MSCB_HMAC_TAG_BYTES)) return AUTH_ERR_HMAC_INVALID;
   return AUTH_SUCCESS;
 }
+
+static void buildSetParentInput(const PktSetParentCmdPayload &pkt, uint8_t buf[26]) {
+  buf[0] = 'P'; buf[1] = 'R';
+  writeU16BE(&buf[2], pkt.networkId);
+  writeU16BE(&buf[4], pkt.gatewayNodeId);
+  writeU16BE(&buf[6], pkt.targetPoleId);
+  writeU16BE(&buf[8], pkt.newParentId);
+  writeU16BE(&buf[10], pkt.backupParentId);
+  buf[12] = pkt.expectedRank;
+  buf[13] = pkt.lockHoldSec;
+  writeU32BE(&buf[14], pkt.sequenceNumber);
+  writeU32BE(&buf[18], pkt.expiryEpochSec);
+  writeU32BE(&buf[22], pkt.keyEpoch);
+}
+
+bool CommandSecurity::createSetParentCommand(
+    uint16_t targetPoleId,
+    uint16_t newParentId,
+    uint16_t backupParentId,
+    uint8_t  expectedRank,
+    uint8_t  lockHoldSec,
+    uint32_t expiryEpochSec,
+    PktSetParentCmdPayload &outPkt) {
+  if (!keyProvisioned || !mscbIsValidAssignedPoleId(targetPoleId) ||
+      newParentId == 0 || newParentId == targetPoleId ||
+      expectedRank == 0 || expectedRank > MSCB_DEFAULT_MAX_HOPS) {
+    return false;
+  }
+  uint32_t nextSeq = replayProtector.getNextMonotonicSeq();
+  if (nextSeq == 0) return false;
+
+  memset(&outPkt, 0, sizeof(outPkt));
+  outPkt.networkId = MSCB_CMD_NETWORK_MAGIC;
+  outPkt.gatewayNodeId = MSCB_GATEWAY_NODE_ID;
+  outPkt.targetPoleId = targetPoleId;
+  outPkt.newParentId = newParentId;
+  outPkt.backupParentId = backupParentId;
+  outPkt.expectedRank = expectedRank;
+  outPkt.lockHoldSec = lockHoldSec;
+  outPkt.sequenceNumber = nextSeq;
+  outPkt.expiryEpochSec = expiryEpochSec;
+  outPkt.keyEpoch = activeKeyEpoch;
+
+  uint8_t buf[26];
+  buildSetParentInput(outPkt, buf);
+  computeHmacSha256(provisionedKey, MSCB_KEY_LEN_BYTES, buf, sizeof(buf), outPkt.hmacTag);
+  return true;
+}
+
+CommandAuthResult CommandSecurity::verifySetParentCommand(
+    const PktSetParentCmdPayload &pkt,
+    uint16_t localNodeId,
+    uint32_t currentEpochSec) {
+  if (!keyProvisioned) return AUTH_ERR_NO_PROVISIONED_KEY;
+  if (pkt.networkId != MSCB_CMD_NETWORK_MAGIC) return AUTH_ERR_NETWORK_ID_MISMATCH;
+  if (pkt.gatewayNodeId != MSCB_GATEWAY_NODE_ID || pkt.targetPoleId != localNodeId) {
+    return AUTH_ERR_DEST_MISMATCH;
+  }
+  if (pkt.keyEpoch != activeKeyEpoch) return AUTH_ERR_KEY_EPOCH_MISMATCH;
+  if (currentEpochSec >= 1700000000UL && pkt.expiryEpochSec >= 1700000000UL &&
+      currentEpochSec > pkt.expiryEpochSec) {
+    return AUTH_ERR_COMMAND_EXPIRED;
+  }
+  if (replayProtector.checkPacket(pkt.gatewayNodeId, 0, pkt.keyEpoch, pkt.sequenceNumber) != REPLAY_OK_NEW_PACKET) {
+    return AUTH_ERR_REPLAY_DETECTED;
+  }
+  if (!mscbHasNonZeroBytes(pkt.hmacTag, MSCB_HMAC_TAG_BYTES)) return AUTH_ERR_HMAC_INVALID;
+  uint8_t buf[26];
+  buildSetParentInput(pkt, buf);
+  uint8_t expectedTag[MSCB_HMAC_TAG_BYTES];
+  computeHmacSha256(provisionedKey, MSCB_KEY_LEN_BYTES, buf, sizeof(buf), expectedTag);
+  if (!constantTimeCompare(expectedTag, pkt.hmacTag, MSCB_HMAC_TAG_BYTES)) {
+    return AUTH_ERR_HMAC_INVALID;
+  }
+  replayProtector.commitPacket(pkt.gatewayNodeId, 0, pkt.keyEpoch, pkt.sequenceNumber);
+  return AUTH_SUCCESS;
+}
+
+bool CommandSecurity::computeSetParentAckAuth(
+    const PktSetParentAckPayload &ack,
+    uint8_t outAuthTag[32]) const {
+  if (!keyProvisioned || !outAuthTag) return false;
+  uint8_t buf[18];
+  buf[0] = 'P'; buf[1] = 'A';
+  writeU16BE(&buf[2], ack.poleId);
+  writeU16BE(&buf[4], ack.appliedParentId);
+  writeU16BE(&buf[6], ack.backupParentId);
+  buf[8] = ack.appliedRank;
+  buf[9] = ack.status;
+  writeU32BE(&buf[10], ack.sequenceNumber);
+  writeU32BE(&buf[14], ack.timestampSec);
+  computeHmacSha256(provisionedKey, MSCB_KEY_LEN_BYTES, buf, sizeof(buf), outAuthTag);
+  return true;
+}
+
+bool CommandSecurity::verifySetParentAckAuth(
+    const PktSetParentAckPayload &ack) const {
+  if (!keyProvisioned || !mscbHasNonZeroBytes(ack.hmacTag, 32)) return false;
+  uint8_t expectedTag[32];
+  if (!computeSetParentAckAuth(ack, expectedTag)) return false;
+  return constantTimeCompare(expectedTag, ack.hmacTag, 32);
+}

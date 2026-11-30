@@ -16,7 +16,30 @@
 #include <Arduino.h>
 #include <SPI.h>
 #include <esp_chip_info.h>
+#include <esp_task_wdt.h>
+#if __has_include(<esp_idf_version.h>)
+  #include <esp_idf_version.h>
+#endif
 #include "PoleConfig.h"
+
+SET_LOOP_TASK_STACK_SIZE(12288);
+
+static void initPoleLoopWatchdog(uint32_t timeoutSec) {
+#if defined(ESP_IDF_VERSION_MAJOR) && (ESP_IDF_VERSION_MAJOR >= 5)
+  esp_task_wdt_config_t cfg = {};
+  cfg.timeout_ms = timeoutSec * 1000UL;
+  cfg.idle_core_mask = 0;
+  cfg.trigger_panic = true;
+  if (esp_task_wdt_reconfigure(&cfg) == ESP_ERR_INVALID_STATE) {
+    esp_task_wdt_init(&cfg);
+  }
+#else
+  esp_task_wdt_init(timeoutSec, true);
+#endif
+  if (esp_task_wdt_status(NULL) != ESP_OK) {
+    esp_task_wdt_add(NULL);
+  }
+}
 #include "PoleBoardPins.h"
 #include "PoleActuators.h"
 #include "PoleMetrology.h"
@@ -270,16 +293,23 @@ void setup() {
 
   // Execute post-boot OTA self-tests if pending verification
   poleFwMgr.performBootSelfTest(metrologyOk, radioOk);
+
+  // Arm 15-second FreeRTOS Task Watchdog on loopTask
+  initPoleLoopWatchdog(15);
 }
 
 // =====================================================================
 //  MAIN OPERATIONAL LOOP (NON-BLOCKING SAFE TICKER)
 // =====================================================================
 void loop() {
+  esp_task_wdt_reset();
   uint32_t currentMs = millis();
 
-  // 1. Process Inbound LoRa Radio Packets & Multi-Hop Forwarding
-  if (poleRadio.hasPacket()) {
+  // Attempt bounded LoRa transceiver recovery if SPI/IRQ state dropped
+  poleRadio.reinitIfUnavailable(30000UL);
+
+  // 1. Process Inbound LoRa Radio Packets & Multi-Hop Forwarding (bounded max 4 per tick)
+  for (uint8_t rx = 0; rx < 4 && poleRadio.hasPacket(); rx++) {
     MeshWireFrame inFrame;
     int16_t rssi = 0;
     int8_t snr = 0;
@@ -397,6 +427,14 @@ void loop() {
             }
             break;
           }
+          case PKT_CMD_SET_PARENT: {
+            if (inFrame.header.payloadLen >= sizeof(PktSetParentCmdPayload)) {
+              PktSetParentCmdPayload spCmd;
+              memcpy(&spCmd, inFrame.payload, sizeof(PktSetParentCmdPayload));
+              poleMesh.handleSetParentCommand(spCmd);
+            }
+            break;
+          }
           case PKT_DIAG_PING: {
             uint8_t pongPayload[3];
             pongPayload[0] = (uint8_t)(rssi & 0xFF);
@@ -459,9 +497,12 @@ void loop() {
       s_logDivider = 0;
       const uint8_t* mac = poleRegClient.getMacAddress();
       uint32_t bcnAgeMs = poleMesh.getLastBeaconAgeMs();
-      Serial.printf("[POLE_DIAG] MAC=%02X:%02X:%02X:%02X:%02X:%02X | FW=%d.%d.%d | FIELD_POLE_LORA_DETECTED=%s FIELD_POLE_LORA_TX_READY=%s FIELD_POLE_PARENT_FOUND=%s\n",
+      Serial.printf("[POLE_DIAG] MAC=%02X:%02X:%02X:%02X:%02X:%02X | FW=%d.%d.%d | Heap=%uB MinHeap=%uB StackFree=%uW | FIELD_POLE_LORA_DETECTED=%s FIELD_POLE_LORA_TX_READY=%s FIELD_POLE_PARENT_FOUND=%s\n",
                     mac[0], mac[1], mac[2], mac[3], mac[4], mac[5],
                     MSCB_FW_VERSION_MAJOR, MSCB_FW_VERSION_MINOR, MSCB_FW_VERSION_PATCH,
+                    ESP.getFreeHeap(),
+                    ESP.getMinFreeHeap(),
+                    (unsigned)uxTaskGetStackHighWaterMark(NULL),
                     poleRadio.isDetected() ? "YES" : "NO",
                     poleRadio.isTxReady() ? "YES" : "NO",
                     (poleMesh.getPrimaryParent() != 0) ? "YES" : "NO");

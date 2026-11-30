@@ -332,6 +332,10 @@ public:
   bool getExtendedMetrology(uint16_t poleId, GwExtendedMetrology &out) const;
   void recordElectricalFault(uint16_t poleId, uint8_t alertCode, uint8_t feederMask,
                              float busVolt, float peakCurr, uint32_t tsSec);
+  uint16_t getAuthorizedParentTarget(uint16_t poleId) const;
+  void clearStaleParentLockIfNeeded(uint16_t poleId);
+  bool confirmParentReassignAck(uint16_t poleId, uint16_t appliedParentId,
+                                uint8_t appliedRank, uint16_t backupParentId);
 
   // Handshake & Revocation Delivery Confirmations
   void confirmPoleHandshake(uint16_t poleId);
