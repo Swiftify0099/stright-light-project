@@ -304,6 +304,18 @@ bool PoleMetrology::begin() {
   pinMode(pinAdcDrdy[2], INPUT);
 #endif
 
+  resetWindowAccumulators();
+  lastZeroCrossVal = 0;
+  lastFrameTimestampMs = 0;
+  measuredFrequency = NAN;
+  for (uint8_t i = 0; i < METROLOGY_TOTAL_ACTIVE_CH; i++) {
+    channelRmsValues[i] = NAN;
+  }
+  for (uint8_t f = 0; f < METROLOGY_NUM_FEEDERS; f++) {
+    feederActivePower[f] = NAN;
+    feederPowerFactor[f] = NAN;
+  }
+
   // Load saved calibration from storage
   poleStorage.loadCalibration(calibrationTable);
 
@@ -360,6 +372,8 @@ bool PoleMetrology::processRawAdcFrameWithStatus(const uint16_t statusWords[METR
       feederPowerFactor[f] = NAN;
     }
     measuredFrequency = NAN;
+    resetWindowAccumulators();
+    lastZeroCrossVal = 0;
     return false;
   }
 
@@ -433,6 +447,8 @@ bool PoleMetrology::processRawAdcFrameWithStatus(const uint16_t statusWords[METR
       feederPowerFactor[f] = NAN;
     }
     measuredFrequency = NAN;
+    resetWindowAccumulators();
+    lastZeroCrossVal = 0;
     return false;
   }
 
@@ -478,9 +494,9 @@ bool PoleMetrology::processRawAdcFrameWithStatus(const uint16_t statusWords[METR
     }
   }
 
-  // 3. Compute True-RMS and Power when window completes (or every frame update in test harness)
-  // Window size: METROLOGY_WINDOW_SIZE or >= 1 sample
-  if (sampleCountInWindow >= METROLOGY_WINDOW_SIZE || sampleCountInWindow == 1) {
+  // 3. Compute True-RMS and Power strictly on completed METROLOGY_WINDOW_SIZE cycles
+  // (Prevents false zero-crossing dips or peak spikes from partial 1-sample windows)
+  if (sampleCountInWindow >= METROLOGY_WINDOW_SIZE) {
     double N = (double)sampleCountInWindow;
 
     // Bus Voltages True-RMS
@@ -553,15 +569,13 @@ bool PoleMetrology::processRawAdcFrameWithStatus(const uint16_t statusWords[METR
     }
 
     // Frequency calculation
-    if (sampleCountInWindow >= METROLOGY_WINDOW_SIZE) {
-      if (channelStates[0] == CHANNEL_STATE_OK && calibrationTable[0].isValid) {
-        // 80 samples at 4000 Hz = 20 ms -> 1 cycle -> 50 Hz
-        measuredFrequency = ((float)zeroCrossings * 50.0f);
-      } else {
-        measuredFrequency = NAN;
-      }
-      resetWindowAccumulators();
+    if (channelStates[0] == CHANNEL_STATE_OK && calibrationTable[0].isValid) {
+      // 80 samples at 4000 Hz = 20 ms -> 1 cycle -> 50 Hz
+      measuredFrequency = ((float)zeroCrossings * 50.0f);
+    } else {
+      measuredFrequency = NAN;
     }
+    resetWindowAccumulators();
   }
 
   return true;
@@ -624,6 +638,8 @@ void PoleMetrology::service() {
       feederPowerFactor[f] = NAN;
     }
     measuredFrequency = NAN;
+    resetWindowAccumulators();
+    lastZeroCrossVal = 0;
   }
 }
 

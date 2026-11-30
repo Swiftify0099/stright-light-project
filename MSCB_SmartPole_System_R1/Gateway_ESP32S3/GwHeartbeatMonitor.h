@@ -50,6 +50,32 @@ inline const char* poleHealthStateToString(PoleHealthStateMonitor st) {
 }
 
 #define GW_ALERT_QUEUE_CAPACITY 16
+#define MSCB_HB_SNAPSHOT_MAGIC  0x48425350UL // "HBSP"
+#define MSCB_HB_SNAPSHOT_VER    1
+
+#pragma pack(push, 1)
+struct PersistedPoleHealthEntry {
+  uint16_t poleId;
+  uint8_t  currentState;
+  uint8_t  reportedState;
+  uint8_t  unreachableViaParent;
+  uint8_t  hasReceivedHeartbeat;
+  uint16_t missedCount;
+  uint32_t lastSeenEpoch;
+  uint32_t stateChangeTimestamp;
+  uint32_t lastAlertEpoch;
+};
+
+struct PersistedHeartbeatSnapshot {
+  uint32_t                 magic;
+  uint16_t                 version;
+  uint8_t                  entryCount;
+  uint8_t                  reserved;
+  uint32_t                 savedAtEpoch;
+  PersistedPoleHealthEntry entries[GW_MAX_MANAGED_POLES];
+  uint32_t                 crc32;
+};
+#pragma pack(pop)
 
 struct GwAlertEvent {
   uint16_t               poleId;
@@ -69,6 +95,13 @@ struct PoleHeartbeatStatus {
   uint32_t               stateChangeTimestamp;
   uint32_t               lastAlertEpoch;       // per-pole cooldown tracking
   bool                   hasPendingAlert;      // True if transition could not be queued (queue was full)
+  bool                   hasReceivedHeartbeat; // True once at least one authenticated heartbeat arrived
+  bool                   unreachableViaParent; // Parent-dependent reachability tracked separately
+  bool                   alternateRouteAvailable; // Healthy backup parent or alternate path available
+  bool                   reassessmentNeeded;   // Pending child communication reassessment / ping
+  uint8_t                recoveringConfirmCount; // Consecutive heartbeats confirming RECOVERING -> ONLINE
+  uint32_t               parentFailureEpoch;   // Epoch when upstream parent outage was first observed
+  uint32_t               rebootGraceUntilMs;   // Cold-reboot grace deadline preventing false OFFLINE burst
   PoleHealthStateMonitor pendingState;         // Pending state transition to retry
   uint16_t               pendingParentId;      // Pending parent ID
   uint32_t               pendingDurationSec;   // Outage duration at transition
@@ -94,11 +127,29 @@ public:
 
   // Query API
   PoleHealthStateMonitor getPoleState(uint16_t poleId) const;
-  bool isPoleUnreachableViaParent(uint16_t poleId) const {
-    return getPoleState(poleId) == POLE_STATE_UNREACHABLE_VIA_PARENT;
+  bool isPoleOnline(uint16_t poleId) const {
+    return getPoleState(poleId) == POLE_STATE_ONLINE;
   }
+  bool isPoleSuspected(uint16_t poleId) const {
+    return getPoleState(poleId) == POLE_STATE_SUSPECTED;
+  }
+  bool isPoleRecovering(uint16_t poleId) const {
+    return getPoleState(poleId) == POLE_STATE_RECOVERING;
+  }
+  bool isPoleConfirmedOffline(uint16_t poleId) const {
+    return getPoleState(poleId) == POLE_STATE_OFFLINE;
+  }
+  bool isPoleUnreachableViaParent(uint16_t poleId) const;
+  bool hasAlternateRouteAvailable(uint16_t poleId) const;
+  bool isReassessmentNeeded(uint16_t poleId) const;
+  void clearReassessmentNeeded(uint16_t poleId);
   uint16_t getMissedCount(uint16_t poleId) const;
   uint32_t getLastSeen(uint16_t poleId) const;
+
+  // Reboot persistence & test hooks
+  uint32_t getFlashWriteCount() const { return flashWriteCount; }
+  void simulateRebootForTest();
+  void resetForTest();
 
   // Bounded Telegram alert queue API (R3.2.1 / R3.2.2 Reliable Retry)
   bool hasPendingAlert() const { return alertQueueCount > 0; }
@@ -140,15 +191,29 @@ private:
   int findIndex(uint16_t poleId) const;
   void setPendingAlert(uint8_t idx, PoleHealthStateMonitor pendingState, uint16_t parentId,
                        uint32_t durationSec, const char* reason);
+  bool hasHealthyAlternateRoute(const RegisteredPole* pole) const;
+  uint32_t calculateSnapshotCrc(const PersistedHeartbeatSnapshot &snap) const;
+  void saveHealthSnapshot(uint32_t nowEpoch = 0);
+  void loadHealthSnapshot();
+  bool recordOrUpdateTransitionAlert(uint8_t idx, uint16_t poleId,
+                                     PoleHealthStateMonitor targetState,
+                                     uint32_t durationSec, uint16_t parentId,
+                                     const char* reason, uint32_t nowEpoch);
 
   uint16_t            heartbeatIntervalSec;
   uint16_t            offlineTimeoutSec;
   uint16_t            alertCooldownSec;
   uint32_t            lastCheckMs;
   uint32_t            lastEpochSec;
+  uint32_t            bootEpochAtStart;
+  uint32_t            lastSnapshotSavedEpoch;
+  uint32_t            flashWriteCount;
+  bool                snapshotDirty;
 
   PoleHeartbeatStatus statuses[GW_MAX_MANAGED_POLES];
   uint8_t             statusCount;
+
+  PersistedHeartbeatSnapshot persistedSnapshotShadow;
 
   GwAlertEvent        alertQueue[GW_ALERT_QUEUE_CAPACITY];
   uint8_t             alertQueueHead;

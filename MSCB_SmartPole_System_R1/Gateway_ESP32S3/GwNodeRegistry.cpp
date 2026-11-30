@@ -75,8 +75,43 @@ GwNodeRegistry::GwNodeRegistry()
   memset(revokedIncidents, 0, sizeof(revokedIncidents));
   memset(detachedHistory, 0, sizeof(detachedHistory));
   memset(lastRejectedMac, 0, sizeof(lastRejectedMac));
+  memset(authorizedParentTarget, 0, sizeof(authorizedParentTarget));
+  memset(authorizedRejectedOldParent, 0, sizeof(authorizedRejectedOldParent));
+  for (int i = 0; i < GW_MAX_MANAGED_POLES; i++) {
+    resetExtendedMetrologyEntry(i);
+  }
   strncpy(lastRejectedReason, "NONE", sizeof(lastRejectedReason) - 1);
   lastRejectedReason[sizeof(lastRejectedReason) - 1] = '\0';
+}
+
+void GwNodeRegistry::resetExtendedMetrologyEntry(int idx) {
+  if (idx < 0 || idx >= GW_MAX_MANAGED_POLES) return;
+  extendedMetrology[idx].busVoltageR = NAN;
+  extendedMetrology[idx].busVoltageY = NAN;
+  extendedMetrology[idx].busVoltageB = NAN;
+  extendedMetrology[idx].frequencyHz = NAN;
+  for (uint8_t f = 0; f < MSCB_FEEDERS_PER_POLE; f++) {
+    extendedMetrology[idx].feederCurrentA[f] = NAN;
+  }
+  extendedMetrology[idx].voltageValidMask = 0;
+  extendedMetrology[idx].feederCurrentValidMask = 0;
+  extendedMetrology[idx].lastAlertCode = 0;
+  extendedMetrology[idx].lastAlertFeederMask = 0;
+  extendedMetrology[idx].lastAlertTimestamp = 0;
+}
+
+void GwNodeRegistry::sanitizeLoadedPoleTelemetry() {
+  for (uint8_t i = 0; i < activeCount && i < GW_MAX_MANAGED_POLES; i++) {
+    if (poles[i].voltageValid == MEAS_UNKNOWN || std::isnan(poles[i].lastBusVoltage)) {
+      poles[i].voltageValid = MEAS_SENSOR_UNAVAILABLE;
+      poles[i].lastBusVoltage = NAN;
+    }
+    if (poles[i].currentValid == MEAS_UNKNOWN || std::isnan(poles[i].lastCurrent)) {
+      poles[i].currentValid = MEAS_SENSOR_UNAVAILABLE;
+      poles[i].lastCurrent = NAN;
+    }
+    resetExtendedMetrologyEntry((int)i);
+  }
 }
 
 #if defined(ARDUINO)
@@ -439,6 +474,24 @@ RegisteredPole *GwNodeRegistry::findPoleById(uint16_t poleId) {
   return NULL;
 }
 
+RegisteredPole *GwNodeRegistry::findActivePoleById(uint16_t poleId) {
+  for (uint8_t i = 0; i < activeCount; i++) {
+    if (poles[i].poleId == poleId && poles[i].status == POLE_STATUS_ACTIVE) {
+      return &poles[i];
+    }
+  }
+  return NULL;
+}
+
+const RegisteredPole *GwNodeRegistry::findActivePoleById(uint16_t poleId) const {
+  for (uint8_t i = 0; i < activeCount; i++) {
+    if (poles[i].poleId == poleId && poles[i].status == POLE_STATUS_ACTIVE) {
+      return &poles[i];
+    }
+  }
+  return NULL;
+}
+
 RegisteredPole *GwNodeRegistry::findPoleByIdIncludingRevoked(uint16_t poleId) {
   for (uint8_t i = 0; i < activeCount; i++) {
     if (poles[i].poleId == poleId &&
@@ -593,23 +646,37 @@ uint8_t GwNodeRegistry::handleJoinRequest(const PktRegisterRequestPayload &req,
   // 4. Check if already actively registered or waiting handshake (e.g. node rebooted or retrying response)
   RegisteredPole *existing = findPoleByMac(req.macAddress);
   if (existing) {
-    existing->sessionToken = req.sessionToken;
-    existing->lastReqNonce = req.nonce;
-    existing->firmwareVersion = req.firmwareVersion;
-    existing->lastRssi = rssi;
-    existing->lastSnr = snr;
-    existing->lastSeenTimestamp = millis() / 1000;
-    if (existing->status == POLE_STATUS_PENDING_ACK) {
-      // Reset delivery retry budget when unconfirmed pole retries JOIN or roams parent
+    bool persistentChange = false;
+    if (existing->status == POLE_STATUS_ACTIVE) {
+      persistentChange = (existing->sessionToken != req.sessionToken);
+      existing->sessionToken = req.sessionToken;
+      existing->lastReqNonce = req.nonce;
+      existing->lastRssi = rssi;
+      existing->lastSnr = snr;
+      existing->lastSeenTimestamp = millis() / 1000;
+      // Preserve identity, displayName, location, feederNames, and primaryParent
+    } else {
+      persistentChange = (existing->sessionToken != req.sessionToken) ||
+                         (existing->firmwareVersion != req.firmwareVersion) ||
+                         (existing->status == POLE_STATUS_PENDING_ACK);
+      existing->sessionToken = req.sessionToken;
+      existing->lastReqNonce = req.nonce;
+      existing->firmwareVersion = req.firmwareVersion;
+      existing->lastRssi = rssi;
+      existing->lastSnr = snr;
+      existing->lastSeenTimestamp = millis() / 1000;
+      // Reset delivery retry budget when unconfirmed pole retries JOIN
       existing->regResponseAttempts = 0;
       existing->regDeliveryState = 0;
-      if (req.candidateParent1 != 0 && req.candidateParent1 != existing->poleId &&
-          req.candidateParent1 < MSCB_EPHEMERAL_JOIN_MIN &&
-          (req.candidateParent1 == MSCB_GATEWAY_NODE_ID || findPoleById(req.candidateParent1) != nullptr)) {
+      // Preserve admin-selected parent; only populate RF parent if unset and eligible
+      if (existing->primaryParent == 0 &&
+          isValidEligibleParent(req.candidateParent1, existing->poleId)) {
         existing->primaryParent = req.candidateParent1;
       }
     }
-    saveRegistry();
+    if (persistentChange) {
+      saveRegistry();
+    }
 
     outResp.status = REG_RESP_APPROVED;
     outResp.assignedPoleId = existing->poleId;
@@ -630,13 +697,23 @@ uint8_t GwNodeRegistry::handleJoinRequest(const PktRegisterRequestPayload &req,
   // 6. Check / Enqueue in Pending Queue (never duplicate same MAC, preserve firstSeenTimestamp!)
   uint32_t nowSec = millis() / 1000;
   int pendingIdx = findPendingIndex(req.macAddress);
+  uint16_t validCandParent = isValidEligibleParent(req.candidateParent1, 0)
+                                 ? req.candidateParent1
+                                 : 0;
   if (pendingIdx >= 0) {
-    pending[pendingIdx].requestedParent = req.candidateParent1;
+    if (validCandParent != 0 &&
+        (pending[pendingIdx].requestedParent == 0 ||
+         !isValidEligibleParent(pending[pendingIdx].requestedParent, 0) ||
+         rssi > pending[pendingIdx].rssi)) {
+      pending[pendingIdx].requestedParent = validCandParent;
+    }
     pending[pendingIdx].firmwareVersion = req.firmwareVersion;
     pending[pendingIdx].sessionToken = req.sessionToken;
     pending[pendingIdx].lastReqNonce = req.nonce;
-    pending[pendingIdx].rssi = rssi;
-    pending[pendingIdx].snr = snr;
+    if (rssi > pending[pendingIdx].rssi || pending[pendingIdx].requestCount == 0) {
+      pending[pendingIdx].rssi = rssi;
+      pending[pendingIdx].snr = snr;
+    }
     if (pending[pendingIdx].firstSeenTimestamp == 0) {
       pending[pendingIdx].firstSeenTimestamp = nowSec;
     }
@@ -647,7 +724,7 @@ uint8_t GwNodeRegistry::handleJoinRequest(const PktRegisterRequestPayload &req,
     PendingRegistration &p = pending[pendingCount++];
     memset(&p, 0, sizeof(PendingRegistration));
     memcpy(p.mac, req.macAddress, 6);
-    p.requestedParent = req.candidateParent1;
+    p.requestedParent = validCandParent;
     p.firmwareVersion = req.firmwareVersion;
     p.sessionToken = req.sessionToken;
     p.lastReqNonce = req.nonce;
@@ -732,9 +809,14 @@ void GwNodeRegistry::setPendingSourceRoute(const uint8_t mac[6], uint32_t reqNon
   }
   RegisteredPole* rp = findPoleByMac(mac);
   if (rp) {
-    bool changed = (rp->lastReqNonce != reqNonce) || (rp->firstHopAddress != firstHop);
+    uint16_t useHop = rp->firstHopAddress;
+    if (rp->status == POLE_STATUS_PENDING_ACK || useHop == 0 ||
+        firstHop == rp->primaryParent) {
+      useHop = firstHop;
+    }
+    bool changed = (rp->lastReqNonce != reqNonce) || (rp->firstHopAddress != useHop);
     rp->lastReqNonce = reqNonce;
-    rp->firstHopAddress = firstHop;
+    rp->firstHopAddress = useHop;
     if (changed) {
       saveRegistry();
     }
@@ -795,10 +877,245 @@ void GwNodeRegistry::markHandshakeConfirmNotified(int poleIndex) {
   }
 }
 
+bool GwNodeRegistry::hasHandshakeTimeoutAlert() const {
+  for (uint8_t i = 0; i < activeCount; i++) {
+    if (poles[i].status == POLE_STATUS_PENDING_ACK &&
+        poles[i].regDeliveryState == 4) {
+      return true;
+    }
+  }
+  return false;
+}
+
+const char* GwNodeRegistry::getNextHandshakeTimeoutAlertText(int &outPoleIndex) {
+  outPoleIndex = -1;
+  for (uint8_t i = 0; i < activeCount; i++) {
+    if (poles[i].status == POLE_STATUS_PENDING_ACK &&
+        poles[i].regDeliveryState == 4) {
+      outPoleIndex = (int)i;
+      static char buf[384];
+      snprintf(buf, sizeof(buf),
+               "⚠️ *POLE REGISTRATION UNCONFIRMED (TIMEOUT)*\n"
+               "• Pole: *%s* (`POLE-%04d` / `0x%04X`)\n"
+               "• MAC: `%02X:%02X:%02X:%02X:%02X:%02X`\n"
+               "• Parent: `0x%04X`\n"
+               "• Status: `PENDING_HANDSHAKE_ACK`\n\n"
+               "Field pole did not confirm acceptance over LoRa after %u retries. "
+               "Verify pole power/antenna and tap *Re-send Approval* when ready.",
+               poles[i].displayName, poles[i].poleId, poles[i].poleId,
+               poles[i].mac[0], poles[i].mac[1], poles[i].mac[2],
+               poles[i].mac[3], poles[i].mac[4], poles[i].mac[5],
+               poles[i].primaryParent, (unsigned)poles[i].regResponseAttempts);
+      return buf;
+    }
+  }
+  return "";
+}
+
+void GwNodeRegistry::markHandshakeTimeoutNotified(int poleIndex) {
+  if (poleIndex >= 0 && poleIndex < activeCount &&
+      poles[poleIndex].regDeliveryState == 4) {
+    poles[poleIndex].regDeliveryState = 5; // HANDSHAKE_TIMEOUT_NOTIFIED
+    saveRegistry();
+  }
+}
+
+bool GwNodeRegistry::wouldCreateTopologyCycle(uint16_t poleId,
+                                              uint16_t candidateParentId) const {
+  if (candidateParentId == MSCB_GATEWAY_NODE_ID) return false;
+  if (!mscbIsValidAssignedPoleId(candidateParentId)) return true;
+  if (poleId != 0 && candidateParentId == poleId) return true;
+
+  uint16_t curr = candidateParentId;
+  for (uint8_t step = 0; step < GW_MAX_MANAGED_POLES; step++) {
+    if (poleId != 0 && curr == poleId) return true;
+    if (curr == MSCB_GATEWAY_NODE_ID) return false;
+    const RegisteredPole *par = nullptr;
+    for (uint8_t i = 0; i < activeCount; i++) {
+      if (poles[i].poleId == curr &&
+          (poles[i].status == POLE_STATUS_ACTIVE ||
+           poles[i].status == POLE_STATUS_PENDING_ACK)) {
+        par = &poles[i];
+        break;
+      }
+    }
+    if (!par) return true;
+    curr = par->primaryParent;
+  }
+  return true;
+}
+
+uint8_t GwNodeRegistry::getSubtreeMaxDepth(uint16_t rootPoleId) const {
+  if (!mscbIsValidAssignedPoleId(rootPoleId)) return 0;
+  uint16_t queueIds[GW_MAX_MANAGED_POLES];
+  uint8_t queueDepths[GW_MAX_MANAGED_POLES];
+  uint8_t head = 0, tail = 0;
+  queueIds[tail] = rootPoleId;
+  queueDepths[tail] = 0;
+  tail++;
+
+  uint8_t maxDepth = 0;
+  while (head < tail) {
+    uint16_t currId = queueIds[head];
+    uint8_t currD = queueDepths[head];
+    head++;
+    for (uint8_t i = 0; i < activeCount; i++) {
+      if (poles[i].status == POLE_STATUS_REVOKED) continue;
+      if (poles[i].primaryParent == currId && poles[i].poleId != currId) {
+        bool seen = false;
+        for (uint8_t k = 0; k < tail; k++) {
+          if (queueIds[k] == poles[i].poleId) {
+            seen = true;
+            break;
+          }
+        }
+        if (!seen && tail < GW_MAX_MANAGED_POLES) {
+          uint8_t nextD = (uint8_t)(currD + 1);
+          queueIds[tail] = poles[i].poleId;
+          queueDepths[tail] = nextD;
+          tail++;
+          if (nextD > maxDepth) maxDepth = nextD;
+        }
+      }
+    }
+  }
+  return maxDepth;
+}
+
+void GwNodeRegistry::refreshDescendantTopology(uint16_t rootPoleId) {
+  if (!mscbIsValidAssignedPoleId(rootPoleId)) return;
+  uint16_t queueIds[GW_MAX_MANAGED_POLES];
+  uint8_t head = 0, tail = 0;
+  queueIds[tail++] = rootPoleId;
+
+  while (head < tail) {
+    uint16_t parentId = queueIds[head++];
+    const RegisteredPole *par = findPoleById(parentId);
+    if (!par) continue;
+    uint16_t rootHop = (par->primaryParent == MSCB_GATEWAY_NODE_ID || par->primaryParent == 0)
+                           ? par->poleId
+                           : ((par->firstHopAddress != 0 && par->firstHopAddress != MSCB_GATEWAY_NODE_ID)
+                                  ? par->firstHopAddress
+                                  : par->poleId);
+    for (uint8_t i = 0; i < activeCount; i++) {
+      if (poles[i].status == POLE_STATUS_REVOKED) continue;
+      if (poles[i].primaryParent == parentId && poles[i].poleId != parentId) {
+        poles[i].rank = (par->rank < 254) ? (uint8_t)(par->rank + 1) : par->rank;
+        poles[i].firstHopAddress = rootHop;
+        if (poles[i].backupParent == poles[i].primaryParent ||
+            poles[i].backupParent == poles[i].poleId) {
+          poles[i].backupParent = 0;
+        }
+        bool seen = false;
+        for (uint8_t k = 0; k < tail; k++) {
+          if (queueIds[k] == poles[i].poleId) {
+            seen = true;
+            break;
+          }
+        }
+        if (!seen && tail < GW_MAX_MANAGED_POLES) {
+          queueIds[tail++] = poles[i].poleId;
+        }
+      }
+    }
+  }
+}
+
+bool GwNodeRegistry::isValidEligibleParent(uint16_t parentId, uint16_t excludePoleId) const {
+  if (parentId == MSCB_GATEWAY_NODE_ID) return true;
+  if (!mscbIsValidAssignedPoleId(parentId) || parentId == excludePoleId) return false;
+  const RegisteredPole* par = findActivePoleById(parentId);
+  if (!par) return false;
+  if (par->rank == 0 || par->rank >= MSCB_DEFAULT_MAX_HOPS) return false;
+  if (excludePoleId != 0 && wouldCreateTopologyCycle(excludePoleId, parentId)) {
+    return false;
+  }
+  return true;
+}
+
+bool GwNodeRegistry::reassignPoleParent(uint16_t poleId, uint16_t newParentId,
+                                          const char *adminId) {
+  RegisteredPole *p = findPoleById(poleId);
+  if (!p) return false;
+  if (!isValidEligibleParent(newParentId, poleId)) {
+    Serial.printf("[REGISTRY] ❌ Rejected parent reassignment for Pole 0x%04X -> 0x%04X (ineligible/cyclic parent)\n",
+                  (unsigned)poleId, (unsigned)newParentId);
+    return false;
+  }
+
+  uint8_t newRank = 1;
+  uint16_t rootHop = MSCB_GATEWAY_NODE_ID;
+  if (newParentId != MSCB_GATEWAY_NODE_ID) {
+    const RegisteredPole *par = findActivePoleById(newParentId);
+    if (!par) return false;
+    newRank = (uint8_t)(par->rank + 1);
+    const RegisteredPole *anc = par;
+    for (uint8_t s = 0; s < GW_MAX_MANAGED_POLES && anc; s++) {
+      if (anc->primaryParent == 0 || anc->primaryParent == MSCB_GATEWAY_NODE_ID) {
+        rootHop = anc->poleId;
+        break;
+      }
+      anc = findActivePoleById(anc->primaryParent);
+    }
+    if (rootHop == MSCB_GATEWAY_NODE_ID) {
+      rootHop = (par->firstHopAddress != 0 && par->firstHopAddress != MSCB_GATEWAY_NODE_ID)
+                    ? par->firstHopAddress
+                    : newParentId;
+    }
+  }
+
+  uint8_t subtreeDepth = getSubtreeMaxDepth(poleId);
+  if ((uint16_t)newRank + (uint16_t)subtreeDepth > MSCB_DEFAULT_MAX_HOPS) {
+    Serial.printf("[REGISTRY] ❌ Rejected parent reassignment for Pole 0x%04X -> 0x%04X (max hops exceeded: %u + %u > %u)\n",
+                  (unsigned)poleId, (unsigned)newParentId,
+                  (unsigned)newRank, (unsigned)subtreeDepth, (unsigned)MSCB_DEFAULT_MAX_HOPS);
+    return false;
+  }
+
+  int targetIdx = (int)(p - poles);
+  uint16_t oldParent = p->primaryParent;
+
+  std::unique_ptr<RegisteredPole[]> backup(new (std::nothrow) RegisteredPole[GW_MAX_MANAGED_POLES]);
+  if (backup) {
+    memcpy(backup.get(), poles, sizeof(poles));
+  }
+
+  p->primaryParent = newParentId;
+  p->rank = newRank;
+  p->firstHopAddress = rootHop;
+  if (p->backupParent == newParentId || p->backupParent == poleId) {
+    p->backupParent = 0;
+  }
+  refreshDescendantTopology(poleId);
+
+  if (!saveRegistry()) {
+    if (backup) {
+      memcpy(poles, backup.get(), sizeof(poles));
+    }
+    return false;
+  }
+
+  if (targetIdx >= 0 && targetIdx < GW_MAX_MANAGED_POLES) {
+    authorizedParentTarget[targetIdx] = newParentId;
+    authorizedRejectedOldParent[targetIdx] = (oldParent != newParentId) ? oldParent : 0;
+  }
+
+  Serial.printf("[REGISTRY] 🌲 Authorized parent reassignment by %s: Pole 0x%04X parent 0x%04X -> 0x%04X (rank %u)\n",
+                adminId ? adminId : "GATEWAY", (unsigned)poleId, (unsigned)oldParent,
+                (unsigned)newParentId, (unsigned)newRank);
+  return true;
+}
+
 bool GwNodeRegistry::approvePending(const uint8_t mac[6],
                                     uint16_t &outAssignedId,
                                     const char *displayName,
                                     const char *location, const char *adminId) {
+  if (!mac || !mscbIsValidMac(mac, false))
+    return false;
+  if (!cmdSecurity.isKeyProvisioned())
+    return false;
+  if (isMacRevoked(mac) || findPoleByMac(mac) != nullptr)
+    return false;
   int pIdx = findPendingIndex(mac);
   if (pIdx < 0)
     return false;
@@ -876,19 +1193,23 @@ bool GwNodeRegistry::approvePending(const uint8_t mac[6],
 
   newPole.status = POLE_STATUS_PENDING_ACK; // Handshake pending until confirmed over mesh
   newPole.firmwareVersion = pendingCopy.firmwareVersion;
-  auto isValidParentCandidate = [this, newId](uint16_t cand) -> bool {
-    if (cand == MSCB_GATEWAY_NODE_ID) return true;
-    if (!mscbIsValidAssignedPoleId(cand) || cand == newId) return false;
-    return findPoleById(cand) != nullptr;
-  };
   uint16_t priParent = MSCB_GATEWAY_NODE_ID;
-  if (isValidParentCandidate(pendingCopy.requestedParent)) {
+  if (pendingCopy.draftSelectedParent != 0) {
+    if (!isValidEligibleParent(pendingCopy.draftSelectedParent, newId)) {
+      activeCount = activeCountBackup;
+      memset(&poles[activeCount], 0, sizeof(RegisteredPole));
+      Serial.printf("[REGISTRY] ❌ Cannot approve pole: Selected parent 0x%04X is invalid or unreachable!\n",
+                    (unsigned)pendingCopy.draftSelectedParent);
+      return false;
+    }
+    priParent = pendingCopy.draftSelectedParent;
+  } else if (isValidEligibleParent(pendingCopy.requestedParent, newId)) {
     priParent = pendingCopy.requestedParent;
-  } else if (isValidParentCandidate(pendingCopy.firstHopAddress)) {
+  } else if (isValidEligibleParent(pendingCopy.firstHopAddress, newId)) {
     priParent = pendingCopy.firstHopAddress;
   }
   newPole.primaryParent = priParent;
-  newPole.backupParent = MSCB_GATEWAY_NODE_ID;
+  newPole.backupParent = (priParent == MSCB_GATEWAY_NODE_ID) ? 0 : MSCB_GATEWAY_NODE_ID;
   if (priParent == MSCB_GATEWAY_NODE_ID) {
     newPole.rank = 1;
   } else {
@@ -911,8 +1232,13 @@ bool GwNodeRegistry::approvePending(const uint8_t mac[6],
   newPole.feederStateMask = 0;
   newPole.auxFeedbackMask = 0;
   newPole.mcbStatusMask = 0;
-  newPole.lastBusVoltage = 0.0f;
-  newPole.lastCurrent = 0.0f;
+  newPole.auxFeedbackValid = 0;
+  newPole.mcbStatusValid = 0;
+  newPole.voltageValid = MEAS_SENSOR_UNAVAILABLE;
+  newPole.currentValid = MEAS_SENSOR_UNAVAILABLE;
+  newPole.lastBusVoltage = NAN;
+  newPole.lastCurrent = NAN;
+  resetExtendedMetrologyEntry((int)activeCountBackup);
 
   outAssignedId = newId;
 
@@ -1078,7 +1404,19 @@ bool GwNodeRegistry::setPendingWizardLocation(const uint8_t mac[6],
   strncpy(pending[idx].draftLocation, loc,
           sizeof(pending[idx].draftLocation) - 1);
   pending[idx].draftLocation[sizeof(pending[idx].draftLocation) - 1] = '\0';
-  pending[idx].wizardStep = 3; // Next: Area / Landmark
+  pending[idx].wizardStep = 3; // Next: Parent Selection / Options
+  return saveRegistry();
+}
+
+bool GwNodeRegistry::setPendingWizardParent(const uint8_t mac[6],
+                                            uint16_t parentId) {
+  int idx = findPendingIndex(mac);
+  if (idx < 0)
+    return false;
+  if (parentId != 0 && !isValidEligibleParent(parentId, 0))
+    return false;
+  pending[idx].draftSelectedParent = parentId;
+  pending[idx].wizardStep = 4; // Advance to Review & Confirm
   return saveRegistry();
 }
 
@@ -2025,23 +2363,144 @@ void GwNodeRegistry::updateNodeTelemetry(uint16_t poleId, uint16_t priParent,
     return;
 
   pole->lastSeenTimestamp = millis() / 1000;
-  if (priParent != 0)
-    pole->primaryParent = priParent;
-  if (bkpParent != 0)
-    pole->backupParent = bkpParent;
-  if (rank != 0)
+  int idx = (int)(pole - poles);
+  bool parentUpdated = false;
+
+  if (priParent != 0) {
+    bool blockedByAdminLock = false;
+    if (idx >= 0 && idx < GW_MAX_MANAGED_POLES && authorizedParentTarget[idx] != 0) {
+      if (priParent == authorizedParentTarget[idx]) {
+        authorizedParentTarget[idx] = 0;
+        authorizedRejectedOldParent[idx] = 0;
+      } else if (priParent == authorizedRejectedOldParent[idx]) {
+        blockedByAdminLock = true;
+      }
+    }
+
+    if (!blockedByAdminLock &&
+        isValidEligibleParent(priParent, poleId) &&
+        !wouldCreateTopologyCycle(poleId, priParent)) {
+      uint8_t calcRank = 1;
+      if (priParent != MSCB_GATEWAY_NODE_ID) {
+        const RegisteredPole *par = findActivePoleById(priParent);
+        calcRank = (par && par->rank < 254) ? (uint8_t)(par->rank + 1) : 2;
+      }
+      if ((uint16_t)calcRank + (uint16_t)getSubtreeMaxDepth(poleId) <= MSCB_DEFAULT_MAX_HOPS) {
+        if (pole->primaryParent != priParent) {
+          pole->primaryParent = priParent;
+          parentUpdated = true;
+        }
+        pole->rank = (rank != 0 && rank == calcRank) ? rank : calcRank;
+      }
+    } else if (priParent != pole->primaryParent) {
+      Serial.printf("[REGISTRY] ⚠️ Ignored invalid/unauthorized parent update 0x%04X -> 0x%04X for Pole 0x%04X\n",
+                    (unsigned)pole->primaryParent, (unsigned)priParent, (unsigned)poleId);
+    }
+  } else if (rank != 0 && pole->rank == 0) {
     pole->rank = rank;
+  }
+
+  if (bkpParent != 0) {
+    if (bkpParent != pole->primaryParent &&
+        bkpParent != poleId &&
+        isValidEligibleParent(bkpParent, poleId) &&
+        !wouldCreateTopologyCycle(poleId, bkpParent)) {
+      pole->backupParent = bkpParent;
+    }
+  }
+  if (pole->backupParent == pole->primaryParent || pole->backupParent == poleId) {
+    pole->backupParent = 0;
+  }
+  if (parentUpdated) {
+    refreshDescendantTopology(poleId);
+    saveRegistry();
+  }
+
   pole->feederStateMask = feederMask;
   pole->auxFeedbackMask = auxMask;
   pole->mcbStatusMask = mcbMask;
   pole->auxFeedbackValid = auxValid;
   pole->mcbStatusValid = mcbValid;
-  pole->voltageValid = (!std::isnan(busVolt) && busVolt > 50.0f) ? MEAS_VALID : MEAS_SENSOR_UNAVAILABLE;
+  pole->voltageValid = (!std::isnan(busVolt) && busVolt >= 0.0f) ? MEAS_VALID : MEAS_SENSOR_UNAVAILABLE;
   pole->currentValid = (std::isnan(current) || current < 0.0f) ? MEAS_SENSOR_UNAVAILABLE : MEAS_VALID;
   pole->lastBusVoltage = busVolt;
   pole->lastCurrent = current;
   pole->lastRssi = rssi;
   pole->lastSnr = snr;
+}
+
+void GwNodeRegistry::updateFeederHardwareStatus(uint16_t poleId, uint8_t relayMask, uint8_t auxMask,
+                                                uint8_t mcbMask, uint8_t auxValid, uint8_t mcbValid) {
+  RegisteredPole *pole = findPoleById(poleId);
+  if (!pole) return;
+  pole->lastSeenTimestamp = millis() / 1000;
+  pole->feederStateMask = relayMask;
+  pole->auxFeedbackMask = auxMask;
+  pole->mcbStatusMask = mcbMask;
+  pole->auxFeedbackValid = auxValid;
+  pole->mcbStatusValid = mcbValid;
+}
+
+void GwNodeRegistry::updateExtendedMetrology(uint16_t poleId, float vR, float vY, float vB, float freqHz,
+                                             const float feederCurr[MSCB_FEEDERS_PER_POLE],
+                                             uint8_t vValidMask, uint8_t fValidMask) {
+  RegisteredPole *pole = findPoleById(poleId);
+  if (!pole) return;
+  int idx = (int)(pole - poles);
+  if (idx < 0 || idx >= GW_MAX_MANAGED_POLES) return;
+  extendedMetrology[idx].busVoltageR = ((vValidMask & 0x01) != 0 && !std::isnan(vR) && vR >= 0.0f) ? vR : NAN;
+  extendedMetrology[idx].busVoltageY = ((vValidMask & 0x02) != 0 && !std::isnan(vY) && vY >= 0.0f) ? vY : NAN;
+  extendedMetrology[idx].busVoltageB = ((vValidMask & 0x04) != 0 && !std::isnan(vB) && vB >= 0.0f) ? vB : NAN;
+  extendedMetrology[idx].frequencyHz = (!std::isnan(freqHz) && freqHz > 0.0f) ? freqHz : NAN;
+  extendedMetrology[idx].voltageValidMask = vValidMask & 0x07;
+  extendedMetrology[idx].feederCurrentValidMask = fValidMask & 0x3F;
+  for (uint8_t f = 0; f < MSCB_FEEDERS_PER_POLE; f++) {
+    if (feederCurr && (fValidMask & (1U << f)) != 0 && !std::isnan(feederCurr[f]) && feederCurr[f] >= 0.0f) {
+      extendedMetrology[idx].feederCurrentA[f] = feederCurr[f];
+    } else {
+      extendedMetrology[idx].feederCurrentA[f] = NAN;
+    }
+  }
+}
+
+bool GwNodeRegistry::getExtendedMetrology(uint16_t poleId, GwExtendedMetrology &out) const {
+  for (uint8_t i = 0; i < activeCount && i < GW_MAX_MANAGED_POLES; i++) {
+    if (poles[i].poleId == poleId) {
+      out = extendedMetrology[i];
+      return true;
+    }
+  }
+  return false;
+}
+
+void GwNodeRegistry::recordElectricalFault(uint16_t poleId, uint8_t alertCode, uint8_t feederMask,
+                                           float busVolt, float peakCurr, uint32_t tsSec) {
+  RegisteredPole *pole = findPoleById(poleId);
+  if (!pole) return;
+  int idx = (int)(pole - poles);
+  if (idx >= 0 && idx < GW_MAX_MANAGED_POLES) {
+    extendedMetrology[idx].lastAlertCode = alertCode;
+    extendedMetrology[idx].lastAlertFeederMask = feederMask;
+    extendedMetrology[idx].lastAlertTimestamp = tsSec;
+  }
+  if (!std::isnan(busVolt) && busVolt >= 0.0f) {
+    pole->lastBusVoltage = busVolt;
+    pole->voltageValid = MEAS_VALID;
+  }
+  if (!std::isnan(peakCurr) && peakCurr >= 0.0f && alertCode == ELEC_ALERT_OVERCURRENT) {
+    pole->lastCurrent = peakCurr;
+    pole->currentValid = MEAS_VALID;
+  }
+  if (alertCode == ELEC_ALERT_MCB_TRIP) {
+    pole->mcbStatusMask |= (uint8_t)(feederMask & 0x3F);
+    pole->mcbStatusValid = 1;
+  } else if (alertCode == ELEC_ALERT_CONTACTOR_WELDED) {
+    pole->auxFeedbackMask |= (uint8_t)(feederMask & 0x3F);
+    pole->auxFeedbackValid = 1;
+  } else if (alertCode == ELEC_ALERT_COIL_FAILURE) {
+    pole->auxFeedbackMask &= (uint8_t)~(feederMask & 0x3F);
+    pole->auxFeedbackValid = 1;
+  }
 }
 
 #if !defined(ARDUINO)
@@ -2113,6 +2572,11 @@ void GwNodeRegistry::resetStorageToDefault() {
   memset(detachedHistory, 0, sizeof(detachedHistory));
   detachedCount = 0;
   memset(lastRejectedMac, 0, sizeof(lastRejectedMac));
+  memset(authorizedParentTarget, 0, sizeof(authorizedParentTarget));
+  memset(authorizedRejectedOldParent, 0, sizeof(authorizedRejectedOldParent));
+  for (int i = 0; i < GW_MAX_MANAGED_POLES; i++) {
+    resetExtendedMetrologyEntry(i);
+  }
   lastRejectedTimestamp = 0;
   strncpy(lastRejectedReason, "NONE", sizeof(lastRejectedReason) - 1);
 
@@ -2296,6 +2760,76 @@ bool GwNodeRegistry::saveRegistry() {
 #endif
 }
 
+void GwNodeRegistry::sanitizeRegistryDuplicates() {
+  bool modified = false;
+  memset(authorizedParentTarget, 0, sizeof(authorizedParentTarget));
+  memset(authorizedRejectedOldParent, 0, sizeof(authorizedRejectedOldParent));
+
+  for (uint8_t i = 0; i < activeCount; i++) {
+    bool drop = !mscbIsValidMac(poles[i].mac, false) ||
+                !mscbIsValidAssignedPoleId(poles[i].poleId);
+    if (!drop) {
+      for (uint8_t k = 0; k < i; k++) {
+        if (memcmp(poles[k].mac, poles[i].mac, 6) == 0 ||
+            poles[k].poleId == poles[i].poleId) {
+          // Prefer confirmed ACTIVE entry if duplicate slot exists
+          if (poles[k].status != POLE_STATUS_ACTIVE &&
+              poles[i].status == POLE_STATUS_ACTIVE) {
+            poles[k] = poles[i];
+          }
+          drop = true;
+          break;
+        }
+      }
+    }
+    if (drop) {
+      for (uint8_t j = i; j + 1 < activeCount; j++) {
+        poles[j] = poles[j + 1];
+      }
+      activeCount--;
+      memset(&poles[activeCount], 0, sizeof(RegisteredPole));
+      modified = true;
+      i--;
+      continue;
+    }
+
+    if (poles[i].backupParent == poles[i].primaryParent ||
+        poles[i].backupParent == poles[i].poleId ||
+        poles[i].backupParent == MSCB_BROADCAST_NODE_ID ||
+        poles[i].backupParent >= MSCB_EPHEMERAL_JOIN_MIN) {
+      poles[i].backupParent = 0;
+      modified = true;
+    }
+  }
+
+  for (uint8_t i = 0; i < pendingCount; i++) {
+    bool dropPending = !mscbIsValidMac(pending[i].mac, false) ||
+                       findPoleByMac(pending[i].mac) != nullptr ||
+                       isMacRevoked(pending[i].mac);
+    if (!dropPending) {
+      for (uint8_t k = 0; k < i; k++) {
+        if (memcmp(pending[k].mac, pending[i].mac, 6) == 0) {
+          dropPending = true;
+          break;
+        }
+      }
+    }
+    if (dropPending) {
+      for (uint8_t j = i; j + 1 < pendingCount; j++) {
+        pending[j] = pending[j + 1];
+      }
+      pendingCount--;
+      memset(&pending[pendingCount], 0, sizeof(PendingRegistration));
+      modified = true;
+      i--;
+    }
+  }
+
+  if (modified) {
+    Serial.println(F("[REGISTRY] 🧹 Sanitized duplicate/inconsistent identity or parent entries on load."));
+  }
+}
+
 bool GwNodeRegistry::loadRegistry() {
   auto sanitizeLegacyRevoked = [this]() {
     bool cleaned = false;
@@ -2317,6 +2851,7 @@ bool GwNodeRegistry::loadRegistry() {
     if (cleaned) {
       Serial.println(F("[REGISTRY] 🧹 Cleaned legacy POLE_STATUS_REVOKED entries from active array."));
     }
+    sanitizeRegistryDuplicates();
   };
 #if !defined(ARDUINO)
   initSimSlotsOnce();
@@ -2373,6 +2908,7 @@ bool GwNodeRegistry::loadRegistry() {
   memcpy(revoked, src.revoked, sizeof(revoked));
   memcpy(pending, src.pending, sizeof(pending));
   sanitizeLegacyRevoked();
+  sanitizeLoadedPoleTelemetry();
 
   Serial.printf("[REGISTRY] ✅ Loaded Slot %c (Gen %u, Active: %u, Revoked: %u, Pending: %u)\n",
                 selectedSlot == 0 ? 'A' : 'B', currentGeneration, activeCount, revokedCount, pendingCount);
@@ -2555,6 +3091,7 @@ bool GwNodeRegistry::loadRegistry() {
   if (aOpen) pA.end();
   if (bOpen) pB.end();
   sanitizeLegacyRevoked();
+  sanitizeLoadedPoleTelemetry();
 
   Serial.printf("[REGISTRY] ✅ Loaded %s Slot %c (Gen %u, Active: %u, Revoked: %u, Pending: %u)\n",
                 best.fromFfat ? "FFat" : "NVS",

@@ -565,6 +565,13 @@ uint8_t PoleActuators::getPinForChannel(uint8_t channel) const {
     return 0;
 }
 
+uint32_t PoleActuators::getLastSwitchMs(uint8_t channel) const {
+    if (channel < NUM_FEEDER_ACTUATORS) {
+        return channels[channel].lastSwitchMs;
+    }
+    return 0;
+}
+
 void PoleActuators::emergencyShutdownAll(const char* reason) {
     Serial.printf("[ACTUATOR] 🚨 EMERGENCY SHUTDOWN TRIGGERED! Reason: %s\n", reason);
 

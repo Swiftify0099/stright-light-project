@@ -5,10 +5,12 @@
  */
 
 #include "PoleFeederManager.h"
+#include "PoleMetrology.h"
 #include "PoleTimeManager.h"
 #if defined(ARDUINO)
   #include <SPI.h>
 #endif
+#include <math.h>
 #include <string.h>
 
 PoleFeederManager poleFeederMgr;
@@ -27,13 +29,44 @@ PoleFeederManager poleFeederMgr;
 PoleFeederManager::PoleFeederManager() :
   benchTestMode(false),
   auxHardwareDetected(false),
+#if !defined(ARDUINO)
+  simAuxMask(0),
+  simMcbMask(0),
+#endif
   pendingStaggerMask(0),
   pendingStaggerAction(0),
   lastStaggerStepMs(0),
   activeCommandSeq(0),
   lastMcbAlertMask(0),
-  lastMcbAlertMs(0)
+  lastMcbAlertMs(0),
+  lastWeldedAlertMask(0),
+  lastWeldedAlertMs(0),
+  lastCoilFailAlertMask(0),
+  lastCoilFailAlertMs(0),
+  voltFaultLatched(false),
+  lastVoltFaultCode(0),
+  lastVoltFaultPhaseMask(0),
+  lastVoltFaultMs(0),
+  currFaultLatched(false),
+  lastOcAlertMask(0),
+  lastCurrFaultMs(0)
 {
+}
+
+void PoleFeederManager::resetSupervisionState() {
+  lastMcbAlertMask = 0;
+  lastMcbAlertMs = 0;
+  lastWeldedAlertMask = 0;
+  lastWeldedAlertMs = 0;
+  lastCoilFailAlertMask = 0;
+  lastCoilFailAlertMs = 0;
+  voltFaultLatched = false;
+  lastVoltFaultCode = 0;
+  lastVoltFaultPhaseMask = 0;
+  lastVoltFaultMs = 0;
+  currFaultLatched = false;
+  lastOcAlertMask = 0;
+  lastCurrFaultMs = 0;
 }
 
 #if defined(ARDUINO)
@@ -89,6 +122,11 @@ bool PoleFeederManager::detectMcp23s17() {
 }
 
 bool PoleFeederManager::begin() {
+  resetSupervisionState();
+#if !defined(ARDUINO)
+  simAuxMask = 0;
+  simMcbMask = 0;
+#endif
   detectMcp23s17();
   return true;
 }
@@ -100,7 +138,7 @@ uint8_t PoleFeederManager::readContactorAuxMask() {
   // Active-Low: 100k pull-up to 3.3V (Open = HIGH, Closed/Engaged = LOW)
   return ((~portb) & 0x3F);
 #else
-  return 0;
+  return (simAuxMask & 0x3F);
 #endif
 }
 
@@ -111,7 +149,7 @@ uint8_t PoleFeederManager::readMcbTripMask() {
   // Active-Low: Pulled HIGH normally; Contact to GND when tripped = LOW
   return ((~porta) & 0x3F);
 #else
-  return 0;
+  return (simMcbMask & 0x3F);
 #endif
 }
 
@@ -149,19 +187,42 @@ FeederCommandAckState PoleFeederManager::executeFeederSwitch(uint8_t feederId1Ba
     return FEEDER_ACK_REJECTED_FAULT;
   }
   uint8_t chIdx = feederId1Based - 1;
+  uint8_t chBit = (uint8_t)(1U << chIdx);
 
-  // 1. All OFF commands must remain safe and idempotent
-  if (action == 0) {
+  bool targetOn = false;
+  switch (action) {
+    case MSCB_FEEDER_ACT_OFF:
+      targetOn = false;
+      break;
+    case MSCB_FEEDER_ACT_ON:
+      targetOn = true;
+      break;
+    case MSCB_FEEDER_ACT_TOGGLE:
+      targetOn = !poleActuators.isRelayCommandedOn(chIdx);
+      break;
+    case MSCB_FEEDER_ACT_DEACTIVATE:
+    case MSCB_FEEDER_ACT_REMOVE:
+      poleStorage.setFeederDeactivated(feederId1Based, true);
+      pendingStaggerMask &= (uint8_t)~chBit;
+      targetOn = false;
+      break;
+    case MSCB_FEEDER_ACT_ACTIVATE:
+      poleStorage.setFeederDeactivated(feederId1Based, false);
+      targetOn = false; // Restore to SAFE OFF; never auto-energize
+      break;
+    default:
+      return FEEDER_ACK_REJECTED_FAULT;
+  }
+
+  // 1. De-energizing path (OFF / DEACTIVATE / REMOVE / ACTIVATE / TOGGLE->OFF)
+  if (!targetOn) {
     bool offOk = poleActuators.requestRelayOff(chIdx, "COMMAND_OFF");
     if (!offOk) return FEEDER_ACK_HARDWARE_FAULT;
-    // Check contactor auxiliary if present
     if (!auxHardwareDetected) return FEEDER_ACK_FEEDBACK_NOT_CONNECTED;
-    // FIX H3: Physical contactors require 20–80ms to open (arc quenching).
-    // Reading the auxiliary immediately after de-energizing will almost always
-    // return "closed" and report a false FEEDBACK_UNAVAILABLE. Wait 50ms first.
+    // Physical contactors require 20-80ms to open (arc quenching).
     delay(50);
     uint8_t auxMask = readContactorAuxMask();
-    bool auxClosed = (auxMask & (1 << chIdx)) != 0;
+    bool auxClosed = (auxMask & chBit) != 0;
     return (!auxClosed) ? FEEDER_ACK_COMPLETED : FEEDER_ACK_FEEDBACK_UNAVAILABLE;
   }
 
@@ -175,50 +236,69 @@ FeederCommandAckState PoleFeederManager::executeFeederSwitch(uint8_t feederId1Ba
     return FEEDER_ACK_REJECTED_LOCKED;
   }
 
-  // 4. Actuator Driver Diagnostic Fault: reject ON
+  // 4. Per-Feeder Deactivation/Removal Lock: reject ON until explicitly activated
+  if (poleStorage.isFeederDeactivated(feederId1Based)) {
+    return FEEDER_ACK_REJECTED_LOCKED;
+  }
+
+  // 5. Actuator Driver Diagnostic Fault: reject ON
   if (!poleActuators.isDiagnosticPassed() || poleActuators.getDriverState() != ACTUATOR_STATE_READY) {
     return FEEDER_ACK_HARDWARE_FAULT;
   }
 
-  // 5. Centralized Safety Lock (MSCB_RELAYS_LOCKED_DISABLED)
+  // 6. Centralized Safety Lock (MSCB_RELAYS_LOCKED_DISABLED)
   if (poleActuators.areRelaysLockedDisabled()) {
     return FEEDER_ACK_REJECTED_LOCKED;
   }
 
-  // 6. Drive Relay Output ON
+  // 7. Refuse closing onto an already tripped MCB if hardware supervision is present
+  if (auxHardwareDetected && (readMcbTripMask() & chBit) != 0) {
+    poleActuators.requestRelayOff(chIdx, "MCB_TRIPPED_ABORT");
+    return FEEDER_ACK_MCB_TRIPPED;
+  }
+
+  // 8. Drive Relay Output ON
   bool success = poleActuators.requestRelayOn(chIdx, "COMMAND_ON");
   if (!success) {
     return FEEDER_ACK_HARDWARE_FAULT;
   }
 
-  // 7. Verify Auxiliary Feedback Hardware
+  // 9. Verify Auxiliary Feedback Hardware
   // Strictly NEVER treat GPIO output readback as proof of contactor state!
   if (!auxHardwareDetected) {
     return FEEDER_ACK_FEEDBACK_NOT_CONNECTED;
   }
 
-  // If auxiliary hardware is present, verify contactor closure
-  uint8_t auxMask = readContactorAuxMask();
-  bool auxClosed = (auxMask & (1 << chIdx)) != 0;
-  if (!auxClosed) {
-    return FEEDER_ACK_FEEDBACK_UNAVAILABLE;
+  // Physical contactors require mechanical pull-in time before reading Port B aux contacts
+  delay(50);
+
+  // Check MCB trip status before concluding contactor closed/unavailable
+  uint8_t mcbMask = readMcbTripMask();
+  if ((mcbMask & chBit) != 0) {
+    poleActuators.requestRelayOff(chIdx, "MCB_TRIPPED_ABORT");
+    return FEEDER_ACK_MCB_TRIPPED;
   }
 
-  // Check MCB trip status
-  uint8_t mcbMask = readMcbTripMask();
-  if ((mcbMask & (1 << chIdx)) != 0) {
-    return FEEDER_ACK_MCB_TRIPPED;
+  // Verify physical contactor closure
+  uint8_t auxMask = readContactorAuxMask();
+  bool auxClosed = (auxMask & chBit) != 0;
+  if (!auxClosed) {
+    return FEEDER_ACK_FEEDBACK_UNAVAILABLE;
   }
 
   return FEEDER_ACK_CONTACTOR_CLOSED;
 }
 
 bool PoleFeederManager::processCommandPayload(const PktFeederCmdPayload &cmd) {
+  uint16_t localId = poleStorage.getAssignedPoleId();
+  if (cmd.targetPoleId != localId && cmd.targetPoleId != MSCB_BROADCAST_NODE_ID) {
+    return false;
+  }
+
   // 1. Progression: RECEIVED
   sendAckUplink(cmd.feederId, cmd.sequenceNumber, FEEDER_ACK_RECEIVED);
 
-  // 2. Progression: ACCEPTED & Security Envelope Verification
-  // Reconstruct envelope for verification
+  // 2. Progression: Security Envelope Verification (destination, epoch, expiry when synced, anti-replay, HMAC)
   AuthenticatedCommandEnvelope env;
   env.networkId = MSCB_CMD_NETWORK_MAGIC;
   env.sourceAddress = MSCB_GATEWAY_NODE_ID;
@@ -231,27 +311,10 @@ bool PoleFeederManager::processCommandPayload(const PktFeederCmdPayload &cmd) {
   env.keyEpoch = cmdSecurity.getActiveKeyEpoch();
   memcpy(env.hmacTag, cmd.hmacTag, sizeof(env.hmacTag));
 
-  // Derive current UTC epoch from authenticated mesh time anchor
   uint32_t nowEpoch = poleTimeMgr.getCurrentEpoch();
-
-  // Time-sync gate: only enforce when the pole has a valid synchronized epoch.
-  // If time is NOT synced, skip the expiry check entirely but still enforce HMAC.
-  // This allows field deployment without NTP while keeping replay protection active.
-  // If time IS synced and command is expired, reject it.
-  if (poleTimeMgr.isTimeSynced() && cmd.commandAction != 0) {
-    uint32_t nowEpochCheck = poleTimeMgr.getCurrentEpoch();
-    if (nowEpochCheck > 1700000000UL && cmd.expiryEpochSec > 0 &&
-        nowEpochCheck > cmd.expiryEpochSec) {
-      sendAckUplink(cmd.feederId, cmd.sequenceNumber, FEEDER_ACK_REJECTED_STALE);
-      return false;
-    }
-  }
-
-  // Destination node ID: poleStorage.getAssignedPoleId()
-  // Current UTC Epoch: nowEpoch
   CommandAuthResult authRes = cmdSecurity.verifyCommand(
     env,
-    poleStorage.getAssignedPoleId(),
+    localId,
     nowEpoch
   );
   if (authRes != AUTH_SUCCESS) {
@@ -265,31 +328,41 @@ bool PoleFeederManager::processCommandPayload(const PktFeederCmdPayload &cmd) {
     return false;
   }
 
+  // Validate feeder target & action range after authentication
+  bool validTarget = (cmd.feederId >= 1 && cmd.feederId <= 6) ||
+                     (cmd.feederId == MSCB_FEEDER_ID_ALL) ||
+                     (cmd.feederId == MSCB_FEEDER_ID_GROUP_MASK && (cmd.groupMask & 0x3F) != 0);
+  if (!validTarget || cmd.commandAction > MSCB_FEEDER_ACT_ACTIVATE) {
+    sendAckUplink(cmd.feederId, cmd.sequenceNumber, FEEDER_ACK_REJECTED_FAULT);
+    return false;
+  }
+
   sendAckUplink(cmd.feederId, cmd.sequenceNumber, FEEDER_ACK_ACCEPTED);
+
+  bool isDeenergizing = (cmd.commandAction == MSCB_FEEDER_ACT_OFF ||
+                         cmd.commandAction == MSCB_FEEDER_ACT_DEACTIVATE ||
+                         cmd.commandAction == MSCB_FEEDER_ACT_REMOVE);
 
   // 3. Command Execution
   if (cmd.feederId >= 1 && cmd.feederId <= 6) {
-    // Single Feeder Execution
     FeederCommandAckState finalState = executeFeederSwitch(cmd.feederId, cmd.commandAction);
     sendAckUplink(cmd.feederId, cmd.sequenceNumber, finalState);
-    return (finalState == FEEDER_ACK_COMPLETED || finalState == FEEDER_ACK_CONTACTOR_CLOSED || finalState == FEEDER_ACK_FEEDBACK_NOT_CONNECTED);
-  } else if (cmd.feederId == 0xF0) {
-    // Group Staggered Execution: reject new group ON if already busy
-    if (cmd.commandAction != 0 && pendingStaggerMask != 0) {
+    return mscbIsConfirmedOutputFeederAck((uint8_t)finalState);
+  } else if (cmd.feederId == MSCB_FEEDER_ID_GROUP_MASK) {
+    if (!isDeenergizing && pendingStaggerMask != 0) {
       sendAckUplink(cmd.feederId, cmd.sequenceNumber, FEEDER_ACK_REJECTED_FAULT);
       return false;
     }
-    if (cmd.commandAction == 0) pendingStaggerMask = 0; // Emergency OFF preempts
+    if (isDeenergizing) pendingStaggerMask = 0; // Safety OFF/lockout preempts
     executeGroupSwitch(cmd.groupMask, cmd.commandAction);
     activeCommandSeq = cmd.sequenceNumber;
     return true;
-  } else if (cmd.feederId == 0x00) {
-    // All Feeders Staggered Execution: reject new all ON if already busy
-    if (cmd.commandAction != 0 && pendingStaggerMask != 0) {
+  } else if (cmd.feederId == MSCB_FEEDER_ID_ALL) {
+    if (!isDeenergizing && pendingStaggerMask != 0) {
       sendAckUplink(cmd.feederId, cmd.sequenceNumber, FEEDER_ACK_REJECTED_FAULT);
       return false;
     }
-    if (cmd.commandAction == 0) pendingStaggerMask = 0; // Emergency OFF preempts
+    if (isDeenergizing) pendingStaggerMask = 0; // Safety OFF/lockout preempts
     executeAllSwitch(cmd.commandAction);
     activeCommandSeq = cmd.sequenceNumber;
     return true;
@@ -321,6 +394,48 @@ void PoleFeederManager::emergencyShutdownAll(const char* reason) {
   sendAckUplink(0x00, 0, FEEDER_ACK_COMPLETED);
 }
 
+static float getFirstValidBusVoltage() {
+  for (uint8_t ch = 1; ch <= 3; ch++) {
+    if (poleMetrology.getMeasurementValidity(ch) == MEAS_VALID) {
+      float v = poleMetrology.getChannelValue(ch);
+      if (!isnan(v)) return v;
+    }
+  }
+  return NAN;
+}
+
+static float getPeakMeasuredCurrent(uint8_t feederMask) {
+  float peakI = NAN;
+  for (uint8_t f = 0; f < 6; f++) {
+    if (feederMask != 0 && (feederMask & (1U << f)) == 0) continue;
+    for (uint8_t ph = 0; ph < 3; ph++) {
+      uint8_t lCh = (uint8_t)(4 + f * 3 + ph);
+      if (poleMetrology.getMeasurementValidity(lCh) == MEAS_VALID) {
+        float iVal = poleMetrology.getFeederCurrent(f, ph);
+        if (!isnan(iVal) && (isnan(peakI) || iVal > peakI)) {
+          peakI = iVal;
+        }
+      }
+    }
+  }
+  return peakI;
+}
+
+void PoleFeederManager::emitElectricalAlert(uint8_t pktType, uint8_t alertCode, uint8_t feederMask,
+                                            float busVoltageV, float peakCurrentA) {
+  PktElectricalAlertPayload ev;
+  memset(&ev, 0, sizeof(ev));
+  ev.poleId = poleStorage.getAssignedPoleId();
+  ev.alertCode = alertCode;
+  ev.feederMask = feederMask;
+  ev.busVoltageV = busVoltageV;
+  ev.peakCurrentA = peakCurrentA;
+  uint32_t ep = poleTimeMgr.getCurrentEpoch();
+  uint32_t now = millis();
+  ev.timestampSec = (ep >= 1700000000UL) ? ep : (now / 1000UL);
+  poleMesh.sendUplinkPacket(pktType, (const uint8_t*)&ev, sizeof(ev), PRIO_CRITICAL);
+}
+
 void PoleFeederManager::checkMcbFaults() {
   if (!auxHardwareDetected || !poleStorage.isRegistered() || !poleMesh.isGatewayReachable()) {
     return;
@@ -329,27 +444,188 @@ void PoleFeederManager::checkMcbFaults() {
   uint8_t mcbMask = readMcbTripMask();
   uint8_t activeMask = poleActuators.getActiveRelayMask();
   uint8_t newlyTripped = (uint8_t)((mcbMask & ~lastMcbAlertMask) & 0x3F);
-  // Emit real hardware MCB trip alert if an MCB newly tripped (or cooldown elapsed while tripped on an ON feeder)
-  bool repeatAlertDue = ((mcbMask & activeMask) != 0) && (lastMcbAlertMs == 0 || (uint32_t)(now - lastMcbAlertMs) >= 60000UL);
+
+  // De-energize any relay whose downstream MCB has physically tripped
+  for (uint8_t i = 0; i < 6; i++) {
+    uint8_t chBit = (uint8_t)(1U << i);
+    if ((mcbMask & chBit) != 0 && poleActuators.isRelayCommandedOn(i)) {
+      poleActuators.requestRelayOff(i, "MCB_TRIP_SAFETY_OFF");
+    }
+  }
+
+  bool repeatAlertDue = (mcbMask != 0) &&
+                        ((mcbMask & activeMask) != 0 || (lastMcbAlertMask & mcbMask) != 0) &&
+                        (lastMcbAlertMs == 0 || (uint32_t)(now - lastMcbAlertMs) >= POLE_ELECTRICAL_ALERT_COOLDOWN_MS);
   if (newlyTripped != 0 || repeatAlertDue) {
     lastMcbAlertMs = now;
-    PktElectricalAlertPayload ev;
-    memset(&ev, 0, sizeof(ev));
-    ev.poleId = poleStorage.getAssignedPoleId();
-    ev.alertCode = ELEC_ALERT_MCB_TRIP;
-    ev.feederMask = mcbMask;
-    ev.busVoltageV = NAN;
-    ev.peakCurrentA = NAN;
-    uint32_t ep = poleTimeMgr.getCurrentEpoch();
-    ev.timestampSec = (ep >= 1700000000UL) ? ep : (now / 1000UL);
-    poleMesh.sendUplinkPacket(PKT_ALERT_OVERCURRENT, (const uint8_t*)&ev, sizeof(ev), PRIO_CRITICAL);
+    emitElectricalAlert(PKT_ALERT_OVERCURRENT, ELEC_ALERT_MCB_TRIP, mcbMask,
+                        getFirstValidBusVoltage(), getPeakMeasuredCurrent(mcbMask));
   }
   lastMcbAlertMask = mcbMask;
 }
 
+void PoleFeederManager::checkContactorSupervision() {
+  if (!auxHardwareDetected || !poleStorage.isRegistered() || !poleMesh.isGatewayReachable()) {
+    return;
+  }
+  uint32_t now = millis();
+  uint8_t auxMask = readContactorAuxMask();
+  uint8_t mcbMask = readMcbTripMask();
+
+  uint8_t weldedMask = 0;
+  uint8_t coilFailMask = 0;
+  for (uint8_t i = 0; i < 6; i++) {
+    uint32_t lastSw = poleActuators.getLastSwitchMs(i);
+    if (lastSw != 0 && (uint32_t)(now - lastSw) < POLE_CONTACTOR_SETTLE_MS) {
+      continue;
+    }
+    uint8_t chBit = (uint8_t)(1U << i);
+    bool cmdOn = poleActuators.isRelayCommandedOn(i);
+    bool auxClosed = (auxMask & chBit) != 0;
+    bool mcbTripped = (mcbMask & chBit) != 0;
+
+    if (!cmdOn && auxClosed) {
+      weldedMask |= chBit;
+    } else if (cmdOn && !mcbTripped && !auxClosed) {
+      coilFailMask |= chBit;
+    }
+  }
+
+  uint8_t newlyWelded = (uint8_t)((weldedMask & ~lastWeldedAlertMask) & 0x3F);
+  bool repeatWelded = (weldedMask != 0) &&
+                      (lastWeldedAlertMs == 0 || (uint32_t)(now - lastWeldedAlertMs) >= POLE_ELECTRICAL_ALERT_COOLDOWN_MS);
+  if (newlyWelded != 0 || repeatWelded) {
+    lastWeldedAlertMs = now;
+    emitElectricalAlert(PKT_ALERT_OVERCURRENT, ELEC_ALERT_CONTACTOR_WELDED, weldedMask,
+                        getFirstValidBusVoltage(), getPeakMeasuredCurrent(weldedMask));
+  }
+  lastWeldedAlertMask = weldedMask;
+
+  uint8_t newlyCoilFail = (uint8_t)((coilFailMask & ~lastCoilFailAlertMask) & 0x3F);
+  bool repeatCoil = (coilFailMask != 0) &&
+                    (lastCoilFailAlertMs == 0 || (uint32_t)(now - lastCoilFailAlertMs) >= POLE_ELECTRICAL_ALERT_COOLDOWN_MS);
+  if (newlyCoilFail != 0 || repeatCoil) {
+    lastCoilFailAlertMs = now;
+    emitElectricalAlert(PKT_ALERT_OVERCURRENT, ELEC_ALERT_COIL_FAILURE, coilFailMask,
+                        getFirstValidBusVoltage(), getPeakMeasuredCurrent(coilFailMask));
+  }
+  lastCoilFailAlertMask = coilFailMask;
+}
+
+void PoleFeederManager::checkMetrologyFaults() {
+  if (!poleStorage.isRegistered() || !poleMesh.isGatewayReachable()) {
+    return;
+  }
+  uint32_t now = millis();
+
+  // 1. Real 3-Phase Bus Voltage Fault Check (strictly ONLY when ADS131M08 phase channel is MEAS_VALID)
+  uint8_t validPhaseMask = 0;
+  uint8_t overMask = 0;
+  uint8_t lossMask = 0;
+  uint8_t underMask = 0;
+  float maxOverV = -1.0f;
+  float minLossV = 1000.0f;
+  float minUnderV = 1000.0f;
+
+  for (uint8_t p = 0; p < 3; p++) {
+    uint8_t ch = (uint8_t)(p + 1);
+    if (poleMetrology.getMeasurementValidity(ch) == MEAS_VALID) {
+      float v = poleMetrology.getChannelValue(ch);
+      if (!isnan(v)) {
+        validPhaseMask |= (uint8_t)(1U << p);
+        if (v > POLE_MAX_VALID_VOLTAGE_V) {
+          overMask |= (uint8_t)(1U << p);
+          if (v > maxOverV) maxOverV = v;
+        } else if (v < 20.0f) {
+          lossMask |= (uint8_t)(1U << p);
+          if (v < minLossV) minLossV = v;
+        } else if (v < POLE_MIN_VALID_VOLTAGE_V) {
+          underMask |= (uint8_t)(1U << p);
+          if (v < minUnderV) minUnderV = v;
+        }
+      }
+    }
+  }
+
+  uint8_t faultPhaseMask = (uint8_t)(overMask | lossMask | underMask);
+  if (faultPhaseMask != 0) {
+    uint8_t alertCode = 0;
+    float reportV = NAN;
+    if (overMask != 0) {
+      alertCode = ELEC_ALERT_OVERVOLTAGE;
+      reportV = maxOverV;
+    } else if (lossMask != 0 && lossMask == validPhaseMask) {
+      alertCode = ELEC_ALERT_BUS_VOLTAGE_LOSS;
+      reportV = minLossV;
+    } else if (lossMask != 0) {
+      alertCode = ELEC_ALERT_PHASE_LOSS;
+      reportV = minLossV;
+    } else {
+      alertCode = ELEC_ALERT_UNDERVOLTAGE;
+      reportV = minUnderV;
+    }
+
+    bool stateEscalated = (!voltFaultLatched ||
+                           lastVoltFaultCode != alertCode ||
+                           lastVoltFaultPhaseMask != faultPhaseMask);
+    bool cooldownDue = (lastVoltFaultMs == 0 || (uint32_t)(now - lastVoltFaultMs) >= POLE_ELECTRICAL_ALERT_COOLDOWN_MS);
+    if (stateEscalated || cooldownDue) {
+      voltFaultLatched = true;
+      lastVoltFaultCode = alertCode;
+      lastVoltFaultPhaseMask = faultPhaseMask;
+      lastVoltFaultMs = now;
+      emitElectricalAlert(PKT_ALERT_VOLTAGE_FAULT, alertCode,
+                          poleActuators.getActiveRelayMask(), reportV, NAN);
+    }
+  } else if (validPhaseMask != 0) {
+    voltFaultLatched = false;
+    lastVoltFaultCode = 0;
+    lastVoltFaultPhaseMask = 0;
+  }
+
+  // 2. Real Overcurrent Fault Check across all 6 Feeders x 3 Phases (strictly ONLY MEAS_VALID CTs)
+  bool anyValidCt = false;
+  uint8_t ocMask = 0;
+  float peakI = 0.0f;
+  for (uint8_t f = 0; f < 6; f++) {
+    for (uint8_t ph = 0; ph < 3; ph++) {
+      uint8_t lCh = (uint8_t)(4 + f * 3 + ph);
+      if (poleMetrology.getMeasurementValidity(lCh) == MEAS_VALID) {
+        anyValidCt = true;
+        float iVal = poleMetrology.getFeederCurrent(f, ph);
+        if (!isnan(iVal) && iVal > POLE_OVERCURRENT_TRIP_A) {
+          ocMask |= (uint8_t)(1U << f);
+          if (iVal > peakI) peakI = iVal;
+        }
+      }
+    }
+  }
+
+  if (ocMask != 0) {
+    uint8_t newOc = (uint8_t)((ocMask & ~lastOcAlertMask) & 0x3F);
+    bool cooldownDue = (lastCurrFaultMs == 0 || (uint32_t)(now - lastCurrFaultMs) >= POLE_ELECTRICAL_ALERT_COOLDOWN_MS);
+    if (!currFaultLatched || newOc != 0 || cooldownDue) {
+      currFaultLatched = true;
+      lastOcAlertMask = ocMask;
+      lastCurrFaultMs = now;
+      emitElectricalAlert(PKT_ALERT_OVERCURRENT, ELEC_ALERT_OVERCURRENT, ocMask,
+                          getFirstValidBusVoltage(), peakI);
+    }
+  } else if (anyValidCt) {
+    currFaultLatched = false;
+    lastOcAlertMask = 0;
+  }
+}
+
+void PoleFeederManager::checkElectricalFaults() {
+  checkMcbFaults();
+  checkContactorSupervision();
+  checkMetrologyFaults();
+}
+
 void PoleFeederManager::service() {
   poleActuators.servicePhysicalAuthorization();
-  checkMcbFaults();
+  checkElectricalFaults();
   if (pendingStaggerMask == 0) return;
 
   uint32_t now = millis();

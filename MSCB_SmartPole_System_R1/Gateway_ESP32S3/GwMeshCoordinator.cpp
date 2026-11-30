@@ -9,33 +9,17 @@
 #include "GwHeartbeatMonitor.h"
 #include "GwNetworkQueue.h"
 #include "GwScheduleManager.h"
+#include <cmath>
 #include <string.h>
 
 // Feeder ACK classification (single source of truth for the gateway).
-// A success state must never be counted as a rejection: CONTACTOR_CLOSED,
-// RELAY_OUTPUT_ENERGIZED and OUTPUT_CHANGED are the pole's normal ON results.
-static bool isRejectedFeederAck(uint8_t s) {
-  switch (s) {
-    case FEEDER_ACK_REJECTED_STALE:
-    case FEEDER_ACK_REJECTED_LOCKED:
-    case FEEDER_ACK_REJECTED_FAULT:
-    case FEEDER_ACK_REJECTED_TIME_UNSYNCED:
-    case FEEDER_ACK_HARDWARE_FAULT:
-    case FEEDER_ACK_MCB_TRIPPED:
-    case FEEDER_ACK_COMMAND_TIMEOUT:
-      return true;
-    default:
-      return false;
-  }
+// Shared ACK classification helpers are provided by MSCBShared/NetworkTypes.h
+static inline bool isRejectedFeederAck(uint8_t s) {
+  return mscbIsRejectedFeederAck(s);
 }
 
-static bool isTerminalFeederAck(uint8_t s) {
-  return isRejectedFeederAck(s) || s == FEEDER_ACK_COMPLETED ||
-         s == FEEDER_ACK_CONTACTOR_CLOSED || s == FEEDER_ACK_OUTPUT_CHANGED ||
-         s == FEEDER_ACK_RELAY_OUTPUT_ENERGIZED ||
-         s == FEEDER_ACK_AUXILIARY_FEEDBACK_VERIFIED ||
-         s == FEEDER_ACK_FEEDBACK_NOT_CONNECTED ||
-         s == FEEDER_ACK_FEEDBACK_UNAVAILABLE;
+static inline bool isTerminalFeederAck(uint8_t s) {
+  return mscbIsTerminalFeederAck(s);
 }
 
 GwMeshCoordinator gwMesh;
@@ -269,11 +253,12 @@ void GwMeshCoordinator::serviceRegistrationRetries() {
     if (!cp || cp->status != POLE_STATUS_PENDING_ACK)
       continue;
     if (cp->regResponseAttempts >= GW_REG_RESP_MAX_RETRIES) {
-      if (cp->regDeliveryState != 4) {
+      if (cp->regDeliveryState != 4 && cp->regDeliveryState != 5) {
         RegisteredPole *mp = gwRegistry.findPoleById(cp->poleId);
         if (mp) {
           mp->regDeliveryState = 4; // HANDSHAKE_TIMED_OUT
           handshakeTimeoutCount++;
+          gwRegistry.saveRegistry();
         }
       }
       continue;
@@ -452,7 +437,7 @@ bool GwMeshCoordinator::processIncomingWireFrame(const MeshWireFrame &frame,
         if (!cmdSecurity.isKeyProvisioned()) {
           Serial.println(F("[SECURITY] ❌ Registration request dropped: "
                            "Gateway key unprovisioned (fail-closed)"));
-          break;
+          return false;
         }
 
         PktRegisterRequestPayload req;
@@ -461,21 +446,21 @@ bool GwMeshCoordinator::processIncomingWireFrame(const MeshWireFrame &frame,
         if (!mscbIsValidMac(req.macAddress, false)) {
           Serial.println(F("[SECURITY] ❌ Registration request dropped: "
                            "Invalid MAC address"));
-          break;
+          return false;
         }
 
-        // Enforce: unregistered or revoked nodes cannot relay JOIN_REQ for other nodes
+        // Enforce: only confirmed POLE_STATUS_ACTIVE Sub-Gateways may relay child JOIN_REQ
         bool isRelayedHop =
             (frame.header.hopCount > 0) ||
             (frame.header.previousHopAddress < MSCB_EPHEMERAL_JOIN_MIN &&
              frame.header.previousHopAddress != frame.header.srcAddress &&
              frame.header.previousHopAddress != MSCB_GATEWAY_NODE_ID);
         if (isRelayedHop &&
-            gwRegistry.findPoleById(frame.header.previousHopAddress) == nullptr) {
+            gwRegistry.findActivePoleById(frame.header.previousHopAddress) == nullptr) {
           invalidPacketsCount++;
-          Serial.printf("[SECURITY] ❌ Blocked PKT_REGISTER_REQUEST relayed by unregistered/revoked hop 0x%04X\n",
+          Serial.printf("[SECURITY] ❌ Blocked PKT_REGISTER_REQUEST relayed by non-active/unregistered hop 0x%04X\n",
                         frame.header.previousHopAddress);
-          break;
+          return false;
         }
 
         uint16_t returnHop =
@@ -659,7 +644,9 @@ bool GwMeshCoordinator::processIncomingWireFrame(const MeshWireFrame &frame,
         p->lastHeartbeatSeq = hb.seqNonce;
         p->lastUptimeSec = hb.uptimeSec;
         if (returnHop != 0 && returnHop != MSCB_GATEWAY_NODE_ID) {
-          p->firstHopAddress = returnHop;
+          p->firstHopAddress = (returnHop == p->poleId && hb.primaryParent == MSCB_GATEWAY_NODE_ID)
+                                   ? MSCB_GATEWAY_NODE_ID
+                                   : returnHop;
         }
 
         // Active registered pole: Confirm handshake & update node telemetry +
@@ -958,6 +945,14 @@ bool GwMeshCoordinator::processIncomingWireFrame(const MeshWireFrame &frame,
         PktFeederAckPayload ack;
         memcpy(&ack, frame.payload, sizeof(PktFeederAckPayload));
 
+        if (mscbIsValidAssignedPoleId(ack.poleId) &&
+            ack.poleId == frame.header.srcAddress &&
+            ack.ackState >= FEEDER_ACK_OUTPUT_CHANGED) {
+          gwRegistry.updateFeederHardwareStatus(
+              ack.poleId, ack.currentRelayMask, ack.currentAuxMask,
+              ack.currentMcbMask, ack.auxFeedbackValid, ack.mcbStatusValid);
+        }
+
         if (feederAckPending && ack.sequenceNumber == pendingAckSeq &&
             ack.poleId == pendingAckPole) {
           lastAckState = ack.ackState;
@@ -1052,7 +1047,7 @@ bool GwMeshCoordinator::processIncomingWireFrame(const MeshWireFrame &frame,
         // Forward to network queue if active batch
         gwNetworkQueue.onFeederAck(ack);
 
-        // Also update registry relay mask
+        // Also update registry relay mask & freshest uplink first hop
         RegisteredPole *p = gwRegistry.findPoleById(ack.poleId);
         if (p) {
           p->feederStateMask = ack.currentRelayMask;
@@ -1060,6 +1055,16 @@ bool GwMeshCoordinator::processIncomingWireFrame(const MeshWireFrame &frame,
           p->mcbStatusMask = ack.currentMcbMask;
           p->auxFeedbackValid = ack.auxFeedbackValid;
           p->mcbStatusValid = ack.mcbStatusValid;
+          if (frame.header.previousHopAddress != 0 &&
+              frame.header.previousHopAddress != MSCB_GATEWAY_NODE_ID) {
+            if (frame.header.previousHopAddress == p->poleId &&
+                p->primaryParent == MSCB_GATEWAY_NODE_ID) {
+              p->firstHopAddress = MSCB_GATEWAY_NODE_ID;
+            } else if (frame.header.previousHopAddress == p->poleId ||
+                       gwRegistry.findActivePoleById(frame.header.previousHopAddress) != nullptr) {
+              p->firstHopAddress = frame.header.previousHopAddress;
+            }
+          }
         }
       }
       break;
@@ -1072,6 +1077,31 @@ bool GwMeshCoordinator::processIncomingWireFrame(const MeshWireFrame &frame,
         p->lastSeenTimestamp = millis() / 1000;
         p->lastRssi = rssi;
         p->lastSnr = snr;
+        if (frame.header.type == PKT_TELEMETRY_POLE_SUMMARY &&
+            frame.header.payloadLen >= sizeof(PktPoleTelemetrySummaryPayload)) {
+          PktPoleTelemetrySummaryPayload tel;
+          memcpy(&tel, frame.payload, sizeof(PktPoleTelemetrySummaryPayload));
+          if (mscbIsValidAssignedPoleId(tel.poleId) &&
+              tel.poleId == frame.header.srcAddress) {
+            float repV = NAN;
+            if ((tel.voltageValidMask & 0x01) != 0 && !std::isnan(tel.busVoltageR) && tel.busVoltageR >= 0.0f) {
+              repV = tel.busVoltageR;
+            } else if ((tel.voltageValidMask & 0x02) != 0 && !std::isnan(tel.busVoltageY) && tel.busVoltageY >= 0.0f) {
+              repV = tel.busVoltageY;
+            } else if ((tel.voltageValidMask & 0x04) != 0 && !std::isnan(tel.busVoltageB) && tel.busVoltageB >= 0.0f) {
+              repV = tel.busVoltageB;
+            }
+            gwRegistry.updateNodeTelemetry(
+                p->poleId, 0, 0, p->rank,
+                tel.feederStateMask, tel.auxFeedbackMask, tel.mcbStatusMask,
+                repV, tel.totalCurrentA, rssi, snr,
+                tel.auxFeedbackValid, tel.mcbStatusValid);
+            gwRegistry.updateExtendedMetrology(
+                p->poleId, tel.busVoltageR, tel.busVoltageY, tel.busVoltageB,
+                tel.frequencyHz, tel.feederCurrentA,
+                tel.voltageValidMask, tel.feederCurrentValidMask);
+          }
+        }
       }
       break;
     }
@@ -1091,6 +1121,7 @@ bool GwMeshCoordinator::processIncomingWireFrame(const MeshWireFrame &frame,
       ev.packetType = frame.header.type;
       ev.rssi = rssi;
       ev.snr = snr;
+      bool validPayload = false;
       if (frame.header.payloadLen >= sizeof(PktElectricalAlertPayload)) {
         PktElectricalAlertPayload ap;
         memcpy(&ap, frame.payload, sizeof(PktElectricalAlertPayload));
@@ -1100,23 +1131,38 @@ bool GwMeshCoordinator::processIncomingWireFrame(const MeshWireFrame &frame,
           ev.busVoltageV = ap.busVoltageV;
           ev.totalCurrentA = ap.peakCurrentA;
           ev.timestamp = ap.timestampSec;
-        } else {
-          ev.alertCode = (frame.header.type == PKT_ALERT_OVERCURRENT)
-                             ? ELEC_ALERT_OVERCURRENT
-                             : ELEC_ALERT_OVERVOLTAGE;
-          ev.feederMask = p ? p->mcbStatusMask : 0;
-          ev.busVoltageV = p ? p->lastBusVoltage : 0.0f;
-          ev.totalCurrentA = p ? p->lastCurrent : 0.0f;
+          validPayload = true;
         }
-      } else {
-        ev.alertCode = (frame.header.type == PKT_ALERT_OVERCURRENT)
-                           ? ELEC_ALERT_OVERCURRENT
-                           : ELEC_ALERT_OVERVOLTAGE;
+      }
+      if (!validPayload) {
+        bool hasCachedV = (p && p->voltageValid == MEAS_VALID &&
+                           !std::isnan(p->lastBusVoltage) && p->lastBusVoltage >= 0.0f);
+        bool hasCachedI = (p && p->currentValid == MEAS_VALID &&
+                           !std::isnan(p->lastCurrent) && p->lastCurrent >= 0.0f);
         ev.feederMask = p ? p->mcbStatusMask : 0;
-        ev.busVoltageV = p ? p->lastBusVoltage : 0.0f;
-        ev.totalCurrentA = p ? p->lastCurrent : 0.0f;
+        ev.busVoltageV = hasCachedV ? p->lastBusVoltage : NAN;
+        ev.totalCurrentA = hasCachedI ? p->lastCurrent : NAN;
+        if (frame.header.type == PKT_ALERT_OVERCURRENT) {
+          ev.alertCode = ELEC_ALERT_OVERCURRENT;
+        } else if (hasCachedV) {
+          if (p->lastBusVoltage < 20.0f) {
+            ev.alertCode = ELEC_ALERT_BUS_VOLTAGE_LOSS;
+          } else if (p->lastBusVoltage < 80.0f) {
+            ev.alertCode = ELEC_ALERT_UNDERVOLTAGE;
+          } else if (p->lastBusVoltage > 290.0f) {
+            ev.alertCode = ELEC_ALERT_OVERVOLTAGE;
+          } else {
+            ev.alertCode = 0; // Unspecified voltage fault (never fabricate overvoltage)
+          }
+        } else {
+          ev.alertCode = 0; // Unspecified voltage fault (no valid voltage cached)
+        }
       }
       if (p) {
+        if (validPayload) {
+          gwRegistry.recordElectricalFault(p->poleId, ev.alertCode, ev.feederMask,
+                                           ev.busVoltageV, ev.totalCurrentA, ev.timestamp);
+        }
         pushElectricalFaultAlert(ev);
       }
       Serial.printf("[ALERT] Electrical fault pkt=0x%02X code=%u pole=0x%04X V=%.1f I=%.2f (len=%u)\n",
@@ -1673,7 +1719,8 @@ void GwMeshCoordinator::serviceDownPoleAutoPing() {
     const RegisteredPole *p = gwRegistry.getPoleByIndex(i);
     if (!p || p->status != POLE_STATUS_ACTIVE) continue;
     PoleHealthStateMonitor st = gwHeartbeat.getPoleState(p->poleId);
-    if (st != POLE_STATE_OFFLINE && st != POLE_STATE_UNREACHABLE_VIA_PARENT) {
+    if (st != POLE_STATE_OFFLINE && st != POLE_STATE_UNREACHABLE_VIA_PARENT &&
+        !gwHeartbeat.isReassessmentNeeded(p->poleId)) {
       continue;
     }
     int slot = -1;

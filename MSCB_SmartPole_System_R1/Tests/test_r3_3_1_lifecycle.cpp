@@ -454,22 +454,32 @@ int main() {
   // Revoke ACK, Offline Unreachable, Authenticated Restore & Multi-hop Recovery
   // ------------------------------------------------------------------
   std::cout << "\n[SECTION 4: REMOVAL, REVOCATION, AUTHENTICATED RESTORE & RE-ENROLMENT]\n";
-  // Temporary removal of Pole B
+  // Temporary removal refusal via Telegram UI + internal detach API preservation (Policy #1)
+  uint8_t activeBeforeDel = gwRegistry.getActiveCount();
   gwTelegram.handleCallback(5505296197LL, "DEL_PROMPT:3"); // idB is 3
-  CHECK(strstr(gwTelegram.getLastSentMessageText(), "Temporary Remove") != nullptr &&
-            strstr(gwTelegram.getLastSentMessageText(), "Permanent Revoke") != nullptr,
-        "M19a Telegram DEL_PROMPT separates Temporary Remove vs Permanent Revoke");
+  CHECK(strstr(gwTelegram.getLastSentMessageText(), "POLE DELETION DISABLED") != nullptr &&
+            gwRegistry.getActiveCount() == activeBeforeDel &&
+            gwRegistry.findPoleById(idB) != nullptr,
+        "M19a Telegram DEL_PROMPT refuses destructive removal and preserves registered Pole B");
 
   char remCb[32];
   snprintf(remCb, sizeof(remCb), "REM_CONFIRM:%u", idB);
   gwTelegram.handleCallback(5505296197LL, remCb);
+  CHECK(strstr(gwTelegram.getLastSentMessageText(), "POLE DELETION DISABLED") != nullptr &&
+            gwRegistry.findPoleById(idB) != nullptr,
+        "M19a-2 Telegram REM_CONFIRM refuses detach callback and preserves Pole B");
+
+  // Exercise preserved internal non-Telegram removePoleTemporarily API for child migration verification
+  PoleDeleteResult internalDetachRes =
+      gwRegistry.removePoleTemporarily(idB, "ADMIN_1", "INTERNAL_TEST");
   RegisteredPole *poleCAfter = gwRegistry.findPoleById(idC);
-  CHECK(gwRegistry.findPoleById(idB) == nullptr &&
+  CHECK(internalDetachRes == DELETE_SUCCESS &&
+            gwRegistry.findPoleById(idB) == nullptr &&
             !gwRegistry.isMacRevoked(macB) &&
             gwRegistry.findDetachedByMac(macB) != nullptr &&
             poleCAfter != nullptr &&
             poleCAfter->primaryParent == idA,
-        "M19b Temporary removal detaches Pole B, keeps NOT blacklisted, migrates child C -> A");
+        "M19b Internal removePoleTemporarily API detaches Pole B, keeps NOT blacklisted, migrates child C -> A");
 
   // Offline Revocation test on Pole C (3 retries exhaust without ACK -> UNREACHABLE)
   gwRegistry.deleteAndRevokePoleEx(idC, "ADMIN_1", "OFFLINE_TEST");

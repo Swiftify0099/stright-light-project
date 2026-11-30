@@ -426,76 +426,23 @@ void loop() {
   // 4. Service Periodic Heartbeat Sender
   poleHeartbeat.service();
 
-  // 5. Service Feeder Staggering Queue
-  poleFeederMgr.service();
-
-  // 6. Service Metrology Subsystem Watchdog & Freshness
+  // 5. Service Metrology Subsystem Watchdog & Freshness (before fault supervision)
   poleMetrology.service();
 
-  // 7. Periodic Output Verification & Real Hardware Electrical Fault Reporting
+  // 6. Verify Physical Relay Output Readbacks
   poleActuators.verifyAllOutputs();
+
+  // 7. Service Feeder Staggering Queue & Closed-Loop Electrical Fault Supervision
+  //    (MCB trips, welded contactors, coil failures, 3-phase R/Y/B voltage faults, overcurrent)
+  poleFeederMgr.service();
+
+  // 7b. Periodic 3-phase & 6-feeder metrology summary uplink (strictly NAN when absent/uncalibrated)
   {
-    static uint32_t s_lastVoltFaultMs = 0;
-    static uint32_t s_lastCurrFaultMs = 0;
-    static bool s_voltFaultLatched = false;
-    static bool s_currFaultLatched = false;
-    if (poleStorage.isRegistered() && poleMesh.isGatewayReachable()) {
-      // Real Bus Voltage Fault (strictly ONLY when ADS131M08 channel is MEAS_VALID & calibrated)
-      if (poleMetrology.getMeasurementValidity(1) == MEAS_VALID) {
-        float vr = poleMetrology.getBusVoltageR();
-        if (!isnan(vr) && (vr < POLE_MIN_VALID_VOLTAGE_V || vr > POLE_MAX_VALID_VOLTAGE_V)) {
-          if (!s_voltFaultLatched || (uint32_t)(currentMs - s_lastVoltFaultMs) >= 60000UL) {
-            s_voltFaultLatched = true;
-            s_lastVoltFaultMs = currentMs;
-            PktElectricalAlertPayload ev;
-            memset(&ev, 0, sizeof(ev));
-            ev.poleId = poleStorage.getAssignedPoleId();
-            ev.alertCode = (vr > POLE_MAX_VALID_VOLTAGE_V) ? ELEC_ALERT_OVERVOLTAGE :
-                           ((vr < 20.0f) ? ELEC_ALERT_BUS_VOLTAGE_LOSS : ELEC_ALERT_UNDERVOLTAGE);
-            ev.feederMask = poleActuators.getActiveRelayMask();
-            ev.busVoltageV = vr;
-            ev.peakCurrentA = NAN;
-            uint32_t ep = poleTimeMgr.getCurrentEpoch();
-            ev.timestampSec = (ep >= 1700000000UL) ? ep : (currentMs / 1000UL);
-            poleMesh.sendUplinkPacket(PKT_ALERT_VOLTAGE_FAULT, (const uint8_t*)&ev, sizeof(ev), PRIO_CRITICAL);
-          }
-        } else {
-          s_voltFaultLatched = false;
-        }
-      }
-      // Real Overcurrent Fault (strictly ONLY when CT channel is MEAS_VALID)
-      uint8_t ocMask = 0;
-      float peakI = 0.0f;
-      for (uint8_t f = 0; f < 6; f++) {
-        for (uint8_t ph = 0; ph < 3; ph++) {
-          uint8_t lCh = (uint8_t)(4 + f * 3 + ph);
-          if (poleMetrology.getMeasurementValidity(lCh) == MEAS_VALID) {
-            float iVal = poleMetrology.getFeederCurrent(f, ph);
-            if (!isnan(iVal) && iVal > POLE_OVERCURRENT_TRIP_A) {
-              ocMask |= (1 << f);
-              if (iVal > peakI) peakI = iVal;
-            }
-          }
-        }
-      }
-      if (ocMask != 0) {
-        if (!s_currFaultLatched || (uint32_t)(currentMs - s_lastCurrFaultMs) >= 60000UL) {
-          s_currFaultLatched = true;
-          s_lastCurrFaultMs = currentMs;
-          PktElectricalAlertPayload ev;
-          memset(&ev, 0, sizeof(ev));
-          ev.poleId = poleStorage.getAssignedPoleId();
-          ev.alertCode = ELEC_ALERT_OVERCURRENT;
-          ev.feederMask = ocMask;
-          ev.busVoltageV = poleMetrology.getBusVoltageR();
-          ev.peakCurrentA = peakI;
-          uint32_t ep = poleTimeMgr.getCurrentEpoch();
-          ev.timestampSec = (ep >= 1700000000UL) ? ep : (currentMs / 1000UL);
-          poleMesh.sendUplinkPacket(PKT_ALERT_OVERCURRENT, (const uint8_t*)&ev, sizeof(ev), PRIO_CRITICAL);
-        }
-      } else {
-        s_currFaultLatched = false;
-      }
+    static uint32_t s_lastTelSummaryMs = 0;
+    if (poleStorage.isRegistered() && poleMesh.isGatewayReachable() &&
+        (uint32_t)(currentMs - s_lastTelSummaryMs) >= 60000UL) {
+      s_lastTelSummaryMs = currentMs;
+      poleHeartbeat.sendTelemetrySummary();
     }
   }
 

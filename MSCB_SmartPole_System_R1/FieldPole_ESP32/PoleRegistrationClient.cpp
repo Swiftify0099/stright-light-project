@@ -168,9 +168,20 @@ bool PoleRegistrationClient::begin() {
              mscbIsValidAssignedPoleId(poleStorage.getAssignedPoleId())) {
     state = REG_CLIENT_WAITING_FOR_HANDSHAKE;
     sessionToken = (poleStorage.getSessionToken() != 0) ? poleStorage.getSessionToken() : generateSessionToken();
+    lastReqNonce = poleStorage.getLastReqNonce();
+    clearPendingNonceRing();
+    if (lastReqNonce != 0) {
+      recordPendingNonce(lastReqNonce);
+    }
     handshakeStartMs = millis();
     hasPendingSession = true;
-    poleMesh.setNodeIdentity(poleStorage.getAssignedPoleId(), poleStorage.getPrimaryParent(), poleStorage.getNetworkRank());
+    uint16_t resumePar = poleStorage.getPrimaryParent();
+    uint8_t resumeRank = poleStorage.getNetworkRank();
+    if (resumePar != 0 && (resumeRank == 0 || resumeRank > MESH_MAX_HOPS)) {
+      resumeRank = (resumePar == MSCB_GATEWAY_NODE_ID) ? 1 : 2;
+      poleStorage.saveRouting(resumePar, poleStorage.getBackupParent(), resumeRank);
+    }
+    poleMesh.setNodeIdentity(poleStorage.getAssignedPoleId(), resumePar, resumeRank);
     Serial.println(F("[REG_CLIENT] 🔄 Resuming WAITING_FOR_HANDSHAKE after reboot."));
   } else if (poleStorage.getRegState() == REG_CLIENT_PENDING_APPROVAL) {
     state = REG_CLIENT_PENDING_APPROVAL;
@@ -462,10 +473,14 @@ bool PoleRegistrationClient::handleRegisterResponse(const PktRegisterResponsePay
   }
   lastSessionMatchOk = true;
 
-  // Validate response nonce against latest request (or current-session transmitted nonces when PENDING_APPROVAL)
+  // Validate response nonce against latest request or current-session transmitted nonces
+  bool awaitingSessionResp = (state == REG_CLIENT_PENDING_APPROVAL ||
+                              state == REG_CLIENT_WAITING_FOR_GATEWAY ||
+                              state == REG_CLIENT_REQUEST_TRANSMITTED ||
+                              hasPendingSession);
   bool nonceOk = (resp.nonce != 0) &&
                  ((lastReqNonce != 0 && resp.nonce == lastReqNonce) ||
-                  (state == REG_CLIENT_PENDING_APPROVAL && isKnownPendingNonce(resp.nonce)));
+                  (awaitingSessionResp && isKnownPendingNonce(resp.nonce)));
   if (!nonceOk) {
     Serial.println(F("[REG_CLIENT] ❌ Registration response rejected: Stale or unrelated nonce!"));
     lastError = REG_ERR_NONCE_MISMATCH;
@@ -520,17 +535,11 @@ bool PoleRegistrationClient::handleRegisterResponse(const PktRegisterResponsePay
     lastAcceptedRespNonce = resp.nonce;
     lastAcceptedRespStatus = resp.status;
     lastValidRespOk = true;
+    clearPendingNonceRing();
     strncpy(lastRespResultStr, "APPROVED", sizeof(lastRespResultStr) - 1);
     state = REG_CLIENT_APPROVAL_RECEIVED;
 
-    char name[16];
-    snprintf(name, sizeof(name), "POLE_%02u", (unsigned)resp.assignedPoleId);
-    poleStorage.saveRegistration(resp.assignedPoleId, name, resp.assignedParent, sessionToken, true);
-    if (resp.heartbeatIntervalSec > 0) {
-      poleStorage.setHeartbeatIntervalSec(resp.heartbeatIntervalSec);
-    }
-
-    // Runtime mesh router identity update without requiring manual reboot!
+    // Derive rank before saving so WAITING_FOR_HANDSHAKE survives reboot intact
     uint8_t rank = (resp.assignedParent == MSCB_GATEWAY_NODE_ID) ? 1 : 2;
     for (uint8_t i = 0; i < poleMesh.getNeighborCount(); i++) {
       const MeshNeighbor* nb = poleMesh.getNeighbor(i);
@@ -539,6 +548,16 @@ bool PoleRegistrationClient::handleRegisterResponse(const PktRegisterResponsePay
         break;
       }
     }
+
+    char name[16];
+    snprintf(name, sizeof(name), "POLE_%02u", (unsigned)resp.assignedPoleId);
+    poleStorage.setLastReqNonce(resp.nonce);
+    poleStorage.saveRegistration(resp.assignedPoleId, name, resp.assignedParent, sessionToken, true, rank);
+    if (resp.heartbeatIntervalSec > 0) {
+      poleStorage.setHeartbeatIntervalSec(resp.heartbeatIntervalSec);
+    }
+
+    // Runtime mesh router identity update without requiring manual reboot!
     poleMesh.setNodeIdentity(resp.assignedPoleId, resp.assignedParent, rank);
 
     // Move to WAITING_FOR_HANDSHAKE until Gateway confirms first valid heartbeat (HB_ACK_OK)

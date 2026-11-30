@@ -29,6 +29,7 @@
 #include "../MSCBShared/NetworkTypes.h"
 #include "../MSCBShared/Protocol.h"
 
+#include <cmath>
 #include <cstring>
 #include <iostream>
 #include <set>
@@ -549,6 +550,1335 @@ int main() {
             strstr(gwTelegram.getLastSentMessageText(), "GATEWAY (0x0001)") !=
                 nullptr,
         "R4.5h showPoleDetail surfaces Gateway parent and Sub-Gateway children");
+
+  // ------------------------------------------------------------------
+  // 6. P0 End-to-End Registration, Parent Selection, Timeout & Reboot Survival
+  // ------------------------------------------------------------------
+  std::cout << "\n[6. P0 COMPLETE REGISTRATION FLOW, PARENT SELECTION & REBOOT SURVIVAL]\n";
+  const uint8_t macG[6] = {0x10, 0x22, 0x33, 0x44, 0x00, 0x10};
+  const uint16_t ephG = mscbMakeEphemeralJoinAddr(macG);
+
+  poleStorage.begin();
+  poleStorage.clearRegistration(false);
+  poleRadio.begin();
+  poleRadio.setRadioDetected(true);
+  poleMesh.begin();
+  poleRegClient.begin();
+  poleRegClient.setMacAddress(macG);
+  poleHeartbeat.begin();
+
+  // Discover Pole G via Gateway and ensure discovery alert carries Register Pole button
+  CHECK(poleRegClient.triggerRegistrationRequest(),
+        "R4.6a Pole G transmits initial JOIN_REQ #1");
+  const uint32_t nonceG1 = poleRegClient.getLastRequestNonce();
+  const uint32_t sessG = poleRegClient.getSessionToken();
+
+  // Simulate lost PENDING_APPROVAL ACK so Pole G retries JOIN_REQ #2 while WAITING_FOR_GATEWAY
+  poleRegClient.service(); // REQUEST_TRANSMITTED -> WAITING_FOR_GATEWAY
+  g_simulatedMillis += 13000;
+  poleRegClient.service(); // retries JOIN_REQ #2 with nonceG2
+  const uint32_t nonceG2 = poleRegClient.getLastRequestNonce();
+  CHECK(nonceG2 != nonceG1 &&
+            poleRegClient.getState() == REG_CLIENT_REQUEST_TRANSMITTED,
+        "R4.6b Lost ACK triggers JOIN_REQ #2 with incremented nonce");
+
+  // Deliver delayed REG_RESP_PENDING_APPROVAL matching earlier nonceG1
+  PktRegisterResponsePayload delayedPendAck;
+  memset(&delayedPendAck, 0, sizeof(delayedPendAck));
+  memcpy(delayedPendAck.macAddress, macG, 6);
+  delayedPendAck.status = REG_RESP_PENDING_APPROVAL;
+  delayedPendAck.assignedParent = poleA->poleId;
+  delayedPendAck.heartbeatIntervalSec = 30;
+  delayedPendAck.networkKeyEpoch = cmdSecurity.getActiveKeyEpoch();
+  delayedPendAck.sessionToken = sessG;
+  delayedPendAck.nonce = nonceG1;
+  cmdSecurity.computeRegisterResponseAuth(delayedPendAck, delayedPendAck.authTag);
+  CHECK(poleRegClient.handleRegisterResponse(delayedPendAck) &&
+            poleRegClient.getState() == REG_CLIENT_PENDING_APPROVAL,
+        "R4.6c Field Pole accepts delayed response matching earlier session nonce in ring");
+
+  // Bogus unrelated nonce still rejected even in pending session
+  PktRegisterResponsePayload bogusNonceResp = delayedPendAck;
+  bogusNonceResp.nonce = nonceG2 + 77U;
+  cmdSecurity.computeRegisterResponseAuth(bogusNonceResp, bogusNonceResp.authTag);
+  CHECK(!poleRegClient.handleRegisterResponse(bogusNonceResp) &&
+            poleRegClient.getLastError() == REG_ERR_NONCE_MISMATCH,
+        "R4.6d Unrelated nonce still fails closed with REG_ERR_NONCE_MISMATCH");
+
+  // Gateway ingests JOIN_REQ #1/#2 and notifies Telegram with Register Pole button
+  PktRegisterRequestPayload reqG = makeJoinPayload(macG, poleA->poleId, sessG, nonceG2);
+  MeshWireFrame jfG = makeFrame(PKT_REGISTER_REQUEST, ephG, MSCB_GATEWAY_NODE_ID,
+                                MSCB_GATEWAY_NODE_ID, poleA->poleId, &reqG, sizeof(reqG), 1);
+  CHECK(gwMesh.processIncomingWireFrame(jfG, -68, 8) &&
+            gwRegistry.hasPendingRegistrationAlert(),
+        "R4.6e Gateway queues Pole G and raises pending notification");
+
+  gwTelegram.resetNotificationQueue();
+  gwTelegram.clearLastSent();
+  g_simulatedMillis += 7000;
+  gwTelegram.service();
+  CHECK(strstr(gwTelegram.getLastSentMessageText(), "NEW POLE REGISTRATION REQUEST") != nullptr &&
+            strstr(gwTelegram.getLastSentKeyboardJson(), "Register Pole") != nullptr &&
+            strstr(gwTelegram.getLastSentKeyboardJson(), "REG:WIZ:102233440010") != nullptr,
+        "R4.6f Discovery Telegram notification includes clickable Register Pole button");
+
+  // Run full wizard: Register button -> Name -> Location -> Parent Selection -> Confirm
+  gwTelegram.handleCallback(chatId, "REG:WIZ:102233440010");
+  gwTelegram.handleCommand(chatId, "/reg_name Junction Pole G");
+  gwTelegram.handleCommand(chatId, "/reg_loc West Sector 9");
+  PendingRegistration *pendG = gwRegistry.getPendingByMac(macG);
+  CHECK(pendG != nullptr && pendG->wizardStep == 3 &&
+            strstr(gwTelegram.getLastSentKeyboardJson(), "REG:PAR:102233440010:1") != nullptr &&
+            strstr(gwTelegram.getLastSentKeyboardJson(), "REG:PAR:102233440010:2") != nullptr,
+        "R4.6g Wizard Step 3 offers Gateway & active Sub-Gateway parent selection buttons");
+
+  // Invalid parent rejected safely
+  gwTelegram.handleCommand(chatId, "/reg_parent 9999");
+  CHECK(pendG->draftSelectedParent == 0 &&
+            strstr(gwTelegram.getLastSentMessageText(), "Invalid/ineligible parent") != nullptr,
+        "R4.6h Ineligible parent ID cleanly rejected");
+
+  // Choose Sub-Gateway A via inline button -> advances to Step 4 Review Card
+  char parCb[40];
+  snprintf(parCb, sizeof(parCb), "REG:PAR:102233440010:%u", (unsigned)poleA->poleId);
+  gwTelegram.handleCallback(chatId, parCb);
+  CHECK(pendG->draftSelectedParent == poleA->poleId && pendG->wizardStep == 4 &&
+            strstr(gwTelegram.getLastSentMessageText(), "REVIEW CARD") != nullptr,
+        "R4.6i Selecting Sub-Gateway A saves parent and advances to Review Card");
+
+  // Approve via REG:CONFIRM -> must NOT falsely claim REGISTERED before handshake
+  const uint8_t activeBeforeG = gwRegistry.getActiveCount();
+  gwTelegram.clearLastSent();
+  gwTelegram.handleCallback(chatId, "REG:CONFIRM:102233440010");
+  RegisteredPole *poleG = gwRegistry.findPoleByMac(macG);
+  CHECK(poleG != nullptr && gwRegistry.getActiveCount() == activeBeforeG + 1 &&
+            poleG->status == POLE_STATUS_PENDING_ACK &&
+            poleG->primaryParent == poleA->poleId &&
+            strstr(gwTelegram.getLastSentMessageText(), "AWAITING HANDSHAKE") != nullptr &&
+            strstr(gwTelegram.getLastSentMessageText(), "APPROVED & REGISTERED") == nullptr,
+        "R4.6j Approval dispatches LoRa response & reports AWAITING HANDSHAKE (no false success)");
+
+  // Duplicate button presses (CONFIRM / APP / WIZ / /approve_) must be idempotent
+  const uint8_t countAfterG = gwRegistry.getActiveCount();
+  gwTelegram.clearLastSent();
+  gwTelegram.handleCallback(chatId, "REG:CONFIRM:102233440010");
+  gwTelegram.handleCallback(chatId, "REG:APP:102233440010");
+  gwTelegram.handleCommand(chatId, "/approve_102233440010");
+  gwTelegram.handleCallback(chatId, "REG:WIZ:102233440010");
+  CHECK(gwRegistry.getActiveCount() == countAfterG &&
+            !gwTelegram.getActiveWizard().active &&
+            strstr(gwTelegram.getLastSentMessageText(), "APPROVAL ALREADY DISPATCHED") != nullptr,
+        "R4.6k Repeated approval/wizard clicks remain idempotent without duplicates");
+
+  // Unconfirmed PENDING_ACK pole must NOT trigger false OFFLINE alerts in GwHeartbeatMonitor
+  gwTelegram.resetNotificationQueue();
+  while (gwHeartbeat.hasPendingAlert()) {
+    gwHeartbeat.clearPendingAlert();
+  }
+  uint32_t hbCheckStart = gwEp + 300;
+  for (uint8_t idx = 0; idx < gwRegistry.getActiveCount(); idx++) {
+    const RegisteredPole *ap = gwRegistry.getPoleByIndex(idx);
+    if (ap && ap->status == POLE_STATUS_ACTIVE && ap->poleId != poleG->poleId) {
+      gwHeartbeat.onHeartbeatReceived(ap->poleId, hbCheckStart);
+    }
+  }
+  gwHeartbeat.checkHealth(hbCheckStart);
+  uint32_t offBeforeG = gwHeartbeat.getAlertsQueuedCount();
+  gwHeartbeat.checkHealth(hbCheckStart + 180);
+  bool falseOfflineForG = false;
+  for (uint8_t qi = 0; qi < gwHeartbeat.getAlertQueueCount(); qi++) {
+    GwAlertEvent aev;
+    if (gwHeartbeat.peekAlertAt(qi, aev) && aev.poleId == poleG->poleId &&
+        aev.newState == POLE_STATE_OFFLINE) {
+      falseOfflineForG = true;
+    }
+  }
+  // Keep active peers alive after check so queued alerts do not clutter later Telegram steps
+  for (uint8_t idx = 0; idx < gwRegistry.getActiveCount(); idx++) {
+    const RegisteredPole *ap = gwRegistry.getPoleByIndex(idx);
+    if (ap && ap->status == POLE_STATUS_ACTIVE && ap->poleId != poleG->poleId) {
+      gwHeartbeat.onHeartbeatReceived(ap->poleId, hbCheckStart + 180);
+    }
+  }
+  while (gwHeartbeat.hasPendingAlert()) {
+    gwHeartbeat.clearPendingAlert();
+  }
+  CHECK(!falseOfflineForG,
+        "R4.6l Unconfirmed POLE_STATUS_PENDING_ACK never emits false OFFLINE alert");
+
+  // Retry exhaustion triggers honest Handshake Timeout Telegram alert with Retry button
+  for (int r = 0; r < 6; r++) {
+    g_simulatedMillis += GW_REG_RESP_RETRY_INTERVAL_MS + 50;
+    gwMesh.serviceRegistrationRetries();
+  }
+  CHECK(poleG->regDeliveryState == 4 && gwRegistry.hasHandshakeTimeoutAlert(),
+        "R4.6m Retry exhaustion flags honest Handshake Timeout alert");
+  gwTelegram.clearLastSent();
+  g_simulatedMillis += 7000;
+  gwTelegram.service();
+  CHECK(strstr(gwTelegram.getLastSentMessageText(), "UNCONFIRMED (TIMEOUT)") != nullptr &&
+            strstr(gwTelegram.getLastSentKeyboardJson(), "REG:RETRY:102233440010") != nullptr &&
+            poleG->regDeliveryState == 5,
+        "R4.6n Timeout alert dispatched with Re-send Approval button");
+
+  // Re-send Approval resets retries cleanly and builds valid authenticated PKT_REGISTER_RESPONSE
+  gwTelegram.handleCallback(chatId, "REG:RETRY:102233440010");
+  CHECK(poleG->regResponseAttempts == 1 && poleG->regDeliveryState == 1,
+        "R4.6o REG:RETRY resets delivery attempts and dispatches fresh approval");
+
+  // Simulate Field Pole accepting approval, then REBOOTING BEFORE handshake heartbeat completes!
+  PktRegisterResponsePayload appG;
+  memset(&appG, 0, sizeof(appG));
+  memcpy(appG.macAddress, macG, 6);
+  appG.status = REG_RESP_APPROVED;
+  appG.assignedPoleId = poleG->poleId;
+  appG.assignedParent = poleA->poleId;
+  appG.heartbeatIntervalSec = 30;
+  appG.networkKeyEpoch = cmdSecurity.getActiveKeyEpoch();
+  appG.sessionToken = sessG;
+  appG.nonce = nonceG2;
+  cmdSecurity.computeRegisterResponseAuth(appG, appG.authTag);
+  CHECK(poleRegClient.handleRegisterResponse(appG) &&
+            poleRegClient.getState() == REG_CLIENT_WAITING_FOR_HANDSHAKE &&
+            poleStorage.getNetworkRank() == 2,
+        "R4.6p Field Pole accepts approval and persists non-default networkRank=2");
+
+  // Simulated Field Pole reboot while WAITING_FOR_HANDSHAKE (verifies rank/parent preservation!)
+  poleStorage.begin();
+  poleRegClient.begin();
+  poleRegClient.setMacAddress(macG);
+  poleMesh.begin();
+  CHECK(poleRegClient.getState() == REG_CLIENT_WAITING_FOR_HANDSHAKE &&
+            poleMesh.getMyNodeId() == poleG->poleId &&
+            poleMesh.getPrimaryParent() == poleA->poleId &&
+            poleMesh.getMyRank() == 2 &&
+            poleMesh.isGatewayReachable(),
+        "R4.6q Field Pole reboot in WAITING_FOR_HANDSHAKE preserves parent, rank & gateway reachability");
+
+  // Simulated Gateway reboot before confirmation preserves PENDING_ACK pole
+  const uint16_t poleGId = poleG->poleId;
+  gwRegistry.begin();
+  poleG = gwRegistry.findPoleByMac(macG);
+  CHECK(poleG != nullptr && poleG->poleId == poleGId &&
+            poleG->status == POLE_STATUS_PENDING_ACK &&
+            poleG->primaryParent == poleA->poleId,
+        "R4.6r Gateway reboot preserves PENDING_ACK pole, parent & assigned ID");
+
+  // Authenticated first heartbeat over LoRa -> Gateway commits ACTIVE -> HB_ACK_OK -> Pole REGISTERED -> Telegram Confirmed
+  PktHeartbeatPingPayload hbG;
+  memset(&hbG, 0, sizeof(hbG));
+  hbG.poleId = poleGId;
+  hbG.primaryParent = poleA->poleId;
+  hbG.rank = poleMesh.getMyRank();
+  hbG.healthState = NODE_HEALTH_OK;
+  hbG.uptimeSec = 12;
+  memcpy(hbG.macAddress, macG, 6);
+  hbG.sessionToken = sessG;
+  hbG.seqNonce = 1;
+  cmdSecurity.computeHeartbeatAuth(hbG, hbG.authTag);
+  MeshWireFrame hbFrameG = makeFrame(PKT_HEARTBEAT_PING, poleGId, MSCB_GATEWAY_NODE_ID,
+                                     MSCB_GATEWAY_NODE_ID, poleA->poleId, &hbG, sizeof(hbG), 1);
+  CHECK(gwMesh.processIncomingWireFrame(hbFrameG, -67, 8) &&
+            poleG->status == POLE_STATUS_ACTIVE &&
+            poleG->regDeliveryState == 3,
+        "R4.6s Authenticated first heartbeat commits Pole G as POLE_STATUS_ACTIVE");
+
+  // Gateway reboot AFTER confirmation keeps Pole G ACTIVE persistently
+  gwRegistry.begin();
+  RegisteredPole *poleGPostReboot = gwRegistry.findPoleByMac(macG);
+  CHECK(poleGPostReboot != nullptr &&
+            poleGPostReboot->status == POLE_STATUS_ACTIVE &&
+            strcmp(poleGPostReboot->displayName, "Junction Pole G") == 0,
+        "R4.6t Gateway reboot preserves confirmed ACTIVE Pole G persistently");
+
+  // Field Pole receives HB_ACK_OK -> enters permanent REG_CLIENT_REGISTERED
+  PktHeartbeatAckPayload hbAckG;
+  memset(&hbAckG, 0, sizeof(hbAckG));
+  hbAckG.poleId = poleGId;
+  hbAckG.ackStatus = HB_ACK_OK;
+  poleHeartbeat.handleHeartbeatAck(hbAckG);
+  CHECK(poleRegClient.getState() == REG_CLIENT_REGISTERED &&
+            poleStorage.isRegistered(),
+        "R4.6u Field Pole transitions to persistent REG_CLIENT_REGISTERED on HB_ACK_OK");
+
+  // Final confirmation Telegram notification emitted ONCE
+  gwTelegram.clearLastSent();
+  g_simulatedMillis += 7000;
+  gwTelegram.service();
+  CHECK(strstr(gwTelegram.getLastSentMessageText(), "POLE REGISTRATION CONFIRMED ACTIVE") != nullptr,
+        "R4.6v Telegram emits final CONFIRMED ACTIVE notice ONLY after handshake commit");
+
+  gwTelegram.clearLastSent();
+  g_simulatedMillis += 7000;
+  gwTelegram.service();
+  CHECK(strstr(gwTelegram.getLastSentMessageText(), "POLE REGISTRATION CONFIRMED ACTIVE") == nullptr &&
+            !gwRegistry.hasHandshakeConfirmAlert(),
+        "R4.6w Confirmed notification does not repeat on subsequent ticks");
+
+  // Post-confirmation callback click refuses duplicate action cleanly
+  gwTelegram.handleCallback(chatId, "REG:CONFIRM:102233440010");
+  CHECK(gwRegistry.getActiveCount() == countAfterG &&
+            strstr(gwTelegram.getLastSentMessageText(), "POLE ALREADY REGISTERED & ACTIVE") != nullptr,
+        "R4.6x Late callback after activation returns ALREADY REGISTERED & ACTIVE without duplicating");
+
+  // Telegram update_id offset persists across Gateway reboot and rejects stale updates
+  gwTelegram.recordUpdateProcessed(987654LL);
+  CHECK(!gwTelegram.recordUpdateProcessed(987654LL) &&
+            !gwTelegram.recordUpdateProcessed(987600LL),
+        "R4.6y Duplicate or older Telegram update_id rejected idempotently");
+  gwTelegram.loadNotificationOutbox();
+  CHECK(gwTelegram.getLastUpdateId() == 987654LL,
+        "R4.6z Persisted Telegram lastUpdateId survives Gateway reboot");
+
+  // ------------------------------------------------------------------
+  // 7. P1 — Node Identity, Duplicate Protection & Parent Authorization
+  // ------------------------------------------------------------------
+  std::cout << "\n[7. P1 NODE IDENTITY, DUPLICATE PROTECTION & PARENT REASSIGNMENT]\n";
+
+  // R4.7a: Unconfirmed POLE_STATUS_PENDING_ACK node cannot relay child JOINs
+  const uint8_t macPendPar[6] = {0x10, 0x22, 0x33, 0x44, 0x00, 0x20};
+  const uint8_t macChildTry[6] = {0x10, 0x22, 0x33, 0x44, 0x00, 0x21};
+  PktRegisterRequestPayload rqPP =
+      makeJoinPayload(macPendPar, MSCB_GATEWAY_NODE_ID, 0x7101, 1);
+  MeshWireFrame jfPP = makeFrame(PKT_REGISTER_REQUEST,
+                                 mscbMakeEphemeralJoinAddr(macPendPar),
+                                 MSCB_GATEWAY_NODE_ID, MSCB_GATEWAY_NODE_ID,
+                                 MSCB_EPHEMERAL_JOIN_MIN + 20, &rqPP, sizeof(rqPP), 0);
+  gwMesh.processIncomingWireFrame(jfPP, -65, 8);
+  uint16_t pendParId = 0;
+  CHECK(gwRegistry.approvePending(macPendPar, pendParId, "Unconf Parent", "Bay P", "ADMIN_1"),
+        "R4.7a-pre Unconfirmed parent placed into POLE_STATUS_PENDING_ACK");
+  uint8_t pendBeforeChildTry = gwRegistry.getPendingCount();
+  PktRegisterRequestPayload rqChildViaUnconf =
+      makeJoinPayload(macChildTry, pendParId, 0x7102, 1);
+  MeshWireFrame jfChildViaUnconf =
+      makeFrame(PKT_REGISTER_REQUEST, mscbMakeEphemeralJoinAddr(macChildTry),
+                MSCB_GATEWAY_NODE_ID, MSCB_GATEWAY_NODE_ID, pendParId,
+                &rqChildViaUnconf, sizeof(rqChildViaUnconf), 1);
+  CHECK(!gwMesh.processIncomingWireFrame(jfChildViaUnconf, -70, 7) &&
+            gwRegistry.getPendingCount() == pendBeforeChildTry &&
+            gwRegistry.getPendingByMac(macChildTry) == nullptr,
+        "R4.7a Gateway rejects child JOIN relayed by unconfirmed PENDING_ACK hop");
+
+  // Confirm Unconf Parent -> becomes ACTIVE and can relay child JOIN once
+  gwRegistry.confirmPoleHandshake(pendParId);
+  PktRegisterRequestPayload rqChildViaActive =
+      makeJoinPayload(macChildTry, pendParId, 0x7102, 2);
+  MeshWireFrame jfChildViaActive =
+      makeFrame(PKT_REGISTER_REQUEST, mscbMakeEphemeralJoinAddr(macChildTry),
+                MSCB_GATEWAY_NODE_ID, MSCB_GATEWAY_NODE_ID, pendParId,
+                &rqChildViaActive, sizeof(rqChildViaActive), 1);
+  CHECK(gwMesh.processIncomingWireFrame(jfChildViaActive, -69, 8) &&
+            gwRegistry.getPendingByMac(macChildTry) != nullptr &&
+            gwRegistry.getPendingCount() == pendBeforeChildTry + 1,
+        "R4.7b Confirmed ACTIVE Sub-Gateway relays child JOIN into pending queue without local ID");
+
+  // R4.7c: Repeated discovery / concurrent multi-hop JOIN never duplicates pending record
+  PktRegisterRequestPayload rqChildDup1 =
+      makeJoinPayload(macChildTry, poleB->poleId, 0x7102, 3);
+  MeshWireFrame jfChildDup1 =
+      makeFrame(PKT_REGISTER_REQUEST, mscbMakeEphemeralJoinAddr(macChildTry),
+                MSCB_GATEWAY_NODE_ID, MSCB_GATEWAY_NODE_ID, poleB->poleId,
+                &rqChildDup1, sizeof(rqChildDup1), 1);
+  PktRegisterRequestPayload rqChildDup2 =
+      makeJoinPayload(macChildTry, MSCB_GATEWAY_NODE_ID, 0x7102, 4);
+  MeshWireFrame jfChildDup2 =
+      makeFrame(PKT_REGISTER_REQUEST, mscbMakeEphemeralJoinAddr(macChildTry),
+                MSCB_GATEWAY_NODE_ID, MSCB_GATEWAY_NODE_ID,
+                mscbMakeEphemeralJoinAddr(macChildTry), &rqChildDup2, sizeof(rqChildDup2), 0);
+  gwMesh.processIncomingWireFrame(jfChildDup1, -78, 5);
+  gwMesh.processIncomingWireFrame(jfChildDup2, -74, 6);
+  CHECK(gwRegistry.getPendingCount() == pendBeforeChildTry + 1 &&
+            gwRegistry.getPendingByMac(macChildTry)->requestCount == 3 &&
+            gwRegistry.getPendingByMac(macChildTry)->requestedParent == pendParId,
+        "R4.7c Repeated multi-hop/direct JOIN does not duplicate pending node or downgrade better parent");
+
+  // R4.7d & R4.7e: Duplicate display name rejected; duplicate approval callback idempotent
+  CHECK(gwRegistry.isDisplayNameDuplicate("  pole c ", macChildTry) &&
+            !gwRegistry.approvePending(macChildTry, pendParId, "Pole C", "Loc X", "ADMIN_1"),
+        "R4.7d Duplicate displayName rejected during pending approval");
+  uint16_t childHId = 0;
+  CHECK(gwRegistry.approvePending(macChildTry, childHId, "Child H", "South Wing", "ADMIN_1"),
+        "R4.7e Unique-named Child H approved once");
+  gwRegistry.confirmPoleHandshake(childHId);
+  uint8_t activeAfterH = gwRegistry.getActiveCount();
+  gwTelegram.clearLastSent();
+  gwTelegram.handleCallback(chatId, "REG:CONFIRM:102233440021");
+  CHECK(gwRegistry.getActiveCount() == activeAfterH &&
+            strstr(gwTelegram.getLastSentMessageText(), "POLE ALREADY REGISTERED & ACTIVE") != nullptr,
+        "R4.7e-2 Duplicate Telegram approval callback refused without duplicating node");
+
+  // R4.7f: Active pole receiving repeated JOIN/discovery retains original ID, name, location & parent
+  RegisteredPole *childHPtr = gwRegistry.findPoleById(childHId);
+  uint16_t origParentH = childHPtr ? childHPtr->primaryParent : 0;
+  PktRegisterRequestPayload rqRepeatH =
+      makeJoinPayload(macChildTry, poleA->poleId, 0x99990001UL, 5);
+  MeshWireFrame jfRepeatH =
+      makeFrame(PKT_REGISTER_REQUEST, mscbMakeEphemeralJoinAddr(macChildTry),
+                MSCB_GATEWAY_NODE_ID, MSCB_GATEWAY_NODE_ID, poleA->poleId,
+                &rqRepeatH, sizeof(rqRepeatH), 1);
+  PktRegisterResponsePayload repeatResp;
+  uint8_t repSt = gwRegistry.handleJoinRequest(rqRepeatH, -55, 11, repeatResp);
+  CHECK(gwMesh.processIncomingWireFrame(jfRepeatH, -55, 11) &&
+            repSt == REG_RESP_APPROVED &&
+            repeatResp.assignedPoleId == childHId &&
+            repeatResp.assignedParent == origParentH &&
+            gwRegistry.getActiveCount() == activeAfterH &&
+            strcmp(childHPtr->displayName, "Child H") == 0 &&
+            strcmp(childHPtr->location, "South Wing") == 0 &&
+            childHPtr->primaryParent == origParentH,
+        "R4.7f Active node ignores repeat discovery parent/name changes and returns same ID");
+
+  // R4.7g: Global identity & single-active-parent uniqueness invariants
+  bool uniqueInvariantsOk = true;
+  for (uint8_t i = 0; i < gwRegistry.getActiveCount(); i++) {
+    const RegisteredPole *pi = gwRegistry.getPoleByIndex(i);
+    if (!pi || !mscbIsValidAssignedPoleId(pi->poleId)) {
+      uniqueInvariantsOk = false;
+      break;
+    }
+    if (pi->backupParent == pi->primaryParent || pi->backupParent == pi->poleId) {
+      uniqueInvariantsOk = false;
+      break;
+    }
+    for (uint8_t j = i + 1; j < gwRegistry.getActiveCount(); j++) {
+      const RegisteredPole *pj = gwRegistry.getPoleByIndex(j);
+      if (!pj || pi->poleId == pj->poleId ||
+          memcmp(pi->mac, pj->mac, 6) == 0) {
+        uniqueInvariantsOk = false;
+        break;
+      }
+    }
+    if (!uniqueInvariantsOk) break;
+  }
+  CHECK(uniqueInvariantsOk,
+        "R4.7g Unique MAC, unique poleId, and backupParent != primaryParent/self across all nodes");
+
+  // R4.7h: updateNodeTelemetry rejects self, ephemeral, unregistered, and cyclic parent overwrites
+  RegisteredPole *poleCRef = gwRegistry.findPoleById(poleC->poleId);
+  RegisteredPole *poleFRef = gwRegistry.findPoleById(poleF->poleId);
+  uint16_t savedParC = poleCRef ? poleCRef->primaryParent : 0; // poleB (from R4.5)
+  uint8_t savedRankC = poleCRef ? poleCRef->rank : 0;
+  uint16_t savedBkpC = poleCRef ? poleCRef->backupParent : 0;
+  gwRegistry.updateNodeTelemetry(poleC->poleId, poleC->poleId, poleC->poleId, 1,
+                                 0, 0, 0, 230.0f, 1.0f, -60, 9, 0, 0);
+  gwRegistry.updateNodeTelemetry(poleC->poleId, MSCB_EPHEMERAL_JOIN_MIN + 5, 0x004F, 1,
+                                 0, 0, 0, 230.0f, 1.0f, -60, 9, 0, 0);
+  gwRegistry.updateNodeTelemetry(poleC->poleId, poleFRef->poleId, poleC->poleId, 4,
+                                 0, 0, 0, 230.0f, 1.0f, -60, 9, 0, 0);
+  CHECK(poleCRef->primaryParent == savedParC && poleCRef->rank == savedRankC &&
+            poleCRef->backupParent == savedBkpC,
+        "R4.7h Telemetry rejects self, ephemeral, unregistered, and cyclic parent updates");
+
+  // R4.7i: Authorized reassignPoleParent blocks cycles, preserves ID/metadata, updates subtree ranks,
+  // and ignores stale heartbeat trying to revert old parent until new parent confirmed
+  RegisteredPole *poleBRef = gwRegistry.findPoleById(poleB->poleId);
+  uint16_t savedParB = poleBRef ? poleBRef->primaryParent : 0;
+  CHECK(!gwRegistry.reassignPoleParent(poleB->poleId, poleC->poleId, "ADMIN_1") &&
+            !gwRegistry.reassignPoleParent(poleC->poleId, poleFRef->poleId, "ADMIN_1") &&
+            poleBRef->primaryParent == savedParB,
+        "R4.7i-1 Cycle prevention rejects moving Pole B under C or Pole C under descendant F");
+  CHECK(gwRegistry.reassignPoleParent(poleC->poleId, poleA->poleId, "ADMIN_1") &&
+            poleCRef->primaryParent == poleA->poleId &&
+            poleCRef->rank == 2 &&
+            poleFRef->rank == 3,
+        "R4.7i-2 Gateway reassignPoleParent authorizes Pole C -> Pole A and updates descendant Pole F rank");
+  // Stale telemetry claiming previous parent poleB must not revert Admin's reassignment
+  gwRegistry.updateNodeTelemetry(poleC->poleId, savedParC, 0, 2,
+                                 0, 0, 0, 230.0f, 1.2f, -65, 8, 0, 0);
+  CHECK(poleCRef->primaryParent == poleA->poleId,
+        "R4.7i-3 Stale heartbeat claiming old parent cannot override Gateway-authorized parent");
+  // Confirm new parent via telemetry -> unlocks future failover cleanly
+  gwRegistry.updateNodeTelemetry(poleC->poleId, poleA->poleId, poleB->poleId, 2,
+                                 0, 0, 0, 230.0f, 1.2f, -65, 8, 0, 0);
+  CHECK(poleCRef->primaryParent == poleA->poleId && poleCRef->backupParent == poleB->poleId,
+        "R4.7i-4 Confirmed authorized parent telemetry updates distinct backupParent");
+
+  // R4.7j & R4.7k: Delete Pole UI/callbacks removed + non-destructive Parent Reassign UI works
+  uint8_t activeBeforeUi = gwRegistry.getActiveCount();
+  uint8_t revBeforeUi = gwRegistry.getRevokedCount();
+  gwTelegram.clearLastSent();
+  gwTelegram.showMainMenu(chatId);
+  CHECK(strstr(gwTelegram.getLastSentMessageText(), "MSCB SMART POLE") != nullptr,
+        "R4.7j-pre Main menu renders cleanly");
+  gwTelegram.showPoleDetail(chatId, poleC->poleId);
+  CHECK(strstr(gwTelegram.getLastSentKeyboardJson(), "DEL_PROMPT:") == nullptr &&
+            strstr(gwTelegram.getLastSentKeyboardJson(), "PAR_SEL:") != nullptr,
+        "R4.7j-1 Pole Detail hides Delete Pole button and shows Change Parent button");
+
+  const char* blockedDeleteCbs[] = {
+      "MENU:DEL", "MENU:DEL:0", "DEL_PROMPT:3", "REM_CONFIRM:3",
+      "REV_PROMPT:3", "DEL_CONFIRM:3"
+  };
+  bool allDeletesBlocked = true;
+  for (size_t di = 0; di < sizeof(blockedDeleteCbs) / sizeof(blockedDeleteCbs[0]); di++) {
+    gwTelegram.handleCallback(chatId, blockedDeleteCbs[di]);
+    if (strstr(gwTelegram.getLastSentMessageText(), "POLE DELETION DISABLED") == nullptr ||
+        gwRegistry.getActiveCount() != activeBeforeUi ||
+        gwRegistry.getRevokedCount() != revBeforeUi) {
+      allDeletesBlocked = false;
+    }
+  }
+  gwTelegram.handleCommand(chatId, "/delete_3");
+  allDeletesBlocked = allDeletesBlocked &&
+                      (strstr(gwTelegram.getLastSentMessageText(), "POLE DELETION DISABLED") != nullptr);
+  gwTelegram.handleCommand(chatId, "/confirm_delete_3");
+  allDeletesBlocked = allDeletesBlocked &&
+                      (strstr(gwTelegram.getLastSentMessageText(), "POLE DELETION DISABLED") != nullptr);
+  gwTelegram.handleCommand(chatId, "🗑️ Delete Pole");
+  allDeletesBlocked = allDeletesBlocked &&
+                      (strstr(gwTelegram.getLastSentMessageText(), "POLE DELETION DISABLED") != nullptr);
+  CHECK(allDeletesBlocked &&
+            gwRegistry.getActiveCount() == activeBeforeUi &&
+            gwRegistry.getRevokedCount() == revBeforeUi,
+        "R4.7j-2 All Telegram Delete/Detach buttons, callbacks & commands refused non-destructively");
+
+  gwTelegram.handleCallback(chatId, "MENU:PAR:0");
+  std::set<std::string> parPoleCbs;
+  int parPoleBtns = countKeyboardButtons(gwTelegram.getLastSentKeyboardJson(), parPoleCbs);
+  const char *parPoleKb = gwTelegram.getLastSentKeyboardJson();
+  size_t parPoleKbLen = strlen(parPoleKb);
+  CHECK(parPoleBtns >= 2 && parPoleBtns <= 6 && parPoleCbs.size() == (size_t)parPoleBtns &&
+            parPoleKbLen >= 4 && parPoleKb[0] == '[' &&
+            strcmp(parPoleKb + parPoleKbLen - 2, "]]") == 0,
+        "R4.7k-1 Telegram MENU:PAR renders valid <=6 button pole selector");
+
+  char parSelCb[32], parSetCb[32];
+  snprintf(parSelCb, sizeof(parSelCb), "PAR_SEL:%u:0", (unsigned)childHId);
+  gwTelegram.handleCallback(chatId, parSelCb);
+  std::set<std::string> parCandCbs;
+  int parCandBtns = countKeyboardButtons(gwTelegram.getLastSentKeyboardJson(), parCandCbs);
+  const char *parCandKb = gwTelegram.getLastSentKeyboardJson();
+  size_t parCandKbLen = strlen(parCandKb);
+  CHECK(parCandBtns >= 2 && parCandBtns <= 6 &&
+            strstr(parCandKb, "PAR_SET:") != nullptr &&
+            parCandKbLen >= 4 && parCandKb[0] == '[' &&
+            strcmp(parCandKb + parCandKbLen - 2, "]]") == 0,
+        "R4.7k-2 Telegram PAR_SEL renders valid <=6 button parent selector");
+
+  snprintf(parSetCb, sizeof(parSetCb), "PAR_SET:%u:%u", (unsigned)childHId, (unsigned)poleB->poleId);
+  gwTelegram.handleCallback(chatId, parSetCb);
+  CHECK(childHPtr->primaryParent == poleB->poleId &&
+            childHPtr->poleId == childHId &&
+            strstr(gwTelegram.getLastSentMessageText(), "UPLINK PARENT REASSIGNED") != nullptr,
+        "R4.7k-3 Telegram PAR_SET reassigns parent while preserving Pole ID and identity");
+
+  // Also test /reassign slash command and cycle/self rejection
+  char reassignCmd[40];
+  snprintf(reassignCmd, sizeof(reassignCmd), "/reassign %u gw", (unsigned)childHId);
+  gwTelegram.handleCommand(chatId, reassignCmd);
+  bool movedToGw = (childHPtr->primaryParent == MSCB_GATEWAY_NODE_ID);
+  snprintf(reassignCmd, sizeof(reassignCmd), "/reassign %u %u", (unsigned)childHId, (unsigned)poleB->poleId);
+  gwTelegram.handleCommand(chatId, reassignCmd);
+  CHECK(movedToGw && childHPtr->primaryParent == poleB->poleId,
+        "R4.7k-4 Telegram /reassign command authorizes non-destructive parent changes");
+
+  // R4.7l & R4.7m: Temporary offline status & Gateway/Pole reboot preserve identity and topology
+  gwHeartbeat.checkHealth(gwEp + 5000);
+  PoleMeshRouter offlineRouter;
+  offlineRouter.begin();
+  offlineRouter.setNodeIdentity(childHId, poleB->poleId, 2);
+  poleStorage.saveRegistration(childHId, "Child H", poleB->poleId, childHPtr->sessionToken, false, 2);
+  offlineRouter.declareOrphan(); // Simulates temporary RF link loss on Field Pole
+  gwRegistry.begin();            // Simulates Gateway reboot
+  poleStorage.begin();           // Simulates Field Pole NVS reload after temporary offline
+  RegisteredPole *childHReboot = gwRegistry.findPoleByMac(macChildTry);
+  CHECK(childHReboot != nullptr &&
+            childHReboot->poleId == childHId &&
+            childHReboot->primaryParent == poleB->poleId &&
+            strcmp(childHReboot->displayName, "Child H") == 0 &&
+            poleStorage.isRegistered() &&
+            poleStorage.getAssignedPoleId() == childHId,
+        "R4.7l Temporary offline + Gateway/Pole reboot preserve unique Node ID, metadata & topology");
+
+  // ------------------------------------------------------------------
+  // 8. P2 — Multi-Hop Routing, Parent Selection, Failover & Sub-Gateway
+  // ------------------------------------------------------------------
+  std::cout << "\n[8. P2 ROUTING, FAILOVER & SUB-GATEWAY MULTI-HOP VERIFICATION]\n";
+
+  // R4.8a: Direct child roaming deeper becomes knownDescendant (not stale direct child)
+  // and Sub-Gateway reboot preserves descendant forwarding path (GW -> A -> C -> F)
+  poleStorage.begin();
+  poleStorage.saveRegistration(poleA->poleId, "POLE_A", MSCB_GATEWAY_NODE_ID, 0xA1B2C3D4UL, false, 1);
+  poleRegClient.setMacAddress(macA);
+  poleRegClient.begin();
+  poleMesh.begin();
+  poleMesh.setNodeIdentity(poleA->poleId, MSCB_GATEWAY_NODE_ID, 1);
+  poleMesh.updateNeighborsFromBeacon(MSCB_GATEWAY_NODE_ID, 0, 0, -55, 10);
+  poleMesh.selectBestParents();
+
+  // First F speaks directly to A
+  uint8_t dummyPayload[4] = {1, 2, 3, 4};
+  MeshWireFrame fDirectToA =
+      makeFrame(PKT_TELEMETRY_POLE_SUMMARY, poleF->poleId, MSCB_GATEWAY_NODE_ID,
+                poleA->poleId, poleF->poleId, dummyPayload, sizeof(dummyPayload), 0);
+  MeshWireFrame outAct;
+  bool sendAct = false;
+  CHECK(poleMesh.handleReceivedWireFrame(fDirectToA, -70, 8, outAct, sendAct) &&
+            sendAct &&
+            poleMesh.findTrackedChild(poleF->poleId) != nullptr,
+        "R4.8a-1 Direct packet registers Pole F as direct child initially");
+
+  // Now F roams deeper behind C -> sends relayed packet through C -> A
+  MeshWireFrame fRelayedViaC =
+      makeFrame(PKT_TELEMETRY_POLE_SUMMARY, poleF->poleId, MSCB_GATEWAY_NODE_ID,
+                poleA->poleId, poleC->poleId, dummyPayload, sizeof(dummyPayload), 1);
+  CHECK(poleMesh.handleReceivedWireFrame(fRelayedViaC, -68, 9, outAct, sendAct) &&
+            sendAct &&
+            outAct.header.nextHop == MSCB_GATEWAY_NODE_ID &&
+            outAct.header.previousHopAddress == poleA->poleId &&
+            outAct.header.hopCount == 2 &&
+            poleMesh.findTrackedChild(poleF->poleId) == nullptr &&
+            poleMesh.isKnownDescendant(poleF->poleId),
+        "R4.8a-2 Relayed packet evicts stale direct entry and records descendant F via C");
+
+  // Reboot Sub-Gateway A (reload NVS/storage + reinit router) and verify downlink reaches F via C!
+  poleStorage.begin();
+  poleMesh.begin();
+  uint32_t dlSeq = 0;
+  CHECK(gwMesh.sendFeederCommand(poleF->poleId, 1, 0, 0, dlSeq, chatId),
+        "R4.8a-3 Gateway sends downlink command targeting 3-hop Pole F");
+  AuthenticatedCommandEnvelope dlEnv;
+  cmdSecurity.createCommand(MSCB_GATEWAY_NODE_ID, poleF->poleId, 1,
+                            PKT_CMD_FEEDER_SWITCH, 0, 0, dlEnv);
+  PktFeederCmdPayload dlCmd;
+  dlCmd.targetPoleId = poleF->poleId;
+  dlCmd.feederId = 1;
+  dlCmd.commandAction = 0;
+  dlCmd.groupMask = 0;
+  dlCmd.sequenceNumber = dlEnv.sequenceNumber;
+  dlCmd.expiryEpochSec = 0;
+  memcpy(dlCmd.hmacTag, dlEnv.hmacTag, sizeof(dlCmd.hmacTag));
+  MeshWireFrame dlToA =
+      makeFrame(PKT_CMD_FEEDER_SWITCH, MSCB_GATEWAY_NODE_ID, poleF->poleId,
+                poleA->poleId, MSCB_GATEWAY_NODE_ID, &dlCmd, sizeof(dlCmd), 0);
+  // Note: makeFrame overwrote seqNumber = g_seq++, which is wire frame seq; payload retains dlCmd
+  bool fwdAfterReboot = poleMesh.handleReceivedWireFrame(dlToA, -60, 10, outAct, sendAct);
+  CHECK(fwdAfterReboot && sendAct &&
+            outAct.header.dstAddress == poleF->poleId &&
+            outAct.header.nextHop == poleC->poleId &&
+            outAct.header.previousHopAddress == poleA->poleId &&
+            outAct.header.hopCount == 1,
+        "R4.8a-4 Rebooted Sub-Gateway A forwards downlink for F via persisted child C");
+
+  // R4.8b: Sub-Gateway executes its OWN feeder command while retaining routing & child table
+  PktFeederCmdPayload selfCmdPayload;
+  AuthenticatedCommandEnvelope selfEnv;
+  cmdSecurity.createCommand(MSCB_GATEWAY_NODE_ID, poleA->poleId, 2,
+                            PKT_CMD_FEEDER_SWITCH, 0, 0, selfEnv);
+  selfCmdPayload.targetPoleId = poleA->poleId;
+  selfCmdPayload.feederId = 2;
+  selfCmdPayload.commandAction = 0;
+  selfCmdPayload.groupMask = 0;
+  selfCmdPayload.sequenceNumber = selfEnv.sequenceNumber;
+  selfCmdPayload.expiryEpochSec = 0;
+  memcpy(selfCmdPayload.hmacTag, selfEnv.hmacTag, sizeof(selfCmdPayload.hmacTag));
+  MeshWireFrame cmdToSelfA =
+      makeFrame(PKT_CMD_FEEDER_SWITCH, MSCB_GATEWAY_NODE_ID, poleA->poleId,
+                poleA->poleId, MSCB_GATEWAY_NODE_ID, &selfCmdPayload, sizeof(selfCmdPayload), 0);
+  bool selfForMe = poleMesh.handleReceivedWireFrame(cmdToSelfA, -58, 10, outAct, sendAct);
+  bool selfSendAct = sendAct;
+  bool localExecOk = poleFeederMgr.processCommandPayload(selfCmdPayload);
+  MeshWireFrame fNextViaC =
+      makeFrame(PKT_HEARTBEAT_PING, poleF->poleId, MSCB_GATEWAY_NODE_ID,
+                poleA->poleId, poleC->poleId, dummyPayload, sizeof(dummyPayload), 1);
+  bool childStillFwd = poleMesh.handleReceivedWireFrame(fNextViaC, -69, 8, outAct, sendAct);
+  CHECK(selfForMe && !selfSendAct && localExecOk &&
+            childStillFwd && sendAct && outAct.header.nextHop == MSCB_GATEWAY_NODE_ID &&
+            poleMesh.isKnownDescendant(poleF->poleId),
+        "R4.8b Sub-Gateway retains its own feeder relay execution while forwarding child traffic");
+
+  // R4.8c: Parent rank increase (A moving 1 -> 2) adjusts child C rank cleanly without drop
+  PoleMeshRouter rChildC;
+  rChildC.begin();
+  rChildC.setNodeIdentity(poleC->poleId, poleA->poleId, 2);
+  rChildC.updateNeighborsFromBeacon(poleA->poleId, 1, MSCB_GATEWAY_NODE_ID, -60, 9);
+  rChildC.consumeHeartbeatTrigger();
+  rChildC.updateNeighborsFromBeacon(poleA->poleId, 2, poleB->poleId, -62, 8);
+  CHECK(rChildC.getState() == ROUTING_CONNECTED &&
+            rChildC.getPrimaryParent() == poleA->poleId &&
+            rChildC.getMyRank() == 3 &&
+            rChildC.consumeHeartbeatTrigger(),
+        "R4.8c Parent rank step-down keeps parent link active, updates rank & flags heartbeat");
+
+  // R4.8d & R4.8e: Backup hysteresis + ROUTING_FAILOVER continues Sub-Gateway beacons
+  PoleMeshRouter rSubGwBkp;
+  rSubGwBkp.begin();
+  rSubGwBkp.setNodeIdentity(poleC->poleId, poleA->poleId, 2);
+  rSubGwBkp.updateNeighborsFromBeacon(poleA->poleId, 1, MSCB_GATEWAY_NODE_ID, -60, 9);
+  // Weak first backup (rank 1 < myRank 2) -> upgraded when much stronger distinct neighbor beacons
+  rSubGwBkp.updateNeighborsFromBeacon(poleD->poleId, 0, 0, -90, 2); // rejected (pole rank 0 invalid)
+  rSubGwBkp.updateNeighborsFromBeacon(0x0011, 1, MSCB_GATEWAY_NODE_ID, -92, 2);
+  uint16_t bkp1 = rSubGwBkp.getBackupParent();
+  rSubGwBkp.updateNeighborsFromBeacon(0x0012, 1, MSCB_GATEWAY_NODE_ID, -55, 11);
+  bool bkpUpgraded = (bkp1 == 0x0011 && rSubGwBkp.getBackupParent() == 0x0012);
+  rSubGwBkp.triggerFailover(); // switches to 0x0012 -> ROUTING_FAILOVER
+  delay(2000);
+  uint32_t txBeforeFailBcn = poleRadio.getPacketsTx();
+  rSubGwBkp.service();
+  CHECK(bkpUpgraded && rSubGwBkp.getState() == ROUTING_FAILOVER &&
+            rSubGwBkp.getPrimaryParent() == 0x0012 &&
+            poleRadio.getPacketsTx() > txBeforeFailBcn,
+        "R4.8d Dynamic backup upgrade works and Sub-Gateway emits beacons during ROUTING_FAILOVER");
+
+  // R4.8e: Failover router caches non-cyclic equal-rank alternate & recovers when primary times out
+  delay(50000);
+  rSubGwBkp.updateNeighborsFromBeacon(0x0013, 2, MSCB_GATEWAY_NODE_ID, -54, 11); // fresh at +50s while 0x0012 still <90s
+  delay(45000); // now 0x0012 is >90s (timed out), while 0x0013 is 45s (fresh)
+  rSubGwBkp.triggerFailover();
+  CHECK(rSubGwBkp.getPrimaryParent() == 0x0013 && rSubGwBkp.getMyRank() == 3 &&
+            rSubGwBkp.getState() == ROUTING_FAILOVER,
+        "R4.8e Router in ROUTING_FAILOVER fails over cleanly onto cached valid rank-2 alternate");
+
+  // R4.8f: 4-hop forwarding & strict max-hop (=6) enforcement
+  MeshWireFrame hop4Frame =
+      makeFrame(PKT_TELEMETRY_POLE_SUMMARY, 0x0025, MSCB_GATEWAY_NODE_ID,
+                poleA->poleId, poleC->poleId, dummyPayload, sizeof(dummyPayload), 4);
+  MeshWireFrame hop6Frame =
+      makeFrame(PKT_TELEMETRY_POLE_SUMMARY, 0x0026, MSCB_GATEWAY_NODE_ID,
+                poleA->poleId, poleC->poleId, dummyPayload, sizeof(dummyPayload), MESH_MAX_HOPS);
+  uint32_t dropBeforeHop6 = poleMesh.getPacketsDroppedHopLimit();
+  bool okHop4 = poleMesh.handleReceivedWireFrame(hop4Frame, -72, 7, outAct, sendAct);
+  bool sendHop4 = sendAct;
+  uint8_t outHopCount = outAct.header.hopCount;
+  bool okHop6 = poleMesh.handleReceivedWireFrame(hop6Frame, -72, 7, outAct, sendAct);
+  CHECK(okHop4 && sendHop4 && outHopCount == 5 &&
+            !okHop6 && !sendAct && poleMesh.getPacketsDroppedHopLimit() == dropBeforeHop6 + 1,
+        "R4.8f 4-hop -> 5-hop forwarding succeeds and hopCount == maxHops (6) is strictly dropped");
+
+  // -------------------------------------------------------------------------
+  // SECTION 9: P3 END-TO-END FEEDER ACTIONS, PERSISTENT RX REPLAY & QUEUE ACKS
+  // -------------------------------------------------------------------------
+  std::cout << "\n--- SECTION 9: P3 FEEDER ACTIONS, PERSISTENT REPLAY & QUEUE ACKS ---\n";
+
+  // R4.9a: Persistent RX replay survives Field Pole reboot without NTP clock sync
+  const int64_t p3ChatId = 5505296197LL;
+  {
+    GwTrackedCommand drainCmd;
+    while (gwMesh.pollCompletedCommand(drainCmd)) {}
+  }
+  poleStorage.begin();
+  poleStorage.reprovisionRxReplayStorage();
+  poleStorage.saveRegistration(poleD->poleId, "Pole D P3", poleC->poleId, 0xD0001234UL, false, 3);
+  poleMesh.begin();
+  poleMesh.setNodeIdentity(poleD->poleId, poleC->poleId, 3);
+  poleActuators.init(true);
+  poleActuators.validateStartupState();
+  poleActuators.resetEmergencyState();
+  poleFeederMgr.begin();
+
+  uint32_t txBeforeDeact = gwRadio.getPacketsTx();
+  uint32_t dummyGwSeq = 0;
+  CHECK(gwMesh.sendFeederCommand(poleD->poleId, 1, MSCB_FEEDER_ACT_DEACTIVATE, 0, dummyGwSeq, p3ChatId) &&
+            gwRadio.getPacketsTx() == txBeforeDeact + 1,
+        "R4.9a Gateway transmits multi-hop DEACTIVATE command via first-hop Sub-Gateway");
+
+  AuthenticatedCommandEnvelope deactEnvD;
+  cmdSecurity.createCommand(MSCB_GATEWAY_NODE_ID, poleD->poleId, 1,
+                            PKT_CMD_FEEDER_SWITCH, MSCB_FEEDER_ACT_DEACTIVATE, 0, deactEnvD);
+  PktFeederCmdPayload cmdPayloadD;
+  memset(&cmdPayloadD, 0, sizeof(cmdPayloadD));
+  cmdPayloadD.targetPoleId = poleD->poleId;
+  cmdPayloadD.feederId = 1;
+  cmdPayloadD.commandAction = MSCB_FEEDER_ACT_DEACTIVATE;
+  cmdPayloadD.groupMask = 0;
+  cmdPayloadD.sequenceNumber = deactEnvD.sequenceNumber;
+  cmdPayloadD.expiryEpochSec = 0;
+  memcpy(cmdPayloadD.hmacTag, deactEnvD.hmacTag, sizeof(cmdPayloadD.hmacTag));
+
+  MeshWireFrame cmdFrameToD =
+      makeFrame(PKT_CMD_FEEDER_SWITCH, MSCB_GATEWAY_NODE_ID, poleD->poleId,
+                poleD->poleId, poleC->poleId, &cmdPayloadD, sizeof(cmdPayloadD), 2);
+  bool dForMe = poleMesh.handleReceivedWireFrame(cmdFrameToD, -63, 9, outAct, sendAct);
+  bool execDeactD = dForMe && !sendAct && poleFeederMgr.processCommandPayload(cmdPayloadD);
+  CHECK(execDeactD && poleStorage.isFeederDeactivated(1) &&
+            poleFeederMgr.executeFeederSwitch(1, MSCB_FEEDER_ACT_ON) == FEEDER_ACK_REJECTED_LOCKED,
+        "R4.9b Pole D executes multi-hop DEACTIVATE and rejects subsequent ON");
+
+  // Simulate Field Pole D power loss / reboot with unsynced clock: replay of cmdPayloadD must FAIL!
+  replayProtector.simulateRxPowerLoss();
+  poleStorage.begin();
+  CHECK(!poleFeederMgr.processCommandPayload(cmdPayloadD) &&
+            poleStorage.isFeederDeactivated(1),
+        "R4.9c Rebooted Pole D rejects replayed pre-reboot unsynchronized command and retains feeder lock");
+
+  // Gateway ACTIVATE restores Feeder 1 cleanly in SAFE OFF and multi-hop ACK updates registry & tracker
+  uint32_t actSeqD = 0;
+  bool sentActD = gwMesh.sendFeederCommand(poleD->poleId, 1, MSCB_FEEDER_ACT_ACTIVATE, 0, actSeqD, p3ChatId);
+  FeederCommandAckState actAckState = poleFeederMgr.executeFeederSwitch(1, MSCB_FEEDER_ACT_ACTIVATE);
+  PktFeederAckPayload ackUpD;
+  memset(&ackUpD, 0, sizeof(ackUpD));
+  ackUpD.poleId = poleD->poleId;
+  ackUpD.feederId = 1;
+  ackUpD.sequenceNumber = actSeqD;
+  ackUpD.ackState = actAckState;
+  ackUpD.currentRelayMask = poleActuators.getActiveRelayMask();
+  ackUpD.currentAuxMask = 0;
+  ackUpD.currentMcbMask = 0;
+  ackUpD.auxFeedbackValid = 0;
+  ackUpD.mcbStatusValid = 0;
+  MeshWireFrame ackFrameD =
+      makeFrame(PKT_CMD_FEEDER_ACK, poleD->poleId, MSCB_GATEWAY_NODE_ID,
+                MSCB_GATEWAY_NODE_ID, poleA->poleId, &ackUpD, sizeof(ackUpD), 2);
+  bool gwGotAck = gwMesh.processIncomingWireFrame(ackFrameD, -64, 9);
+  GwTrackedCommand actStatusD;
+  bool polledActD = false;
+  while (gwMesh.pollCompletedCommand(actStatusD)) {
+    if (actStatusD.seqNumber == actSeqD) {
+      polledActD = true;
+      break;
+    }
+  }
+  CHECK(sentActD && actAckState == FEEDER_ACK_FEEDBACK_NOT_CONNECTED &&
+            !poleStorage.isFeederDeactivated(1) && !poleActuators.isRelayCommandedOn(0) &&
+            gwGotAck && polledActD && actStatusD.completed && !actStatusD.partialFailure,
+        "R4.9d Multi-hop ACTIVATE clears lock, stays safely OFF, and Gateway confirms terminal ACK");
+
+  // R4.9e: GwNetworkQueue properly treats FEEDER_ACK_CONTACTOR_CLOSED & RELAY_OUTPUT_ENERGIZED as non-rejected
+  gwNetworkQueue.begin();
+  bool batchStarted = gwNetworkQueue.startNetworkBatch(MSCB_FEEDER_ACT_ON, p3ChatId);
+  const NetworkPoleTask *task0 = gwNetworkQueue.getTask(0);
+  bool batchOk = false;
+  if (batchStarted && task0 != nullptr) {
+    for (uint8_t f = 1; f <= 6; f++) {
+      PktFeederAckPayload ack;
+      memset(&ack, 0, sizeof(ack));
+      ack.poleId = task0->poleId;
+      ack.feederId = f;
+      ack.sequenceNumber = task0->seqNumber;
+      ack.ackState = (f % 2 == 0) ? FEEDER_ACK_RELAY_OUTPUT_ENERGIZED : FEEDER_ACK_CONTACTOR_CLOSED;
+      ack.currentRelayMask = 0x3F;
+      ack.currentAuxMask = 0x3F;
+      gwNetworkQueue.onFeederAck(ack);
+    }
+    batchOk = (task0->state == NET_TASK_CONFIRMED && task0->rejectedMask == 0 &&
+               task0->outputConfirmedMask == 0x3F && task0->terminalAckMask == 0x3F);
+  }
+  gwNetworkQueue.cancelBatch();
+  CHECK(batchOk, "R4.9e GwNetworkQueue batch ON marks CONTACTOR_CLOSED & RELAY_OUTPUT_ENERGIZED as NET_TASK_CONFIRMED");
+
+  // -------------------------------------------------------------------------
+  // SECTION 10: P4 HEARTBEAT, HEALTH STATE MACHINE & REBOOT STABILITY REPAIR
+  // -------------------------------------------------------------------------
+  std::cout << "\n--- SECTION 10: P4 HEARTBEAT & ONLINE/OFFLINE STABILITY ---\n";
+
+  // Normalize test registry & fresh heartbeat monitor baseline for deterministic P4 state checks
+  gwHeartbeat.resetForTest();
+  gwHeartbeat.begin();
+  while (gwHeartbeat.popNextAlert(dummyEv)) {}
+  gwHeartbeat.setAlertCooldownSec(60);
+
+  uint32_t p4BaseEp = 1720000000UL;
+  // Seed initial ONLINE baseline for existing active poles in registry
+  for (uint8_t idx = 0; idx < gwRegistry.getActiveCount(); idx++) {
+    RegisteredPole *ap = const_cast<RegisteredPole*>(gwRegistry.getPoleByIndex(idx));
+    if (ap && ap->status == POLE_STATUS_ACTIVE) {
+      ap->lastSeenTimestamp = (uint32_t)(millis() / 1000UL);
+      gwHeartbeat.onHeartbeatReceived(ap->poleId, p4BaseEp);
+    }
+  }
+  // Ensure clean topology relationships: A (parent=GW), B (parent=GW, ONLINE backup), C (parent=A, bkp=0), D (parent=C->make B backup!), E (parent=A, bkp=0)
+  poleA->primaryParent = MSCB_GATEWAY_NODE_ID;
+  poleB->primaryParent = MSCB_GATEWAY_NODE_ID;
+  poleC->primaryParent = poleA->poleId;
+  poleC->backupParent = 0;
+  poleD->primaryParent = poleA->poleId;
+  poleD->backupParent = poleB->poleId;
+  poleD->firstHopAddress = poleB->poleId;
+
+  while (gwHeartbeat.popNextAlert(dummyEv)) {}
+
+  // R4.10a (Issue A): Parent reporting child offline enters SUSPECTED + reassessment, NEVER immediate OFFLINE
+  uint32_t alertsBeforeChildReport = gwHeartbeat.getAlertsQueuedCount();
+  gwHeartbeat.recordChildOfflineFromParent(poleC->poleId, poleA->poleId, p4BaseEp + 10, "PARENT_MISS");
+  CHECK(gwHeartbeat.getPoleState(poleC->poleId) == POLE_STATE_SUSPECTED &&
+            !gwHeartbeat.isPoleConfirmedOffline(poleC->poleId) &&
+            gwHeartbeat.isReassessmentNeeded(poleC->poleId) &&
+            gwHeartbeat.getAlertsQueuedCount() == alertsBeforeChildReport,
+        "R4.10a Parent CHILD_OFFLINE transitions child to SUSPECTED + reassessment without false OFFLINE alert");
+
+  // Direct heartbeat from child clears SUSPECTED back to ONLINE
+  gwHeartbeat.onHeartbeatReceived(poleC->poleId, p4BaseEp + 15);
+  CHECK(gwHeartbeat.isPoleOnline(poleC->poleId) &&
+            !gwHeartbeat.isReassessmentNeeded(poleC->poleId),
+        "R4.10a-2 Fresh child heartbeat clears SUSPECTED back to ONLINE");
+
+  // R4.10b (Issue B): Parent A failure while child C has recent heartbeat & child D has ONLINE backup B
+  // Keep B and other non-A/C/D poles alive at p4BaseEp + 130; A goes silent for 130s; C & D last heard at +90s (elapsed=40s < 120s)
+  for (uint8_t idx = 0; idx < gwRegistry.getActiveCount(); idx++) {
+    const RegisteredPole *ap = gwRegistry.getPoleByIndex(idx);
+    if (!ap || ap->status != POLE_STATUS_ACTIVE) continue;
+    if (ap->poleId != poleA->poleId && ap->poleId != poleC->poleId && ap->poleId != poleD->poleId) {
+      gwHeartbeat.onHeartbeatReceived(ap->poleId, p4BaseEp + 130);
+    }
+  }
+  gwHeartbeat.onHeartbeatReceived(poleC->poleId, p4BaseEp + 90);
+  gwHeartbeat.onHeartbeatReceived(poleD->poleId, p4BaseEp + 90);
+  while (gwHeartbeat.popNextAlert(dummyEv)) {}
+
+  gwHeartbeat.checkHealth(p4BaseEp + 130); // Pole A crosses 130s (>=120s) -> OFFLINE; C/D are only 40s silent
+  CHECK(gwHeartbeat.isPoleConfirmedOffline(poleA->poleId) &&
+            gwHeartbeat.getPoleState(poleC->poleId) == POLE_STATE_SUSPECTED &&
+            gwHeartbeat.isReassessmentNeeded(poleC->poleId) &&
+            !gwHeartbeat.isPoleUnreachableViaParent(poleC->poleId) &&
+            gwHeartbeat.hasAlternateRouteAvailable(poleD->poleId) &&
+            !gwHeartbeat.isPoleConfirmedOffline(poleD->poleId) &&
+            !gwHeartbeat.isPoleUnreachableViaParent(poleD->poleId),
+        "R4.10b Parent failure triggers child reassessment/SUSPECTED & backup-route check without premature offline");
+
+  // Auto-ping reassessment runs on suspected/reassessment child without blocking
+  g_simulatedMillis += 6000;
+  uint32_t txBeforeAutoReassess = gwRadio.getPacketsTx();
+  gwMesh.serviceDownPoleAutoPing();
+  CHECK(gwRadio.getPacketsTx() > txBeforeAutoReassess,
+        "R4.10b-2 Gateway auto-ping probes child flagged for communication reassessment");
+
+  // Keep active peers alive; now let C (backup=0, no alt route) cross its own 120s timeout while A is offline -> UNREACHABLE_VIA_PARENT (separate from physical OFFLINE!)
+  for (uint8_t idx = 0; idx < gwRegistry.getActiveCount(); idx++) {
+    const RegisteredPole *ap = gwRegistry.getPoleByIndex(idx);
+    if (ap && ap->status == POLE_STATUS_ACTIVE &&
+        ap->poleId != poleA->poleId && ap->poleId != poleC->poleId) {
+      gwHeartbeat.onHeartbeatReceived(ap->poleId, p4BaseEp + 225);
+    }
+  }
+  gwHeartbeat.checkHealth(p4BaseEp + 225); // C elapsed = 225-90 = 135 >= 120, parent A down, backup=0
+  CHECK(gwHeartbeat.getPoleState(poleC->poleId) == POLE_STATE_UNREACHABLE_VIA_PARENT &&
+            gwHeartbeat.isPoleUnreachableViaParent(poleC->poleId) &&
+            !gwHeartbeat.isPoleConfirmedOffline(poleC->poleId),
+        "R4.10b-3 Child without alternate route enters separate UNREACHABLE_VIA_PARENT only after own timeout");
+
+  // R4.10c (Issue D): PENDING_ACK poles excluded from Online/Offline monitoring & alerts
+  uint8_t macPendP4[6] = {0xAA, 0xBB, 0xCC, 0xDD, 0x04, 0x99};
+  PktRegisterRequestPayload reqPendP4 = makeJoinPayload(macPendP4, poleB->poleId, 0x99001122UL, 88);
+  PktRegisterResponsePayload respPendP4;
+  gwRegistry.handleJoinRequest(reqPendP4, -68, 9, respPendP4);
+  uint16_t pendP4Id = 0;
+  gwRegistry.approvePending(macPendP4, pendP4Id, "Pending P4 Pole", "Gate P4", "ADMIN");
+  while (gwHeartbeat.popNextAlert(dummyEv)) {}
+  uint32_t queuedBeforePend = gwHeartbeat.getAlertsQueuedCount();
+  for (uint8_t idx = 0; idx < gwRegistry.getActiveCount(); idx++) {
+    const RegisteredPole *ap = gwRegistry.getPoleByIndex(idx);
+    if (ap && ap->status == POLE_STATUS_ACTIVE &&
+        ap->poleId != poleA->poleId && ap->poleId != poleC->poleId) {
+      gwHeartbeat.onHeartbeatReceived(ap->poleId, p4BaseEp + 420);
+    }
+  }
+  gwHeartbeat.checkHealth(p4BaseEp + 420);
+  CHECK(gwHeartbeat.getPoleState(pendP4Id) == POLE_STATE_UNKNOWN &&
+            gwHeartbeat.getAlertsQueuedCount() == queuedBeforePend,
+        "R4.10c POLE_STATUS_PENDING_ACK excluded from health monitoring and alerts");
+
+  // R4.10d (Issue E & Lifecycle): ONLINE -> SUSPECTED -> OFFLINE -> RECOVERING -> ONLINE
+  // Restore A cleanly, check B going through complete lifecycle
+  gwHeartbeat.onHeartbeatReceived(poleA->poleId, p4BaseEp + 420);
+  gwHeartbeat.onHeartbeatReceived(poleA->poleId, p4BaseEp + 421); // confirm RECOVERING -> ONLINE
+  gwHeartbeat.onHeartbeatReceived(poleC->poleId, p4BaseEp + 420);
+  gwHeartbeat.onHeartbeatReceived(poleC->poleId, p4BaseEp + 421);
+  while (gwHeartbeat.popNextAlert(dummyEv)) {}
+
+  // Step B (direct parent = GW) through ONLINE -> SUSPECTED -> OFFLINE -> RECOVERING -> ONLINE
+  gwHeartbeat.onHeartbeatReceived(poleB->poleId, p4BaseEp + 500);
+  CHECK(gwHeartbeat.isPoleOnline(poleB->poleId), "R4.10d-1 Pole B starts ONLINE");
+
+  // At +20s (within jitter): STILL ONLINE (no flapping)
+  gwHeartbeat.checkHealth(p4BaseEp + 520);
+  bool stillOnlineWithinInterval = gwHeartbeat.isPoleOnline(poleB->poleId);
+  // At +45s (> 35s threshold, < 120s timeout): SUSPECTED (not OFFLINE)
+  gwHeartbeat.checkHealth(p4BaseEp + 545);
+  bool enteredSuspected = gwHeartbeat.isPoleSuspected(poleB->poleId) &&
+                          !gwHeartbeat.isPoleConfirmedOffline(poleB->poleId);
+  // At +130s (>= 120s): OFFLINE
+  gwHeartbeat.checkHealth(p4BaseEp + 630);
+  bool enteredOffline = gwHeartbeat.isPoleConfirmedOffline(poleB->poleId);
+  // First heartbeat -> RECOVERING (must NOT be treated internally as confirmed Offline!)
+  gwHeartbeat.onHeartbeatReceived(poleB->poleId, p4BaseEp + 650);
+  bool enteredRecovering = gwHeartbeat.isPoleRecovering(poleB->poleId) &&
+                           !gwHeartbeat.isPoleConfirmedOffline(poleB->poleId);
+  // Second heartbeat -> ONLINE
+  gwHeartbeat.onHeartbeatReceived(poleB->poleId, p4BaseEp + 680);
+  bool completedOnline = gwHeartbeat.isPoleOnline(poleB->poleId);
+  CHECK(stillOnlineWithinInterval && enteredSuspected && enteredOffline &&
+            enteredRecovering && completedOnline,
+        "R4.10d-2 Complete lifecycle ONLINE -> SUSPECTED -> OFFLINE -> RECOVERING -> ONLINE verified");
+
+  // R4.10e (Issue C): Zero flash writes on routine heartbeats + Gateway reboot preserves health states without alert storm
+  // Ensure all 4 tracked poles (A, B, C, D) are stably ONLINE before measuring steady-state flash writes
+  for (uint8_t round = 0; round < 3; round++) {
+    gwHeartbeat.onHeartbeatReceived(poleA->poleId, p4BaseEp + 700 + round * 30);
+    gwHeartbeat.onHeartbeatReceived(poleB->poleId, p4BaseEp + 700 + round * 30);
+    gwHeartbeat.onHeartbeatReceived(poleC->poleId, p4BaseEp + 700 + round * 30);
+    gwHeartbeat.onHeartbeatReceived(poleD->poleId, p4BaseEp + 700 + round * 30);
+  }
+  uint32_t flashBeforeSteady = gwHeartbeat.getFlashWriteCount();
+  for (uint32_t beat = 1; beat <= 10; beat++) {
+    gwHeartbeat.onHeartbeatReceived(poleB->poleId, p4BaseEp + 800 + beat * 30);
+    gwHeartbeat.onHeartbeatReceived(poleA->poleId, p4BaseEp + 800 + beat * 30);
+    gwHeartbeat.onHeartbeatReceived(poleC->poleId, p4BaseEp + 800 + beat * 30);
+    gwHeartbeat.onHeartbeatReceived(poleD->poleId, p4BaseEp + 800 + beat * 30);
+  }
+  bool zeroRoutineFlashWrites = (gwHeartbeat.getFlashWriteCount() == flashBeforeSteady);
+
+  // Move poleC back to confirmed OFFLINE and poleD to RECOVERING before simulated Gateway reboot
+  uint32_t rebootTestEp = p4BaseEp + 1200;
+  poleC->primaryParent = MSCB_GATEWAY_NODE_ID; // isolate C directly so C transitions to confirmed OFFLINE
+  poleD->primaryParent = MSCB_GATEWAY_NODE_ID; // isolate D directly for deterministic RECOVERING check
+  for (uint8_t idx = 0; idx < gwRegistry.getActiveCount(); idx++) {
+    const RegisteredPole *ap = gwRegistry.getPoleByIndex(idx);
+    if (ap && ap->status == POLE_STATUS_ACTIVE && ap->poleId != poleC->poleId) {
+      gwHeartbeat.onHeartbeatReceived(ap->poleId, rebootTestEp);
+      gwHeartbeat.onHeartbeatReceived(ap->poleId, rebootTestEp + 1);
+    }
+  }
+  gwHeartbeat.checkHealth(rebootTestEp + 130); // C crosses 120s -> OFFLINE (snapshot saved); other peers keep fresh
+  for (uint8_t idx = 0; idx < gwRegistry.getActiveCount(); idx++) {
+    const RegisteredPole *ap = gwRegistry.getPoleByIndex(idx);
+    if (ap && ap->status == POLE_STATUS_ACTIVE &&
+        ap->poleId != poleC->poleId && ap->poleId != poleD->poleId) {
+      gwHeartbeat.onHeartbeatReceived(ap->poleId, rebootTestEp + 140);
+    }
+  }
+  // Now let D time out cleanly and take 1 heartbeat into RECOVERING
+  for (uint8_t idx = 0; idx < gwRegistry.getActiveCount(); idx++) {
+    const RegisteredPole *ap = gwRegistry.getPoleByIndex(idx);
+    if (ap && ap->status == POLE_STATUS_ACTIVE &&
+        ap->poleId != poleC->poleId && ap->poleId != poleD->poleId) {
+      gwHeartbeat.onHeartbeatReceived(ap->poleId, rebootTestEp + 280);
+    }
+  }
+  gwHeartbeat.checkHealth(rebootTestEp + 280); // D crosses 120s -> OFFLINE
+  gwHeartbeat.onHeartbeatReceived(poleD->poleId, rebootTestEp + 290); // D enters RECOVERING (and saves snapshot)
+  for (uint8_t idx = 0; idx < gwRegistry.getActiveCount(); idx++) {
+    const RegisteredPole *ap = gwRegistry.getPoleByIndex(idx);
+    if (ap && ap->status == POLE_STATUS_ACTIVE &&
+        ap->poleId != poleC->poleId && ap->poleId != poleD->poleId) {
+      gwHeartbeat.onHeartbeatReceived(ap->poleId, rebootTestEp + 295);
+    }
+  }
+  while (gwHeartbeat.popNextAlert(dummyEv)) {}
+
+  // Simulate Gateway reboot (wipe RAM, keep persisted NVS snapshot, call begin())
+  gwHeartbeat.simulateRebootForTest();
+  gwHeartbeat.begin();
+  gwHeartbeat.checkHealth(rebootTestEp + 305); // 10s post-reboot check
+  CHECK(zeroRoutineFlashWrites &&
+            gwHeartbeat.isPoleOnline(poleA->poleId) &&
+            gwHeartbeat.isPoleConfirmedOffline(poleC->poleId) &&
+            gwHeartbeat.isPoleRecovering(poleD->poleId) &&
+            !gwHeartbeat.hasPendingAlert() &&
+            gwHeartbeat.getPoleState(pendP4Id) == POLE_STATE_UNKNOWN,
+        "R4.10e Gateway reboot restores ONLINE/OFFLINE/RECOVERING cleanly without alert bursts or routine flash wear");
+
+  // ------------------------------------------------------------------
+  // 11. P5: Fault Detection, 3-Phase Metrology, Aux Supervision & Telegram
+  // ------------------------------------------------------------------
+  std::cout << "\n[11. P5 FAULT DETECTION, 3-PHASE METROLOGY & FEEDBACK]\n";
+  // Flush any leftover Section 7..10 notifications before isolated P5 verification
+  for (int flushPass = 0; flushPass < 8; flushPass++) {
+    g_simulatedMillis += 2000UL;
+    gwTelegram.service();
+  }
+  while (gwHeartbeat.popNextAlert(dummyEv)) {}
+  {
+    GwElectricalFaultAlert dumpEv;
+    while (gwMesh.pollElectricalFaultAlert(dumpEv)) {}
+  }
+  gwTelegram.resetNotificationQueue();
+  gwTelegram.clearLastSent();
+
+  // Configure Field Pole runtime identity as Pole B (registered, gateway reachable)
+  poleStorage.begin();
+  poleStorage.saveRegistration(poleB->poleId, "Pole B P5", MSCB_GATEWAY_NODE_ID,
+                               poleB->sessionToken ? poleB->sessionToken : 0xB5001234UL, false, 1);
+  poleRadio.setRadioDetected(true);
+  poleRadio.clearCapturedTx();
+  poleMesh.begin();
+  poleMesh.setNodeIdentity(poleB->poleId, MSCB_GATEWAY_NODE_ID, 1);
+  poleActuators.init(true);
+  poleActuators.validateStartupState();
+  poleActuators.resetEmergencyState();
+  poleFeederMgr.begin();
+  poleMetrology.begin();
+  g_simulatedMillis = 200000UL;
+
+  // R4.11a: Missing ADCs + Missing MCP23S17 -> strictly NAN / UNAVAILABLE and zero fake alerts
+  poleFeederMgr.service();
+  CHECK(std::isnan(poleMetrology.getBusVoltageR()) &&
+            std::isnan(poleMetrology.getBusVoltageY()) &&
+            std::isnan(poleMetrology.getBusVoltageB()) &&
+            std::isnan(poleMetrology.getFeederCurrent(0, 0)) &&
+            std::isnan(poleMetrology.getGridFrequency()) &&
+            std::isnan(poleMetrology.getFeederPowerFactor(0)) &&
+            poleMetrology.getMeasurementValidity(1) == MEAS_SENSOR_UNAVAILABLE &&
+            poleFeederMgr.getContactorState(1) == CONTACTOR_UNAVAILABLE &&
+            poleFeederMgr.getMcbState(1) == MCB_UNAVAILABLE &&
+            poleRadio.getCapturedTxCount() == 0,
+        "R4.11a Absent ADC/MCP hardware returns NAN/UNAVAILABLE with zero fake fault TX");
+
+  // Helper lambda to inject balanced/custom 80-sample 50Hz waveforms (4 kSPS)
+  auto inject3PhaseWave = [&](float vRrms, float vYrms, float vBrms,
+                              float f1PhRrms, float f1LagRad,
+                              float f2PhYrms, uint32_t startMs) {
+    const double vPerCount = 1.20 / 8388607.0;
+    const double vRPk = (vRrms * sqrt(2.0)) / 400.0;
+    const double vYPk = (vYrms * sqrt(2.0)) / 400.0;
+    const double vBPk = (vBrms * sqrt(2.0)) / 400.0;
+    const double i1Pk = (f1PhRrms * sqrt(2.0)) / 83.333;
+    const double i2Pk = (f2PhYrms * sqrt(2.0)) / 83.333;
+    int32_t samp[METROLOGY_TOTAL_RAW_CH];
+    for (int n = 0; n < METROLOGY_WINDOW_SIZE; n++) {
+      memset(samp, 0, sizeof(samp));
+      double th = 2.0 * M_PI * ((double)n / (double)METROLOGY_WINDOW_SIZE);
+      samp[19] = (int32_t)((vRPk * sin(th)) / vPerCount);
+      samp[20] = (int32_t)((vYPk * sin(th - 2.0 * M_PI / 3.0)) / vPerCount);
+      samp[21] = (int32_t)((vBPk * sin(th + 2.0 * M_PI / 3.0)) / vPerCount);
+      samp[0]  = (int32_t)((i1Pk * sin(th - f1LagRad)) / vPerCount);   // F1 Ph R
+      samp[4]  = (int32_t)((i2Pk * sin(th - 2.0 * M_PI / 3.0)) / vPerCount); // F2 Ph Y
+      samp[23] = 250; // Spare AGND noise prevents all-zero rejection when all mains = 0V
+      g_simulatedMillis = startMs + (uint32_t)n;
+      poleMetrology.processRawAdcFrame(samp, g_simulatedMillis);
+    }
+  };
+
+  auto pumpPoleAlertToGateway = [&](uint8_t &outAlertCode, float &outV, float &outI) -> bool {
+    MeshWireFrame txF;
+    bool handled = false;
+    while (poleRadio.popCapturedTx(txF)) {
+      if (txF.header.type == PKT_ALERT_VOLTAGE_FAULT ||
+          txF.header.type == PKT_ALERT_OVERCURRENT) {
+        if (txF.header.payloadLen >= sizeof(PktElectricalAlertPayload)) {
+          PktElectricalAlertPayload ap;
+          memcpy(&ap, txF.payload, sizeof(ap));
+          outAlertCode = ap.alertCode;
+          outV = ap.busVoltageV;
+          outI = ap.peakCurrentA;
+        }
+        MeshWireFrame gwIn = txF;
+        gwIn.header.nextHop = MSCB_GATEWAY_NODE_ID;
+        gwIn.header.previousHopAddress = poleB->poleId;
+        gwIn.header.hopAuthToken = cmdSecurity.computeFrameHopAuthToken(gwIn);
+        handled = gwMesh.processIncomingWireFrame(gwIn, -62, 10);
+      } else if (txF.header.type == PKT_TELEMETRY_POLE_SUMMARY) {
+        MeshWireFrame gwIn = txF;
+        gwIn.header.nextHop = MSCB_GATEWAY_NODE_ID;
+        gwIn.header.previousHopAddress = poleB->poleId;
+        gwIn.header.hopAuthToken = cmdSecurity.computeFrameHopAuthToken(gwIn);
+        handled = gwMesh.processIncomingWireFrame(gwIn, -62, 10);
+      }
+    }
+    return handled;
+  };
+
+  // Enable ADCs and calibrate Bus R/Y/B + Feeder 1 (R,Y,B for PF) + Feeder 2 Ph Y
+  poleMetrology.setAdcChipDetected(0, true);
+  poleMetrology.setAdcChipDetected(1, true);
+  poleMetrology.setAdcChipDetected(2, true);
+  for (uint8_t c = 1; c <= 3; c++) {
+    poleMetrology.setChannelCalibration(c, 0.0f, 1.0f, 400.0f, 0.0f);
+  }
+  for (uint8_t c = 4; c <= 6; c++) {
+    poleMetrology.setChannelCalibration(c, 0.0f, 1.0f, 83.333f, 0.0f);
+  }
+  poleMetrology.setChannelCalibration(8, 0.0f, 1.0f, 83.333f, 0.0f); // F2 Ph Y (logical ch 8 = 4 + 3*1 + 1)
+
+  // R4.11b: Single zero-crossing sample #1 must NOT produce fake 0.0V RMS or false alert!
+  {
+    int32_t singleSample[METROLOGY_TOTAL_RAW_CH] = {0};
+    singleSample[23] = 250; // non-zero spare; ch19 (sin 0) is 0
+    g_simulatedMillis += 10UL;
+    poleMetrology.processRawAdcFrame(singleSample, g_simulatedMillis);
+    poleFeederMgr.service();
+  }
+  bool sample1NoFalseZero = std::isnan(poleMetrology.getBusVoltageR()) &&
+                            (poleMetrology.getMeasurementValidity(1) != MEAS_VALID) &&
+                            (poleRadio.getCapturedTxCount() == 0);
+  // Reset window cleanly before full 80-sample waveform
+  poleMetrology.begin();
+  poleMetrology.setAdcChipDetected(0, true);
+  poleMetrology.setAdcChipDetected(1, true);
+  poleMetrology.setAdcChipDetected(2, true);
+  for (uint8_t c = 1; c <= 3; c++) poleMetrology.setChannelCalibration(c, 0.0f, 1.0f, 400.0f, 0.0f);
+  for (uint8_t c = 4; c <= 6; c++) poleMetrology.setChannelCalibration(c, 0.0f, 1.0f, 83.333f, 0.0f);
+  poleMetrology.setChannelCalibration(8, 0.0f, 1.0f, 83.333f, 0.0f);
+
+  // Full 80-sample nominal 230V 3-phase, 10A F1 @ 60-deg lag (PF = 0.50), 8A F2
+  inject3PhaseWave(230.0f, 230.0f, 230.0f, 10.0f, M_PI / 3.0, 8.0f, g_simulatedMillis + 20UL);
+  poleFeederMgr.service();
+  bool nominalOk = (fabs(poleMetrology.getBusVoltageR() - 230.0f) < 1.5f) &&
+                   (fabs(poleMetrology.getBusVoltageY() - 230.0f) < 1.5f) &&
+                   (fabs(poleMetrology.getBusVoltageB() - 230.0f) < 1.5f) &&
+                   (fabs(poleMetrology.getFeederCurrent(0, 0) - 10.0f) < 0.25f) &&
+                   (fabs(poleMetrology.getFeederPowerFactor(0) - 0.50f) < 0.04f) &&
+                   (poleRadio.getCapturedTxCount() == 0);
+
+  // Dead-bus zero-frame and stale watchdog (>1500ms) -> NAN and ZERO false faults
+  int32_t deadBus[METROLOGY_TOTAL_RAW_CH] = {0};
+  bool deadRej = !poleMetrology.processRawAdcFrame(deadBus, g_simulatedMillis + 5UL);
+  poleFeederMgr.service();
+  inject3PhaseWave(230.0f, 230.0f, 230.0f, 10.0f, 0.0f, 8.0f, g_simulatedMillis + 20UL);
+  g_simulatedMillis += 2000UL; // >1500ms stale timeout
+  poleMetrology.service();
+  poleFeederMgr.service();
+  CHECK(sample1NoFalseZero && nominalOk && deadRej &&
+            poleMetrology.getMeasurementValidity(1) == MEAS_STALE &&
+            std::isnan(poleMetrology.getBusVoltageR()) &&
+            poleRadio.getCapturedTxCount() == 0,
+        "R4.11b Sample-1 spike suppressed, 80-sample True-RMS/PF accurate, dead-bus/stale stay NAN with 0 false faults");
+
+  // R4.11c: 3-phase fault detection: Phase Y loss -> Bus Loss -> Overvoltage -> Undervoltage
+  poleRadio.clearCapturedTx();
+  poleFeederMgr.resetSupervisionState();
+  // 1) Phase Y loss (0V) while R=230V, B=230V
+  inject3PhaseWave(230.0f, 0.0f, 230.0f, 10.0f, 0.0f, 0.0f, g_simulatedMillis + 20UL);
+  poleFeederMgr.service();
+  uint8_t c1 = 0; float v1 = NAN, i1 = NAN;
+  bool gotPhLoss = pumpPoleAlertToGateway(c1, v1, i1);
+  gwTelegram.resetNotificationQueue();
+  gwTelegram.clearLastSent();
+  gwTelegram.service();
+  bool tgPhLoss = (strstr(gwTelegram.getLastSentMessageText(), "PHASE LOSS") != nullptr);
+
+  // 2) Total 3-phase bus voltage loss (0V across R, Y, B) escalates immediately
+  inject3PhaseWave(0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, g_simulatedMillis + 20UL);
+  poleFeederMgr.service();
+  uint8_t c2 = 0; float v2 = NAN, i2 = NAN;
+  bool gotBusLoss = pumpPoleAlertToGateway(c2, v2, i2);
+  gwTelegram.resetNotificationQueue();
+  gwTelegram.clearLastSent();
+  gwTelegram.service();
+  bool tgBusLoss = (strstr(gwTelegram.getLastSentMessageText(), "BUS VOLTAGE LOSS") != nullptr);
+  gwTelegram.clearLastSent();
+  gwTelegram.showPoleDetail(chatId, poleB->poleId);
+  bool detailShowsZeroLoss = (poleB->voltageValid == MEAS_VALID) &&
+                             (strstr(gwTelegram.getLastSentMessageText(), "Bus Voltage: *0.0 VAC*") != nullptr) &&
+                             (strstr(gwTelegram.getLastSentMessageText(), "Bus Voltage: *SENSOR UNAVAILABLE*") == nullptr);
+
+  // 3) Phase B Overvoltage (310V > 290V)
+  inject3PhaseWave(230.0f, 230.0f, 310.0f, 5.0f, 0.0f, 5.0f, g_simulatedMillis + 20UL);
+  poleFeederMgr.service();
+  uint8_t c3 = 0; float v3 = NAN, i3 = NAN;
+  bool gotOverV = pumpPoleAlertToGateway(c3, v3, i3);
+  gwTelegram.resetNotificationQueue();
+  gwTelegram.clearLastSent();
+  gwTelegram.service();
+  bool tgOverV = (strstr(gwTelegram.getLastSentMessageText(), "OVERVOLTAGE") != nullptr);
+
+  // 4) Phase R Undervoltage (62V < 80V)
+  inject3PhaseWave(62.0f, 230.0f, 230.0f, 5.0f, 0.0f, 5.0f, g_simulatedMillis + 20UL);
+  poleFeederMgr.service();
+  uint8_t c4 = 0; float v4 = NAN, i4 = NAN;
+  bool gotUnderV = pumpPoleAlertToGateway(c4, v4, i4);
+  gwTelegram.resetNotificationQueue();
+  gwTelegram.clearLastSent();
+  gwTelegram.service();
+  bool tgUnderV = (strstr(gwTelegram.getLastSentMessageText(), "UNDERVOLTAGE") != nullptr);
+
+  CHECK(gotPhLoss && c1 == ELEC_ALERT_PHASE_LOSS && v1 < 5.0f && tgPhLoss &&
+            gotBusLoss && c2 == ELEC_ALERT_BUS_VOLTAGE_LOSS && v2 < 5.0f && tgBusLoss && detailShowsZeroLoss &&
+            gotOverV && c3 == ELEC_ALERT_OVERVOLTAGE && v3 > 290.0f && tgOverV &&
+            gotUnderV && c4 == ELEC_ALERT_UNDERVOLTAGE && v4 < 80.0f && v4 >= 20.0f && tgUnderV,
+        "R4.11c 3-phase R/Y/B loss, total bus loss (visible 0.0 VAC), overvoltage & undervoltage detected and alerted");
+
+  // R4.11d: Overcurrent (>32A) on F2 Ph Y + Heartbeat valid sum + Extended Telemetry Dashboard + Malformed Alert Guard
+  poleRadio.clearCapturedTx();
+  inject3PhaseWave(230.0f, 230.0f, 230.0f, 10.0f, 0.0f, 36.5f, g_simulatedMillis + 20UL);
+  poleFeederMgr.service();
+  uint8_t cOc = 0; float vOc = NAN, iOc = NAN;
+  bool gotOc = pumpPoleAlertToGateway(cOc, vOc, iOc);
+  gwTelegram.resetNotificationQueue();
+  gwTelegram.clearLastSent();
+  gwTelegram.service();
+  bool tgOc = (strstr(gwTelegram.getLastSentMessageText(), "OVERCURRENT") != nullptr);
+  CHECK(gotOc && cOc == ELEC_ALERT_OVERCURRENT && iOc > POLE_OVERCURRENT_TRIP_A && vOc > 220.0f && tgOc,
+        "R4.11d Overcurrent (>32A) on multi-phase CT triggers ELEC_ALERT_OVERCURRENT with real V & I");
+
+  // Partial CT sum in Heartbeat + Full 3-phase summary uplink -> Live Dashboard
+  poleRadio.clearCapturedTx();
+  poleHeartbeat.sendHeartbeat();
+  MeshWireFrame hbF;
+  float hbBusV = NAN, hbCurrA = NAN;
+  while (poleRadio.popCapturedTx(hbF)) {
+    if (hbF.header.type == PKT_HEARTBEAT_PING && hbF.header.payloadLen >= sizeof(PktHeartbeatPingPayload)) {
+      PktHeartbeatPingPayload hbp;
+      memcpy(&hbp, hbF.payload, sizeof(hbp));
+      hbBusV = hbp.busVoltageV;
+      hbCurrA = hbp.totalCurrentA;
+    }
+  }
+  bool telSent = poleHeartbeat.sendTelemetrySummary();
+  uint8_t dummyC = 0; float dummyV = NAN, dummyI = NAN;
+  bool telGw = pumpPoleAlertToGateway(dummyC, dummyV, dummyI);
+  gwTelegram.clearLastSent();
+  gwTelegram.showVoltageDashboard(chatId, poleB->poleId);
+  const char *dashTxt = gwTelegram.getLastSentMessageText();
+  CHECK(!std::isnan(hbBusV) && fabs(hbBusV - 230.0f) < 2.0f &&
+            !std::isnan(hbCurrA) && fabs(hbCurrA - 46.5f) < 1.0f &&
+            telSent && telGw &&
+            strstr(dashTxt, "Phase R (L1-N):* 230.") != nullptr &&
+            strstr(dashTxt, "Phase Y (L2-N):* 230.") != nullptr &&
+            strstr(dashTxt, "Phase B (L3-N):* 230.") != nullptr &&
+            strstr(dashTxt, "398.") != nullptr &&
+            strstr(dashTxt, "36.50 A [LIVE]") != nullptr &&
+            strstr(dashTxt, "UNAVAILABLE (No CT Hardware)") != nullptr,
+        "R4.11d-2 Heartbeat sums partial valid CTs and Voltage Dashboard displays live R/Y/B & calibrated feeders");
+
+  // Short/malformed PKT_ALERT_VOLTAGE_FAULT with unavailable voltage uses NAN, never 0.0f or fake OVERVOLTAGE
+  gwRegistry.updateNodeTelemetry(poleB->poleId, MSCB_GATEWAY_NODE_ID, 0, 1,
+                                 0, 0, 0, NAN, NAN, -64, 9, 0, 0);
+  uint8_t tinyPay[2] = {0xAA, 0xBB};
+  MeshWireFrame badVoltAlert = makeFrame(PKT_ALERT_VOLTAGE_FAULT, poleB->poleId, MSCB_GATEWAY_NODE_ID,
+                                         MSCB_GATEWAY_NODE_ID, poleB->poleId, tinyPay, sizeof(tinyPay), 1);
+  gwMesh.processIncomingWireFrame(badVoltAlert, -65, 8);
+  gwTelegram.resetNotificationQueue();
+  gwTelegram.clearLastSent();
+  gwTelegram.service();
+  CHECK(strstr(gwTelegram.getLastSentMessageText(), "VOLTAGE FAULT") != nullptr &&
+            strstr(gwTelegram.getLastSentMessageText(), "OVERVOLTAGE") == nullptr &&
+            strstr(gwTelegram.getLastSentMessageText(), "SENSOR UNAVAILABLE") != nullptr,
+        "R4.11d-3 Malformed PKT_ALERT_VOLTAGE_FAULT without cached telemetry reports NAN and generic VOLTAGE FAULT");
+
+  // R4.11e: Closed-loop MCP23S17 MCB Trip & Welded Contactor Supervision under Production Lock
+  poleMetrology.begin();
+  poleRadio.clearCapturedTx();
+  poleFeederMgr.resetSupervisionState();
+  GwElectricalFaultAlert drainEv;
+  while (gwMesh.pollElectricalFaultAlert(drainEv)) {}
+  // First simulate healthy MCP23S17 with Feeder 1 commanded OFF & aux OPEN, MCB healthy
+  poleFeederMgr.setSimulatedAuxHardware(true, 0x00, 0x00);
+  g_simulatedMillis += 200UL;
+  poleFeederMgr.service();
+  bool cleanAux = (poleRadio.getCapturedTxCount() == 0);
+
+  // Inject MCB Trip on Feeder 1 (mcbMask = 0x01)
+  poleFeederMgr.setSimulatedAuxHardware(true, 0x00, 0x01);
+  g_simulatedMillis += 50UL;
+  poleFeederMgr.service();
+  uint8_t cMcb = 0; float vMcb = NAN, iMcb = NAN;
+  bool gotMcb = pumpPoleAlertToGateway(cMcb, vMcb, iMcb);
+  gwTelegram.resetNotificationQueue();
+  gwTelegram.clearLastSent();
+  gwTelegram.service();
+  bool tgMcb = (strstr(gwTelegram.getLastSentMessageText(), "MCB TRIP / FAULT") != nullptr);
+
+  // Clear MCB, inject Welded Contactor on Feeder 3 (commanded OFF, yet auxMask = 0x04 CLOSED!)
+  poleFeederMgr.setSimulatedAuxHardware(true, 0x04, 0x00);
+  g_simulatedMillis += 200UL;
+  poleFeederMgr.service();
+  uint8_t cWeld = 0; float vWeld = NAN, iWeld = NAN;
+  bool gotWeld = pumpPoleAlertToGateway(cWeld, vWeld, iWeld);
+  gwTelegram.resetNotificationQueue();
+  gwTelegram.clearLastSent();
+  gwTelegram.service();
+  bool tgWeld = (strstr(gwTelegram.getLastSentMessageText(), "WELDED CONTACTOR FAULT") != nullptr);
+
+  CHECK(cleanAux &&
+            gotMcb && cMcb == ELEC_ALERT_MCB_TRIP && (poleB->mcbStatusMask & 0x01) != 0 && tgMcb &&
+            gotWeld && cWeld == ELEC_ALERT_CONTACTOR_WELDED &&
+            poleFeederMgr.getWeldedContactorMask() == 0x04 && tgWeld,
+        "R4.11e Closed-loop MCP23S17 MCB trip and Welded Contactor detected, propagated, and alerted via Telegram");
+
+  // Restore clean pole defaults
+  poleFeederMgr.setSimulatedAuxHardware(false, 0x00, 0x00);
+  poleMetrology.begin();
 
   std::cout << "\n============================================================"
                "==========\n";

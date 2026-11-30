@@ -98,6 +98,7 @@ public:
     uint8_t getActiveRelayMask() const;
     uint8_t getFaultMask() const;
     uint8_t getPinForChannel(uint8_t channel) const;
+    uint32_t getLastSwitchMs(uint8_t channel) const;
     inline uint8_t getFeederPin(uint8_t channel) const { return getPinForChannel(channel); }
 
     // 6. Emergency & Safety Controls

@@ -157,6 +157,7 @@ struct PendingRegistration {
   float    draftLongitude;
   bool     draftHasGps;
   char     draftFeederNames[6][24];
+  uint16_t draftSelectedParent; // 0=Auto/Measured, 1=Gateway Direct, >=2=Sub-Gateway ID
 };
 
 #define GW_MAX_REVOKED_INCIDENTS 16
@@ -172,6 +173,19 @@ struct PoleFeederStateRecord {
   uint16_t poleId;
   uint8_t  status[MSCB_FEEDERS_PER_POLE]; // FeederLifecycleStatus per feeder 0..5
   uint8_t  pendingSyncMask;               // Bit i = waiting for pole ACK on feeder i+1
+};
+
+struct GwExtendedMetrology {
+  float    busVoltageR;
+  float    busVoltageY;
+  float    busVoltageB;
+  float    frequencyHz;
+  float    feederCurrentA[MSCB_FEEDERS_PER_POLE];
+  uint8_t  voltageValidMask;       // Bits 0..2 = R, Y, B MEAS_VALID
+  uint8_t  feederCurrentValidMask; // Bits 0..5 = Feeder 1..6 valid CT current
+  uint8_t  lastAlertCode;          // Latest ElectricalAlertCode (0 = none)
+  uint8_t  lastAlertFeederMask;
+  uint32_t lastAlertTimestamp;
 };
 
 struct RevokedIncidentTracker {
@@ -208,9 +222,15 @@ public:
   PendingRegistration* getPendingByMac(const uint8_t mac[6]);
   bool setPendingWizardName(const uint8_t mac[6], const char* name);
   bool setPendingWizardLocation(const uint8_t mac[6], const char* loc);
+  bool setPendingWizardParent(const uint8_t mac[6], uint16_t parentId);
   bool setPendingWizardAreaLandmark(const uint8_t mac[6], const char* area, const char* landmark);
   bool setPendingWizardGps(const uint8_t mac[6], float lat, float lon);
   bool setPendingWizardFeederName(const uint8_t mac[6], uint8_t feederId, const char* name);
+  bool isValidEligibleParent(uint16_t parentId, uint16_t excludePoleId = 0) const;
+  bool wouldCreateTopologyCycle(uint16_t poleId, uint16_t candidateParentId) const;
+  uint8_t getSubtreeMaxDepth(uint16_t rootPoleId) const;
+  bool reassignPoleParent(uint16_t poleId, uint16_t newParentId,
+                          const char* adminId = "GATEWAY");
 
   // Node Temporary Removal (Detach) & Permanent Revocation + Restore Lifecycle
   PoleDeleteResult removePoleTemporarily(uint16_t poleId, const char* adminId, const char* reason,
@@ -244,6 +264,8 @@ public:
 
   // Query API
   RegisteredPole* findPoleById(uint16_t poleId);
+  RegisteredPole* findActivePoleById(uint16_t poleId);
+  const RegisteredPole* findActivePoleById(uint16_t poleId) const;
   RegisteredPole* findPoleByIdIncludingRevoked(uint16_t poleId);
   RegisteredPole* findPoleByMac(const uint8_t mac[6]);
   const RegisteredPole* getPoleByIndex(uint8_t index) const;
@@ -276,6 +298,9 @@ public:
   bool hasHandshakeConfirmAlert() const;
   const char* getNextHandshakeConfirmAlertText(int &outPoleIndex);
   void markHandshakeConfirmNotified(int poleIndex);
+  bool hasHandshakeTimeoutAlert() const;
+  const char* getNextHandshakeTimeoutAlertText(int &outPoleIndex);
+  void markHandshakeTimeoutNotified(int poleIndex);
 
   // Per-Feeder Lifecycle & Activation Management (Active / Deactivated / Removed)
   bool setFeederStatus(uint16_t poleId, uint8_t feederId, FeederLifecycleStatus status, bool pendingAck = true);
@@ -299,6 +324,14 @@ public:
                            uint8_t rank, uint8_t feederMask, uint8_t auxMask, uint8_t mcbMask,
                            float busVolt, float current, int16_t rssi, int8_t snr,
                            uint8_t auxValid = 0, uint8_t mcbValid = 0);
+  void updateFeederHardwareStatus(uint16_t poleId, uint8_t relayMask, uint8_t auxMask,
+                                  uint8_t mcbMask, uint8_t auxValid, uint8_t mcbValid);
+  void updateExtendedMetrology(uint16_t poleId, float vR, float vY, float vB, float freqHz,
+                               const float feederCurr[MSCB_FEEDERS_PER_POLE],
+                               uint8_t vValidMask, uint8_t fValidMask);
+  bool getExtendedMetrology(uint16_t poleId, GwExtendedMetrology &out) const;
+  void recordElectricalFault(uint16_t poleId, uint8_t alertCode, uint8_t feederMask,
+                             float busVolt, float peakCurr, uint32_t tsSec);
 
   // Handshake & Revocation Delivery Confirmations
   void confirmPoleHandshake(uint16_t poleId);
@@ -370,6 +403,14 @@ private:
   bool loadFeederStates();
   void storePendingRevokeRoute(const RegisteredPole &snapshot);
   void clearPendingRevokeRoute(const uint8_t mac[6], uint16_t poleId);
+  void sanitizeRegistryDuplicates();
+  void refreshDescendantTopology(uint16_t rootPoleId);
+
+  uint16_t authorizedParentTarget[GW_MAX_MANAGED_POLES];
+  uint16_t authorizedRejectedOldParent[GW_MAX_MANAGED_POLES];
+  GwExtendedMetrology extendedMetrology[GW_MAX_MANAGED_POLES];
+  void resetExtendedMetrologyEntry(int idx);
+  void sanitizeLoadedPoleTelemetry();
 
 #if defined(ARDUINO)
   Preferences         prefsA;

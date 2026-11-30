@@ -93,6 +93,9 @@ void PoleMeshRouter::resetToUnassignedIdentity(const uint8_t mac[6], bool preser
   }
   childCount = 0;
   memset(trackedChildren, 0, sizeof(trackedChildren));
+  knownDescendantCount = 0;
+  knownDescendantIdx = 0;
+  memset(knownDescendants, 0, sizeof(knownDescendants));
   initialBeaconSent = false;
   lastPrimaryBeaconTs = 0;
   routeChangeHeartbeatPending = false;
@@ -187,6 +190,34 @@ bool PoleMeshRouter::begin() {
       trackedChildren[idx].missedPings = 0;
       trackedChildren[idx].reportedFault = false;
     }
+
+    uint16_t restDescNodes[16];
+    uint16_t restDescVias[16];
+    uint8_t restDescCnt = poleStorage.loadKnownDescendants(myNodeId, restDescNodes, restDescVias, 16);
+    uint32_t restNowMs = millis();
+    for (uint8_t i = 0; i < restDescCnt && knownDescendantCount < MESH_MAX_KNOWN_DESCENDANTS; i++) {
+      uint16_t nid = restDescNodes[i];
+      uint16_t vid = restDescVias[i];
+      if (!mscbIsValidAssignedPoleId(nid) || !mscbIsValidAssignedPoleId(vid) ||
+          nid == myNodeId || nid == primaryParent || nid == vid ||
+          vid == myNodeId || vid == primaryParent ||
+          findTrackedChild(nid) != nullptr) {
+        continue;
+      }
+      bool dup = false;
+      for (uint8_t k = 0; k < knownDescendantCount; k++) {
+        if (knownDescendants[k].nodeId == nid) {
+          dup = true;
+          break;
+        }
+      }
+      if (!dup) {
+        uint8_t dIdx = knownDescendantCount++;
+        knownDescendants[dIdx].nodeId = nid;
+        knownDescendants[dIdx].viaChildId = vid;
+        knownDescendants[dIdx].lastSeenMs = restNowMs;
+      }
+    }
   }
   return true;
 }
@@ -236,16 +267,84 @@ void PoleMeshRouter::removeNeighbor(uint16_t nodeAddr) {
   }
 }
 
+void PoleMeshRouter::persistTrackedRouteTables() {
+  if (this != &poleMesh || !mscbIsValidAssignedPoleId(myNodeId)) {
+    return;
+  }
+  uint16_t ids[MESH_MAX_TRACKED_CHILDREN];
+  for (uint8_t k = 0; k < childCount; k++) {
+    ids[k] = trackedChildren[k].childPoleId;
+  }
+  poleStorage.saveTrackedChildIds(myNodeId, ids, childCount);
+
+  uint16_t descNodes[16];
+  uint16_t descVias[16];
+  uint8_t descCnt = (knownDescendantCount <= 16) ? knownDescendantCount : 16;
+  for (uint8_t d = 0; d < descCnt; d++) {
+    descNodes[d] = knownDescendants[d].nodeId;
+    descVias[d] = knownDescendants[d].viaChildId;
+  }
+  poleStorage.saveKnownDescendants(myNodeId, descNodes, descVias, descCnt);
+}
+
+void PoleMeshRouter::removeTrackedChild(uint16_t childId) {
+  if (childId == 0) return;
+  bool removed = false;
+  for (uint8_t i = 0; i < childCount; i++) {
+    if (trackedChildren[i].childPoleId == childId) {
+      for (uint8_t j = i; j + 1 < childCount; j++) {
+        trackedChildren[j] = trackedChildren[j + 1];
+      }
+      childCount--;
+      memset(&trackedChildren[childCount], 0, sizeof(TrackedChildNode));
+      removed = true;
+      break;
+    }
+  }
+  if (removed) {
+    persistTrackedRouteTables();
+  }
+}
+
+void PoleMeshRouter::removeKnownDescendant(uint16_t nodeId) {
+  if (nodeId == 0) return;
+  bool removed = false;
+  for (uint8_t i = 0; i < knownDescendantCount; i++) {
+    if (knownDescendants[i].nodeId == nodeId) {
+      for (uint8_t j = i; j + 1 < knownDescendantCount; j++) {
+        knownDescendants[j] = knownDescendants[j + 1];
+      }
+      knownDescendantCount--;
+      memset(&knownDescendants[knownDescendantCount], 0, sizeof(KnownDescendantEntry));
+      if (knownDescendantCount == 0) {
+        knownDescendantIdx = 0;
+      } else {
+        knownDescendantIdx %= knownDescendantCount;
+      }
+      removed = true;
+      break;
+    }
+  }
+  if (removed) {
+    persistTrackedRouteTables();
+  }
+}
+
 void PoleMeshRouter::recordKnownDescendant(uint16_t nodeId, uint16_t viaChildId) {
   if (nodeId == 0 || nodeId == myNodeId || nodeId == MSCB_GATEWAY_NODE_ID ||
-      nodeId == MSCB_BROADCAST_NODE_ID || viaChildId == 0 || viaChildId == myNodeId) {
+      nodeId == MSCB_BROADCAST_NODE_ID || viaChildId == 0 || viaChildId == myNodeId ||
+      nodeId == viaChildId) {
     return;
   }
   uint32_t now = millis();
   for (uint8_t i = 0; i < knownDescendantCount; i++) {
     if (knownDescendants[i].nodeId == nodeId) {
+      bool changed = (knownDescendants[i].viaChildId != viaChildId);
       knownDescendants[i].viaChildId = viaChildId;
       knownDescendants[i].lastSeenMs = now;
+      if (changed) {
+        persistTrackedRouteTables();
+      }
       return;
     }
   }
@@ -261,6 +360,7 @@ void PoleMeshRouter::recordKnownDescendant(uint16_t nodeId, uint16_t viaChildId)
     knownDescendants[slot].viaChildId = viaChildId;
     knownDescendants[slot].lastSeenMs = now;
   }
+  persistTrackedRouteTables();
 }
 
 bool PoleMeshRouter::isKnownDescendant(uint16_t nodeId) const {
@@ -372,17 +472,12 @@ void PoleMeshRouter::updateNeighborsFromBeacon(uint16_t sender, uint8_t rank,
     return;
   }
 
-  // Require a candidate parent to have a strictly lower rank than current node (R3.2.2 P0)
-  if ((state == ROUTING_CONNECTED || state == ROUTING_FAILOVER) &&
+  // Require a non-parent candidate neighbor to have strictly lower rank while CONNECTED.
+  // If our existing primaryParent legitimately stepped deeper (within MESH_MAX_HOPS and loop-free),
+  // adjust our own rank instead of dropping the parent link.
+  if (state == ROUTING_CONNECTED &&
       myRank >= 1 && myRank <= MESH_MAX_HOPS &&
-      rank >= myRank) {
-    invalidateSenderIfCached(sender);
-    return;
-  }
-
-  // Require candidate parent to have strictly lower rank than current node when connected
-  if ((state == ROUTING_CONNECTED || state == ROUTING_FAILOVER) &&
-      myRank >= 1 && myRank <= MESH_MAX_HOPS && rank >= myRank) {
+      rank >= myRank && sender != primaryParent) {
     invalidateSenderIfCached(sender);
     return;
   }
@@ -424,18 +519,52 @@ void PoleMeshRouter::updateNeighborsFromBeacon(uint16_t sender, uint8_t rank,
   neighbors[idx].packetsReceived++;
   neighbors[idx].linkScore = calculateLinkScore(rssi, snr, rank);
 
-  // If we are searching, orphan, or connected without a backup parent, update routes
+  if (state == ROUTING_CONNECTED && sender == primaryParent) {
+    lastParentPacketMs = millis();
+    uint8_t newMyRank = (uint8_t)(rank + 1U);
+    if (newMyRank != myRank && newMyRank >= 1 && newMyRank <= MESH_MAX_HOPS) {
+      myRank = newMyRank;
+      if (backupParent != 0) {
+        int curBkpIdx = findNeighborIndex(backupParent);
+        if (curBkpIdx < 0 || neighbors[curBkpIdx].rank >= myRank) {
+          backupParent = 0;
+        }
+      }
+      poleStorage.saveRouting(primaryParent, backupParent, myRank);
+      if (mscbIsValidAssignedPoleId(myNodeId)) {
+        routeChangeHeartbeatPending = true;
+      }
+    }
+  }
+
+  // If we are searching or orphan, select parents immediately.
+  // In CONNECTED or FAILOVER, keep backup populated/upgraded safely without flipping
+  // state or triggering spurious failovers on valid alternates.
   if (state == ROUTING_SEARCHING || state == ROUTING_ORPHAN) {
     selectBestParents();
-  } else if (state == ROUTING_CONNECTED && backupParent == 0 && sender != primaryParent) {
-    // Populate backup parent dynamically without disturbing a healthy primary link
-    int bIdx = findNeighborIndex(sender);
-    if (bIdx >= 0 && neighbors[bIdx].rank < myRank && !wouldCreateCycle(sender)) {
+  } else if ((state == ROUTING_CONNECTED || state == ROUTING_FAILOVER) && sender != primaryParent) {
+    int curBkpIdx = (backupParent != 0) ? findNeighborIndex(backupParent) : -1;
+    bool curBkpMissing = (backupParent == 0 || curBkpIdx < 0 ||
+                          (uint32_t)(millis() - neighbors[curBkpIdx].lastSeenMs) > MESH_PARENT_TIMEOUT_MS);
+    bool eligibleRank = (state == ROUTING_FAILOVER)
+                            ? (neighbors[idx].rank < MESH_MAX_HOPS)
+                            : (neighbors[idx].rank < myRank);
+    if (eligibleRank && !wouldCreateCycle(sender) &&
+        (curBkpMissing ||
+         (sender != backupParent && neighbors[idx].linkScore >= neighbors[curBkpIdx].linkScore + 10))) {
       backupParent = sender;
       poleStorage.saveRouting(primaryParent, backupParent, myRank);
     }
-  } else if (state == ROUTING_FAILOVER) {
-    selectBestParents();
+    if (state == ROUTING_FAILOVER) {
+      int curPriIdx = findNeighborIndex(primaryParent);
+      bool curPriExpired = (curPriIdx < 0) ||
+                           ((uint32_t)(millis() - neighbors[curPriIdx].lastSeenMs) > MESH_PARENT_TIMEOUT_MS);
+      if (curPriExpired ||
+          (neighbors[idx].rank < myRank && !wouldCreateCycle(sender) &&
+           neighbors[idx].linkScore >= neighbors[curPriIdx].linkScore + 10)) {
+        selectBestParents();
+      }
+    }
   }
 }
 
@@ -469,8 +598,8 @@ bool PoleMeshRouter::selectBestParents() {
     if (neighbors[i].nodeAddress != MSCB_GATEWAY_NODE_ID && neighbors[i].rank == 0)
       continue;
 
-    // When connected or in failover, candidate parent must have strictly lower rank than current node
-    if ((state == ROUTING_CONNECTED || state == ROUTING_FAILOVER) &&
+    // When connected (not in failover), candidate parent must have strictly lower rank than current node
+    if (state == ROUTING_CONNECTED &&
         myRank >= 1 && myRank <= MESH_MAX_HOPS &&
         neighbors[i].rank >= myRank)
       continue;
@@ -496,14 +625,13 @@ bool PoleMeshRouter::selectBestParents() {
     myRank = (uint8_t)(neighbors[bestIdx].rank + 1U);
     state = ROUTING_CONNECTED;
 
-    // Revalidate backup parent independently: distinct, non-cyclic, fresh, valid rank < myRank
+    // Revalidate backup parent independently: distinct, non-cyclic, fresh, within max hops
     if (secondBestIdx >= 0 &&
         neighbors[secondBestIdx].nodeAddress != primaryParent &&
         neighbors[secondBestIdx].nodeAddress != 0 &&
         neighbors[secondBestIdx].nodeAddress != myNodeId &&
         !wouldCreateCycle(neighbors[secondBestIdx].nodeAddress) &&
         neighbors[secondBestIdx].rank < MESH_MAX_HOPS &&
-        neighbors[secondBestIdx].rank < myRank &&
         (uint32_t)(now - neighbors[secondBestIdx].lastSeenMs) <= MESH_PARENT_TIMEOUT_MS) {
       backupParent = neighbors[secondBestIdx].nodeAddress;
     } else {
@@ -569,8 +697,10 @@ void PoleMeshRouter::triggerFailover() {
   declareOrphan();
   lastPrimaryBeaconTs = 0;
 
-  // If the primary parent genuinely timed out and a fresh valid alternate neighbor exists, switch immediately
-  if (primaryTimedOut && selectBestParents()) {
+  // If the primary parent timed out or was evicted as invalid, switch immediately to valid alternate
+  bool primaryGoneOrTimedOut = primaryTimedOut ||
+                             (failedPrimary != 0 && findNeighborIndex(failedPrimary) < 0);
+  if (primaryGoneOrTimedOut && selectBestParents()) {
     state = ROUTING_FAILOVER;
     if (mscbIsValidAssignedPoleId(myNodeId)) {
       routeChangeHeartbeatPending = true;
@@ -915,7 +1045,10 @@ bool PoleMeshRouter::handleReceivedWireFrame(const MeshWireFrame &frame,
                                 frame.header.type, prevHop, authOk, false);
         }
       } else {
-        // Multi-hop relayed grandchild packet: never register grandchild as a direct child!
+        // Multi-hop relayed grandchild packet: remove stale direct entry if roamed deeper
+        if (frame.header.srcAddress < MSCB_EPHEMERAL_JOIN_MIN) {
+          removeTrackedChild(frame.header.srcAddress);
+        }
         recordKnownDescendant(frame.header.srcAddress, prevHop);
         if (prevHop < MSCB_EPHEMERAL_JOIN_MIN) {
           touchDirectChildFromRelay(prevHop, rssi, snr);
@@ -1106,6 +1239,9 @@ void PoleMeshRouter::onChildPacketReceived(uint16_t srcAddress, uint32_t seq,
     return;
   }
 
+  // Node is now communicating directly; clear any stale multi-hop descendant indirection
+  removeKnownDescendant(directChildId);
+
   uint32_t now = millis();
   int foundIdx = -1;
 
@@ -1187,12 +1323,8 @@ void PoleMeshRouter::onChildPacketReceived(uint16_t srcAddress, uint32_t seq,
         childAddedOrUpdated = true;
       }
     }
-    if (childAddedOrUpdated && this == &poleMesh && mscbIsValidAssignedPoleId(myNodeId)) {
-      uint16_t ids[MESH_MAX_TRACKED_CHILDREN];
-      for (uint8_t k = 0; k < childCount; k++) {
-        ids[k] = trackedChildren[k].childPoleId;
-      }
-      poleStorage.saveTrackedChildIds(myNodeId, ids, childCount);
+    if (childAddedOrUpdated) {
+      persistTrackedRouteTables();
     }
   }
 }
@@ -1323,7 +1455,7 @@ void PoleMeshRouter::service() {
        poleRegClient.getState() == REG_CLIENT_APPROVAL_RECEIVED ||
        poleRegClient.getState() == REG_CLIENT_WAITING_FOR_HANDSHAKE);
   bool eligibleToBeacon = isGatewayReachable() && !handshakeBlocksSubGw &&
-                          (state == ROUTING_CONNECTED);
+                          (state == ROUTING_CONNECTED || state == ROUTING_FAILOVER);
   bool beaconDue = (!initialBeaconSent && (uint32_t)(now - lastBeaconMs) >= 1500UL) ||
                    ((uint32_t)(now - lastBeaconMs) >= MSCB_BEACON_INTERVAL_MS);
   if (eligibleToBeacon && beaconDue) {

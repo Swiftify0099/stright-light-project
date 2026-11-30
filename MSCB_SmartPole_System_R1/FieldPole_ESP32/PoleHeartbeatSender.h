@@ -39,6 +39,7 @@ public:
   void service(); // Periodic heartbeat transmission
 
   void sendHeartbeat();
+  bool sendTelemetrySummary();
   void handleHeartbeatAck(const PktHeartbeatAckPayload &ack);
 
   uint32_t getHeartbeatsSent() const { return heartbeatsSent; }

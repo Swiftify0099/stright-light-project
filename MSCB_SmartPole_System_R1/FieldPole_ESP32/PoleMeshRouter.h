@@ -226,6 +226,9 @@ private:
   int16_t calculateLinkScore(int16_t rssi, int8_t snr, uint8_t rank) const;
   bool wouldCreateCycle(uint16_t candidateNode) const;
   void recordKnownDescendant(uint16_t nodeId, uint16_t viaChildId);
+  void removeKnownDescendant(uint16_t nodeId);
+  void removeTrackedChild(uint16_t childId);
+  void persistTrackedRouteTables();
   uint16_t lookupDescendantNextHop(uint16_t dstNodeId) const;
   void touchDirectChildFromRelay(uint16_t directChildId, int16_t rssi, int8_t snr);
 

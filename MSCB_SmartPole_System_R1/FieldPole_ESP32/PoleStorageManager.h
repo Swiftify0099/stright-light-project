@@ -27,10 +27,13 @@
 #include "PoleConfig.h"
 #if __has_include("../MSCBShared/StorageTypes.h")
   #include "../MSCBShared/StorageTypes.h"
+  #include "../MSCBShared/ReplayProtection.h"
 #elif __has_include(<StorageTypes.h>)
   #include <StorageTypes.h>
+  #include <ReplayProtection.h>
 #else
   #include "StorageTypes.h"
+  #include "ReplayProtection.h"
 #endif
 
 class PoleStorageManager {
@@ -51,7 +54,8 @@ public:
   uint32_t nextBootHeartbeatSeqBase();
   const char* getStringId() const { return stringId; }
   void saveRegistration(uint16_t poleId, const char* name, uint16_t primaryParent,
-                        uint32_t sessTok = 0, bool handshakePending = false);
+                        uint32_t sessTok = 0, bool handshakePending = false,
+                        uint8_t rank = 0);
   bool confirmHandshakeRegistered();
   void clearRegistration(bool preserveRecoveryRoute = false);
   void clearRevokedLock();
@@ -62,6 +66,10 @@ public:
   void setLastReqNonce(uint32_t nonce);
   bool saveTrackedChildIds(uint16_t ownerPoleId, const uint16_t* ids, uint8_t count);
   uint8_t loadTrackedChildIds(uint16_t expectedOwnerPoleId, uint16_t* outIds, uint8_t maxCount) const;
+  bool saveKnownDescendants(uint16_t ownerPoleId, const uint16_t* nodeIds,
+                            const uint16_t* viaChildIds, uint8_t count);
+  uint8_t loadKnownDescendants(uint16_t expectedOwnerPoleId, uint16_t* outNodeIds,
+                               uint16_t* outViaChildIds, uint8_t maxCount) const;
   bool isRestoreChallengeConsumed(uint32_t sessTok, uint32_t nonce) const;
   bool markRestoreChallengeConsumed(uint32_t sessTok, uint32_t nonce);
   const char* getRevocationReason() const { return revocationReason; }
@@ -89,7 +97,23 @@ public:
   void incrementFeederSwitchCount(uint8_t feederIdx);
   void logFault(uint8_t faultCode, uint8_t feederId, float val, const char* desc);
 
+  // Per-feeder administrative deactivation lock mask (bits 0..5 = F1..F6)
+  uint8_t getDeactivatedFeederMask() const { return deactivatedFeederMask; }
+  bool isFeederDeactivated(uint8_t feederId1Based) const;
+  void setFeederDeactivated(uint8_t feederId1Based, bool deactivated);
+
+  // Persistent Dual-Bank Receiver Anti-Replay Accessors
+  bool isRxReplayStorageHealthy() const { return replayProtector.isReceiverStorageReady() && !replayProtector.isReceiverStorageCorrupt(); }
+  bool reprovisionRxReplayStorage();
+  void syncRxReplayBanks(const PersistentRxReplayRecord *bank0, const PersistentRxReplayRecord *bank1);
+  PersistentRxReplayRecord* getRxReplayBank0() { return &rxReplayBank0; }
+  PersistentRxReplayRecord* getRxReplayBank1() { return &rxReplayBank1; }
+
 private:
+  static void onRxReplaySyncCallback(const PersistentRxReplayRecord *bank0,
+                                     const PersistentRxReplayRecord *bank1,
+                                     void *ctx);
+
   bool               registered;
   bool               isRevoked;
   NodeRegClientState regState;
@@ -106,6 +130,14 @@ private:
   uint16_t           persistedChildOwnerId;
   uint8_t            persistedChildCount;
   uint16_t           persistedChildIds[12];
+  static const uint8_t POLE_PERSISTED_DESC_CAP = 16;
+  struct PersistedDescendantEntry {
+    uint16_t nodeId;
+    uint16_t viaChildId;
+  };
+  uint16_t           persistedDescOwnerId;
+  uint8_t            persistedDescCount;
+  PersistedDescendantEntry persistedDescendants[POLE_PERSISTED_DESC_CAP];
 
   static const uint8_t POLE_CONSUMED_RESTORE_CAP = 8;
   struct ConsumedRestoreEntry {
@@ -116,6 +148,9 @@ private:
   uint8_t              consumedRestoreIdx;
 
   uint32_t switchCounts[6];
+  uint8_t  deactivatedFeederMask;
+  PersistentRxReplayRecord rxReplayBank0;
+  PersistentRxReplayRecord rxReplayBank1;
 
 #if defined(ARDUINO)
   Preferences prefs;

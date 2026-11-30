@@ -46,14 +46,18 @@
   #include "CommandSecurity.h"
 #endif
 
-#define POLE_FEEDER_STAGGER_INTERVAL_MS 500UL
+#define POLE_FEEDER_STAGGER_INTERVAL_MS    500UL
+#define POLE_CONTACTOR_SETTLE_MS           100UL
+#define POLE_ELECTRICAL_ALERT_COOLDOWN_MS  60000UL
 
 class PoleFeederManager {
 public:
   PoleFeederManager();
 
   bool begin();
-  void service(); // Staggered switching ticker
+  void service(); // Staggered switching ticker & closed-loop electrical supervision
+  void checkElectricalFaults();
+  void resetSupervisionState();
 
   // Command Processing
   bool processCommandPayload(const PktFeederCmdPayload &cmd);
@@ -77,6 +81,18 @@ public:
   uint8_t readMcbTripMask();
   ContactorState getContactorState(uint8_t feederId1Based);
   McbState getMcbState(uint8_t feederId1Based);
+  uint8_t getWeldedContactorMask() const { return lastWeldedAlertMask; }
+  uint8_t getCoilFailureMask() const { return lastCoilFailAlertMask; }
+  uint8_t getBusVoltageFaultPhaseMask() const { return lastVoltFaultPhaseMask; }
+  uint8_t getOvercurrentFeederMask() const { return lastOcAlertMask; }
+
+#if !defined(ARDUINO)
+  void setSimulatedAuxHardware(bool detected, uint8_t auxMask, uint8_t mcbMask) {
+    auxHardwareDetected = detected;
+    simAuxMask = auxMask & 0x3F;
+    simMcbMask = mcbMask & 0x3F;
+  }
+#endif
 
   // Actuation API
   FeederCommandAckState executeFeederSwitch(uint8_t feederId1Based, uint8_t action);
@@ -87,10 +103,18 @@ public:
 private:
   bool detectMcp23s17();
   void sendAckUplink(uint8_t feederId, uint32_t seqNumber, FeederCommandAckState ackState);
+  void emitElectricalAlert(uint8_t pktType, uint8_t alertCode, uint8_t feederMask,
+                           float busVoltageV, float peakCurrentA);
   void checkMcbFaults();
+  void checkContactorSupervision();
+  void checkMetrologyFaults();
 
   bool    benchTestMode;
   bool    auxHardwareDetected;
+#if !defined(ARDUINO)
+  uint8_t simAuxMask;
+  uint8_t simMcbMask;
+#endif
 
   // Stagger queue
   uint8_t pendingStaggerMask;
@@ -99,6 +123,17 @@ private:
   uint32_t activeCommandSeq;
   uint8_t  lastMcbAlertMask;
   uint32_t lastMcbAlertMs;
+  uint8_t  lastWeldedAlertMask;
+  uint32_t lastWeldedAlertMs;
+  uint8_t  lastCoilFailAlertMask;
+  uint32_t lastCoilFailAlertMs;
+  bool     voltFaultLatched;
+  uint8_t  lastVoltFaultCode;
+  uint8_t  lastVoltFaultPhaseMask;
+  uint32_t lastVoltFaultMs;
+  bool     currFaultLatched;
+  uint8_t  lastOcAlertMask;
+  uint32_t lastCurrFaultMs;
 };
 
 extern PoleFeederManager poleFeederMgr;

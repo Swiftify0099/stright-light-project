@@ -56,6 +56,7 @@ PoleRadioDriver::PoleRadioDriver() :
 #else
   radioDetected(true), rxReady(true), txReady(true), lastVersionReg(0x12),
   forceTxFail(false), mockVersionReg(0x12),
+  capTxHead(0), capTxTail(0), capTxCount(0),
 #endif
   packetsTx(0), packetsRx(0), crcErrors(0), txFailures(0),
   dio0FallbackHits(0), lastReinitAttemptMs(0), lastIrqPollMs(0),
@@ -368,6 +369,13 @@ bool PoleRadioDriver::sendPacket(const MeshWireFrame &frame) {
   }
   txReady = true;
   packetsTx++;
+  capTxQueue[capTxTail] = frame;
+  capTxTail = (uint8_t)((capTxTail + 1) % CAP_TX_QUEUE_SIZE);
+  if (capTxCount < CAP_TX_QUEUE_SIZE) {
+    capTxCount++;
+  } else {
+    capTxHead = capTxTail;
+  }
   return true;
 #endif
 }

@@ -199,6 +199,8 @@ public:
   void showFeederDashboard(int64_t chatId, uint16_t poleId = 0);
   void showRegistrationsMenu(int64_t chatId, uint8_t page = 0);
   void showWizardPrompt(int64_t chatId, const uint8_t mac[6]);
+  void showParentReassignPoleSelect(int64_t chatId, uint8_t page = 0);
+  void showParentReassignMenu(int64_t chatId, uint16_t poleId, uint8_t page = 0);
   void showDeleteMenu(int64_t chatId, uint8_t page = 0);
   void showDeleteConfirm(int64_t chatId, uint16_t poleId);
   void showConfirmAllPoles(int64_t chatId, uint8_t action);
@@ -238,6 +240,8 @@ private:
   void cmdFeeder(int64_t chatId, uint16_t poleId, uint8_t feederId, uint8_t action);
   void cmdGroup(int64_t chatId, uint16_t poleId, uint8_t groupMask, uint8_t action);
   void cmdAll(int64_t chatId, uint16_t poleId, uint8_t action);
+  void cmdReassignParent(int64_t chatId, uint16_t poleId, uint16_t newParentId);
+  void sendDeleteDisabledNotice(int64_t chatId, uint16_t poleId = 0);
   void cmdDeletePrompt(int64_t chatId, uint16_t poleId);
   void cmdDeleteConfirm(int64_t chatId, uint16_t poleId);
   void showDeleteModeChoice(int64_t chatId, uint16_t poleId);
@@ -253,7 +257,7 @@ private:
   void cmdAlarms(int64_t chatId);
 
   uint32_t lastPollMs;
-  int32_t  lastUpdateId;
+  int64_t  lastUpdateId;
   char     botToken[64];
   int64_t  primaryAdminChatId;
   bool     telegramOnline;
@@ -309,7 +313,7 @@ private:
     int64_t  adminChatId;
     uint8_t  mac[6];
     uint32_t startMs;
-    uint8_t  currentStep; // 1 = Name, 2 = Location, 3 = Area/Landmark, 4 = Review
+    uint8_t  currentStep; // 1 = Name, 2 = Location, 3 = Parent & Options, 4 = Review
   };
 
   ActiveRegistrationWizard activeWizard;
@@ -317,6 +321,9 @@ private:
 public:
   const ActiveRegistrationWizard& getActiveWizard() const { return activeWizard; }
   void resetActiveWizard() { memset(&activeWizard, 0, sizeof(activeWizard)); }
+  int64_t getLastUpdateId() const { return lastUpdateId; }
+  void savePersistentUpdateId();
+  bool recordUpdateProcessed(int64_t updId);
 
   const char* getLastSentKeyboardJson() const { return lastSentKeyboardJson; }
   const char* getLastSentMessageText() const { return lastSentMessageText; }
@@ -332,8 +339,14 @@ private:
 private:
   void applyBroadcastOutcomeToSlot(uint8_t slot, uint32_t nowMs, const TgBroadcastSummary &summary);
   void showApprovedPoleCard(int64_t chatId, uint16_t poleId, const char* displayName,
-                            const char* location, uint16_t parentId, bool txOk);
+                            const char* location, uint16_t parentId, bool txOk,
+                            const uint8_t mac[6] = nullptr);
   void buildDownPoleControlKeyboard(uint16_t poleId, char* outKb, size_t maxLen) const;
+  void buildPendingRegAlertKeyboard(const uint8_t mac[6], char* outKb, size_t maxLen, bool isRetry = false) const;
+  void escapeJsonText(const char* src, char* dst, size_t maxLen) const;
+  void formatParentLabel(uint16_t parentId, char* out, size_t maxLen) const;
+  bool respondIfAlreadyRegisteredOrRevoked(int64_t chatId, const uint8_t mac[6], bool allowRetryButton = true);
+  void executePendingApproval(int64_t chatId, const uint8_t mac[6]);
 
 #if defined(ARDUINO)
   WiFiClientSecure client;

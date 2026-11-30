@@ -157,6 +157,42 @@ inline const char* feederAckStateToString(FeederCommandAckState st) {
   }
 }
 
+inline bool mscbIsRejectedFeederAck(uint8_t s) {
+  switch (s) {
+    case FEEDER_ACK_REJECTED_STALE:
+    case FEEDER_ACK_REJECTED_LOCKED:
+    case FEEDER_ACK_REJECTED_FAULT:
+    case FEEDER_ACK_REJECTED_TIME_UNSYNCED:
+    case FEEDER_ACK_HARDWARE_FAULT:
+    case FEEDER_ACK_MCB_TRIPPED:
+    case FEEDER_ACK_COMMAND_TIMEOUT:
+      return true;
+    default:
+      return false;
+  }
+}
+
+inline bool mscbIsConfirmedOutputFeederAck(uint8_t s) {
+  return (s == FEEDER_ACK_COMPLETED ||
+          s == FEEDER_ACK_CONTACTOR_CLOSED ||
+          s == FEEDER_ACK_OUTPUT_CHANGED ||
+          s == FEEDER_ACK_RELAY_OUTPUT_ENERGIZED ||
+          s == FEEDER_ACK_AUXILIARY_FEEDBACK_VERIFIED ||
+          s == FEEDER_ACK_FEEDBACK_NOT_CONNECTED);
+}
+
+inline bool mscbIsConfirmedAuxFeederAck(uint8_t s) {
+  return (s == FEEDER_ACK_AUXILIARY_FEEDBACK_VERIFIED ||
+          s == FEEDER_ACK_CONTACTOR_CLOSED ||
+          s == FEEDER_ACK_COMPLETED);
+}
+
+inline bool mscbIsTerminalFeederAck(uint8_t s) {
+  return mscbIsRejectedFeederAck(s) ||
+         mscbIsConfirmedOutputFeederAck(s) ||
+         s == FEEDER_ACK_FEEDBACK_UNAVAILABLE;
+}
+
 // =====================================================================
 //  NODE OPERATIONAL HEALTH & CHANNEL AVAILABILITY
 // =====================================================================

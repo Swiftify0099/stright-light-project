@@ -27,11 +27,11 @@
 //  In production, credentials are loaded dynamically from encrypted NVS.
 // ─────────────────────────────────────────────────────────────
 #ifndef BOT_TOKEN
-  #define BOT_TOKEN        "" // Provisioned via Secure NVS / Commissioning
+  #define BOT_TOKEN        "9149585073:AAH86ZZCfoB069FBRH0WEwtCoCWB6sjG59o" // Provisioned via Secure NVS / Commissioning
 #endif
 
 #ifndef OWNER_CHAT
-  #define OWNER_CHAT       "" // Provisioned via Secure NVS / Commissioning
+  #define OWNER_CHAT       "5505296197" // Provisioned via Secure NVS / Commissioning
 #endif
 
 #define TELEGRAM_MAX_MESSAGE_SIZE 8192
@@ -41,11 +41,11 @@
 //  Loaded from encrypted NVS "wifi" namespace at startup.
 // ─────────────────────────────────────────────────────────────
 #ifndef WIFI_DEF_SSID
-  #define WIFI_DEF_SSID    "MSCB_GATEWAY_NET"
+  #define WIFI_DEF_SSID    "PS"
 #endif
 
 #ifndef WIFI_DEF_PASS
-  #define WIFI_DEF_PASS    ""
+  #define WIFI_DEF_PASS    "12345678"
 #endif
 
 // ─────────────────────────────────────────────────────────────

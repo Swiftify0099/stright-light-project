@@ -344,7 +344,10 @@ enum ElectricalAlertCode : uint8_t {
   ELEC_ALERT_MCB_TRIP         = 2,
   ELEC_ALERT_UNDERVOLTAGE     = 3,
   ELEC_ALERT_OVERVOLTAGE      = 4,
-  ELEC_ALERT_BUS_VOLTAGE_LOSS = 5
+  ELEC_ALERT_BUS_VOLTAGE_LOSS = 5,
+  ELEC_ALERT_PHASE_LOSS       = 6,
+  ELEC_ALERT_CONTACTOR_WELDED = 7,
+  ELEC_ALERT_COIL_FAILURE     = 8
 };
 
 struct PktElectricalAlertPayload {
@@ -353,6 +356,24 @@ struct PktElectricalAlertPayload {
   uint8_t  feederMask;        // Affected feeders bitmask (bits 0..5)
   float    busVoltageV;       // Real measured voltage or NAN
   float    peakCurrentA;      // Real measured current or NAN
+  uint32_t timestampSec;
+};
+
+struct PktPoleTelemetrySummaryPayload {
+  uint16_t poleId;
+  float    busVoltageR;       // Phase R RMS (VAC) or NAN
+  float    busVoltageY;       // Phase Y RMS (VAC) or NAN
+  float    busVoltageB;       // Phase B RMS (VAC) or NAN
+  float    frequencyHz;       // Measured frequency (Hz) or NAN
+  float    totalCurrentA;     // Aggregate valid CT current (A) or NAN
+  float    feederCurrentA[MSCB_FEEDERS_PER_POLE]; // Per-feeder measured current (A) or NAN
+  uint8_t  feederStateMask;   // Bitmask of commanded relay states (bits 0..5)
+  uint8_t  auxFeedbackMask;   // Bitmask of physical contactor aux states (bits 0..5)
+  uint8_t  mcbStatusMask;     // Bitmask of tripped MCBs (bits 0..5)
+  uint8_t  auxFeedbackValid;  // 1 = Valid hardware aux feedback, 0 = NOT_CONNECTED
+  uint8_t  mcbStatusValid;    // 1 = Valid hardware MCB feedback, 0 = NOT_CONNECTED
+  uint8_t  voltageValidMask;  // Bits 0..2 = Phase R, Y, B MEAS_VALID
+  uint8_t  feederCurrentValidMask; // Bits 0..5 = Feeder 1..6 valid CT reading
   uint32_t timestampSec;
 };
 

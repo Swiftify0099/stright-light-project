@@ -14,8 +14,6 @@
  * 9. Real Metrology: Elimination of synthetic fallbacks (frequency returns NAN, bus voltage returns NAN).
  */
 
-#define MSCB_COMMISSIONING_LVDC_PROFILE 1
-#define MSCB_BENCH_TEST_PROFILE_ENABLED 1
 #define ARDUINO_MOCK_IMPLEMENTATION
 #include "ArduinoMock.h"
 #include "../MSCBShared/Protocol.h"
@@ -196,9 +194,15 @@ int main() {
   CommandAuthResult expiredAuth = cmdSecurity.verifyCommand(env, targetPoleId, expiryEpoch + 5);
   TEST_ASSERT(expiredAuth == AUTH_ERR_COMMAND_EXPIRED, "A.5 Expired command returns AUTH_ERR_COMMAND_EXPIRED");
 
-  // Verify unsynchronized clock (< 1700000000)
-  CommandAuthResult unsyncedAuth = cmdSecurity.verifyCommand(env, targetPoleId, 500);
-  TEST_ASSERT(unsyncedAuth == AUTH_ERR_TIME_UNSYNCED, "A.6 Clock < 1700000000 returns AUTH_ERR_TIME_UNSYNCED");
+  // Verify unsynchronized clock (< 1700000000) allows fresh local authenticated command
+  // (expiryEpochSec == 0 when gateway has no NTP) and rejects subsequent replay
+  AuthenticatedCommandEnvelope unsyncedEnv;
+  cmdSecurity.createCommand(MSCB_GATEWAY_NODE_ID, targetPoleId, feederId,
+                            PKT_CMD_FEEDER_SWITCH, 1, 0, unsyncedEnv);
+  CommandAuthResult unsyncedAuth = cmdSecurity.verifyCommand(unsyncedEnv, targetPoleId, 500);
+  TEST_ASSERT(unsyncedAuth == AUTH_SUCCESS, "A.6 Unsynchronized local authenticated command succeeds without NTP when fresh");
+  CommandAuthResult unsyncedReplay = cmdSecurity.verifyCommand(unsyncedEnv, targetPoleId, 500);
+  TEST_ASSERT(unsyncedReplay == AUTH_ERR_REPLAY_DETECTED, "A.6b Replayed unsynchronized command rejected by anti-replay");
 
   // Verify destination mismatch (command sent to Pole 2, checked on Pole 3)
   CommandAuthResult destMismatch = cmdSecurity.verifyCommand(env, 0x0003, REAL_UTC_EPOCH);
@@ -268,8 +272,8 @@ int main() {
   poleActuators.init();
   bool diagOk = poleActuators.validateStartupState();
   TEST_ASSERT(diagOk && poleActuators.isDiagnosticPassed(), "C.10 Actuator diagnostic self-test passed");
-  TEST_ASSERT(poleActuators.areRelaysLockedDisabled() == (MSCB_RELAYS_LOCKED_DISABLED == 1),
-              "C.11 areRelaysLockedDisabled() enforces centralized compile-time safety lock");
+  TEST_ASSERT(poleActuators.areRelaysLockedDisabled(),
+              "C.11 areRelaysLockedDisabled() fails closed by default before authorization");
 
   // Emergency OFF always succeeds
   poleActuators.emergencyShutdownAll("TEST_EMERGENCY");
@@ -576,18 +580,25 @@ int main() {
   TEST_ASSERT(!testRegClient.isRegistered(), "K.2 Registration cleared on lockdown");
 
   // -------------------------------------------------------------------------
-  // SECTION L: R3.1 TIME-SYNC SAFETY (EMERGENCY OFF & SHUTDOWN WHEN UNSYNCED, ON BLOCKED)
+  // SECTION L: P3 CLOCK SYNC & REPLAY POLICY (LOCAL UNSYNCED + SYNCED EXPIRY)
   // -------------------------------------------------------------------------
-  std::cout << "\n--- SECTION L: R3.1 TIME-SYNC SAFETY (OFF PERMITTED, ON BLOCKED) ---" << std::endl;
+  std::cout << "\n--- SECTION L: P3 CLOCK SYNC & REPLAY POLICY ---" << std::endl;
 
-  AuthenticatedCommandEnvelope onCmd, offCmd, shutCmd;
-  cmdSecurity.createCommand(MSCB_GATEWAY_NODE_ID, 0x0004, 1, PKT_CMD_FEEDER_SWITCH, 1, 1000, onCmd);
-  cmdSecurity.createCommand(MSCB_GATEWAY_NODE_ID, 0x0004, 1, PKT_CMD_FEEDER_SWITCH, 0, 1000, offCmd);
-  cmdSecurity.createCommand(MSCB_GATEWAY_NODE_ID, 0x0004, 0, PKT_CMD_EMERGENCY_SHUTDOWN, 0, 1000, shutCmd);
+  AuthenticatedCommandEnvelope onCmd, offCmd, shutCmd, syncedExpiredOn, syncedFreshOn;
+  cmdSecurity.createCommand(MSCB_GATEWAY_NODE_ID, 0x0004, 1, PKT_CMD_FEEDER_SWITCH, MSCB_FEEDER_ACT_ON, 0, onCmd);
+  cmdSecurity.createCommand(MSCB_GATEWAY_NODE_ID, 0x0004, 1, PKT_CMD_FEEDER_SWITCH, MSCB_FEEDER_ACT_OFF, 0, offCmd);
+  cmdSecurity.createCommand(MSCB_GATEWAY_NODE_ID, 0x0004, 0, PKT_CMD_EMERGENCY_SHUTDOWN, 0, 0, shutCmd);
+  cmdSecurity.createCommand(MSCB_GATEWAY_NODE_ID, 0x0004, 1, PKT_CMD_FEEDER_SWITCH, MSCB_FEEDER_ACT_ON, REAL_UTC_EPOCH + 60, syncedExpiredOn);
+  cmdSecurity.createCommand(MSCB_GATEWAY_NODE_ID, 0x0004, 1, PKT_CMD_FEEDER_SWITCH, MSCB_FEEDER_ACT_ON, REAL_UTC_EPOCH + 60, syncedFreshOn);
 
-  uint32_t unsyncedClock = 120; // < 1700000000UL
+  uint32_t unsyncedClock = 120; // < 1700000000UL (no Internet/NTP)
   CommandAuthResult onRes = cmdSecurity.verifyCommand(onCmd, 0x0004, unsyncedClock);
-  TEST_ASSERT(onRes == AUTH_ERR_TIME_UNSYNCED, "L.1 Feeder ON command strictly BLOCKED when clock is unsynchronized");
+  TEST_ASSERT(onRes == AUTH_SUCCESS, "L.1 Local authenticated Feeder ON permitted when clock is unsynchronized and sequence is fresh");
+  CommandAuthResult onReplayRes = cmdSecurity.verifyCommand(onCmd, 0x0004, unsyncedClock);
+  TEST_ASSERT(onReplayRes == AUTH_ERR_REPLAY_DETECTED, "L.1b Replaying unsynchronized Feeder ON rejected by anti-replay");
+  TEST_ASSERT(cmdSecurity.verifyCommand(syncedExpiredOn, 0x0004, REAL_UTC_EPOCH + 120) == AUTH_ERR_COMMAND_EXPIRED &&
+              cmdSecurity.verifyCommand(syncedFreshOn, 0x0004, REAL_UTC_EPOCH) == AUTH_SUCCESS,
+              "L.1c Synchronized UTC clock enforces strict expiry while accepting fresh commands");
 
   CommandAuthResult offRes = cmdSecurity.verifyCommand(offCmd, 0x0004, unsyncedClock);
   TEST_ASSERT(offRes == AUTH_SUCCESS, "L.2 Authenticated Feeder OFF command PERMITTED when clock is unsynchronized");
@@ -1163,8 +1174,14 @@ int main() {
   // -------------------------------------------------------------------------
   std::cout << "\n--- SECTION W: R3.2.1 PHYSICAL AUTHORIZATION & RELAY SAFETY ---" << std::endl;
 
-  // W.1 Production Safety Lock
-  TEST_ASSERT(MSCB_RELAYS_LOCKED_DISABLED == 1, "W.1 MSCB_RELAYS_LOCKED_DISABLED production lock preserved (1)");
+  // W.1 Production Safety Lock / Separate LVDC Bench Profile Check
+#if (MSCB_RELAYS_LOCKED_DISABLED == 0) && defined(MSCB_COMMISSIONING_LVDC_PROFILE) && (MSCB_COMMISSIONING_LVDC_PROFILE == 1) && defined(MSCB_BENCH_TEST_PROFILE_ENABLED) && (MSCB_BENCH_TEST_PROFILE_ENABLED == 1)
+  TEST_ASSERT(strcmp(poleActuators.getSafetyProfileName(), "LVDC_COMMISSIONING_BENCH_ONLY") == 0,
+              "W.1 Separate LVDC commissioning bench profile active (LVDC_COMMISSIONING_BENCH_ONLY)");
+#else
+  TEST_ASSERT(MSCB_RELAYS_LOCKED_DISABLED == 1 && MSCB_COMMISSIONING_LVDC_PROFILE == 0,
+              "W.1 MSCB_RELAYS_LOCKED_DISABLED production lock preserved (1)");
+#endif
   TEST_ASSERT(poleActuators.areRelaysLockedDisabled(), "W.2 areRelaysLockedDisabled() returns true");
   poleActuators.setRelaysLockedDisabled(false);
   TEST_ASSERT(poleActuators.areRelaysLockedDisabled(), "W.3 Remote unlock rejected without local physical authorization");
@@ -1200,7 +1217,7 @@ int main() {
   poleActuators.setLocalPhysicalAuthorization(true);
   poleActuators.setBenchTestOverride(true);
   poleActuators.requestRelayOn(0, "BENCH_TEST");
-#if defined(MSCB_COMMISSIONING_LVDC_PROFILE) && (MSCB_COMMISSIONING_LVDC_PROFILE == 1)
+#if (MSCB_RELAYS_LOCKED_DISABLED == 0) && defined(MSCB_COMMISSIONING_LVDC_PROFILE) && (MSCB_COMMISSIONING_LVDC_PROFILE == 1)
   TEST_ASSERT(poleActuators.isRelayCommandedOn(0),
               "W.7 Test relay energized in authorized low-voltage bench mode");
   // Physical jumper removed while energized!
@@ -1428,7 +1445,7 @@ int main() {
   // AA.1 Verify queue insertion returns true when space available
   GwAlertEvent testEv;
   memset(&testEv, 0, sizeof(testEv));
-  testEv.poleId = 0x0001;
+  testEv.poleId = 0x0080;
   testEv.newState = POLE_STATE_OFFLINE;
   strncpy(testEv.reason, "TEST_ALERT", sizeof(testEv.reason) - 1);
   TEST_ASSERT(testGwHb.queueAlert(testEv), "AA.1 queueAlert returns true on available queue capacity");
@@ -1444,9 +1461,20 @@ int main() {
   testEv.poleId = 0x0099;
   TEST_ASSERT(!testGwHb.queueAlert(testEv), "AA.3 Insertion into full queue returns false (fail-safe rejection)");
 
-  // AA.4 Record child offline via parent when queue is full: preserved in pending state
-  testGwHb.recordChildOfflineFromParent(0x0099, 0x0002, 1000, "DOWNSTREAM_TIMEOUT");
-  TEST_ASSERT(testGwHb.hasPendingAlert(), "AA.4 Unqueued alert preserved in pending retry state");
+  // AA.4 Full-queue OFFLINE alert transition is preserved in pending retry state & drained cleanly
+  const RegisteredPole *aaPole = gwRegistry.getPoleByIndex(0);
+  TEST_ASSERT(aaPole != nullptr && aaPole->status == POLE_STATUS_ACTIVE,
+              "AA.4a Active pole present in registry for full-queue retry check");
+  if (aaPole) {
+    uint16_t parentForAa = (aaPole->primaryParent != 0) ? aaPole->primaryParent : MSCB_GATEWAY_NODE_ID;
+    testGwHb.onHeartbeatReceived(aaPole->poleId, 1000);
+    // Parent report puts child into SUSPECTED without forcing premature OFFLINE
+    testGwHb.recordChildOfflineFromParent(aaPole->poleId, parentForAa, 1040, "DOWNSTREAM_TIMEOUT");
+    TEST_ASSERT(testGwHb.getPoleState(aaPole->poleId) == POLE_STATE_SUSPECTED,
+                "AA.4 Parent child-offline report transitions pole to SUSPECTED (never immediate OFFLINE)");
+    testGwHb.checkHealth(1500); // Genuine timeout while alert queue is full -> saved in pending retry buffer
+  }
+  TEST_ASSERT(testGwHb.getPendingPolesCount() > 0, "AA.4b Unqueued OFFLINE alert preserved in pending retry state");
 
   // AA.5 Pop alert to free capacity -> pending alert is drained and queued
   GwAlertEvent poppedEv;
@@ -1613,6 +1641,288 @@ int main() {
               "AG.1 Every feeder relay pin is explicitly driven during init");
   TEST_ASSERT(allPinsSafe,
               "AG.2 Safe OFF level is latched before output enable on all 6 pins");
+
+  // -------------------------------------------------------------------------
+  // SECTION AH: P3 PERSISTENT RX REPLAY, FEEDER ACTIONS & NETWORK QUEUE ACKS
+  // -------------------------------------------------------------------------
+  std::cout << "\n--- SECTION AH: P3 PERSISTENT RX REPLAY, FEEDER ACTIONS & QUEUE ACKS ---" << std::endl;
+
+  // AH.1..AH.3: Dual-Bank Persistent RX Anti-Replay Survives Field Pole Reboot & Power Loss
+  static PersistentRxReplayRecord p3RxBank0;
+  static PersistentRxReplayRecord p3RxBank1;
+  memset(&p3RxBank0, 0xFF, sizeof(p3RxBank0));
+  memset(&p3RxBank1, 0xFF, sizeof(p3RxBank1));
+  TEST_ASSERT(replayProtector.initReceiverStorage(&p3RxBank0, &p3RxBank1) &&
+              replayProtector.isReceiverStorageReady() &&
+              !replayProtector.isReceiverStorageCorrupt(),
+              "AH.1a Clean dual-bank RX replay storage initializes on first boot");
+
+  AuthenticatedCommandEnvelope p3UnsyncCmd1, p3UnsyncCmd2;
+  cmdSecurity.createCommand(MSCB_GATEWAY_NODE_ID, 0x0002, 1, PKT_CMD_FEEDER_SWITCH, MSCB_FEEDER_ACT_ON, 0, p3UnsyncCmd1);
+  cmdSecurity.createCommand(MSCB_GATEWAY_NODE_ID, 0x0002, 1, PKT_CMD_FEEDER_SWITCH, MSCB_FEEDER_ACT_OFF, 0, p3UnsyncCmd2);
+  TEST_ASSERT(cmdSecurity.verifyCommand(p3UnsyncCmd1, 0x0002, 200) == AUTH_SUCCESS,
+              "AH.1b Fresh unsynchronized command accepted and committed to RX dual banks");
+
+  // Simulate Field Pole sudden reboot: wipe volatile RAM state, reload from dual NVS banks
+  replayProtector.simulateRxPowerLoss();
+  bool postRebootRxOk = replayProtector.initReceiverStorage(&p3RxBank0, &p3RxBank1);
+  TEST_ASSERT(postRebootRxOk &&
+              cmdSecurity.verifyCommand(p3UnsyncCmd1, 0x0002, 210) == AUTH_ERR_REPLAY_DETECTED &&
+              cmdSecurity.verifyCommand(p3UnsyncCmd2, 0x0002, 210) == AUTH_SUCCESS,
+              "AH.1c Rebooted Field Pole still rejects pre-reboot unsynchronized command while accepting next fresh seq");
+
+  // Simulate Phase-1 torn write recovery (Bank 0 PREPARED with newer gen, Bank 1 older COMMITTED)
+  AuthenticatedCommandEnvelope p3UnsyncCmd3;
+  cmdSecurity.createCommand(MSCB_GATEWAY_NODE_ID, 0x0002, 1, PKT_CMD_FEEDER_SWITCH, MSCB_FEEDER_ACT_ON, 0, p3UnsyncCmd3);
+  TEST_ASSERT(cmdSecurity.verifyCommand(p3UnsyncCmd3, 0x0002, 215) == AUTH_SUCCESS,
+              "AH.2a Commit seq3 prior to torn-write simulation");
+  // Capture newer Bank 0 state as PREPARED while reverting Bank 1 to COMMITTED gen-2 snapshot
+  p3RxBank0.commitState = NONCE_STATE_PREPARED;
+  uint32_t rxPayloadLen = sizeof(PersistentRxReplayRecord) - sizeof(uint32_t);
+  // Recalculate Bank 0 CRC for valid Phase-1 PREPARED record with newer generation than Bank 1
+  p3RxBank0.crc32 = 0;
+  {
+    uint32_t crc = 0xFFFFFFFFU;
+    const uint8_t *raw = reinterpret_cast<const uint8_t*>(&p3RxBank0);
+    for (uint32_t i = 0; i < rxPayloadLen; i++) {
+      crc ^= raw[i];
+      for (int b = 0; b < 8; b++) crc = (crc >> 1) ^ (0xEDB88320U & (uint32_t)(-(int32_t)(crc & 1U)));
+    }
+    p3RxBank0.crc32 = ~crc;
+  }
+  p3RxBank1.generation = (p3RxBank0.generation > 1) ? (p3RxBank0.generation - 1) : 0;
+  p3RxBank1.crc32 = 0;
+  {
+    uint32_t crc = 0xFFFFFFFFU;
+    const uint8_t *raw = reinterpret_cast<const uint8_t*>(&p3RxBank1);
+    for (uint32_t i = 0; i < rxPayloadLen; i++) {
+      crc ^= raw[i];
+      for (int b = 0; b < 8; b++) crc = (crc >> 1) ^ (0xEDB88320U & (uint32_t)(-(int32_t)(crc & 1U)));
+    }
+    p3RxBank1.crc32 = ~crc;
+  }
+  replayProtector.simulateRxPowerLoss();
+  TEST_ASSERT(replayProtector.initReceiverStorage(&p3RxBank0, &p3RxBank1) &&
+              cmdSecurity.verifyCommand(p3UnsyncCmd3, 0x0002, 220) == AUTH_ERR_REPLAY_DETECTED,
+              "AH.2b Phase-1 torn write recovers monotonically without permitting seq3 replay");
+
+  // Inject CRC corruption -> must fail closed!
+  AuthenticatedCommandEnvelope p3UnsyncCmd4;
+  cmdSecurity.createCommand(MSCB_GATEWAY_NODE_ID, 0x0002, 1, PKT_CMD_FEEDER_SWITCH, MSCB_FEEDER_ACT_ON, 0, p3UnsyncCmd4);
+  replayProtector.simulateRxPowerLoss();
+  replayProtector.simulateRxNvsCorruption(true, false);
+  bool corruptOk = replayProtector.initReceiverStorage(&p3RxBank0, &p3RxBank1);
+  TEST_ASSERT(!corruptOk && replayProtector.isReceiverStorageCorrupt() &&
+              cmdSecurity.verifyCommand(p3UnsyncCmd4, 0x0002, 225) == AUTH_ERR_REPLAY_DETECTED,
+              "AH.3 Corrupted RX replay bank fails closed and rejects command execution");
+
+  // Restore clean storage via PoleStorageManager for AH.4..AH.12
+  poleStorage.begin();
+  poleStorage.reprovisionRxReplayStorage();
+  uint8_t p3Mac[6] = {0xAA, 0xBB, 0xCC, 0xDD, 0x03, 0x01};
+  poleRegClient.setMacAddress(p3Mac);
+  poleStorage.saveRegistration(0x0005, "P3 Test Pole", MSCB_GATEWAY_NODE_ID, 0xABCDEF01UL, false, 1);
+  poleMesh.begin();
+  poleMesh.setNodeIdentity(0x0005, MSCB_GATEWAY_NODE_ID, 1);
+
+  poleActuators.init(true);
+  poleActuators.validateStartupState();
+  poleActuators.resetEmergencyState();
+  poleFeederMgr.begin();
+
+  // AH.4: Deactivate/Remove locks feeder and Activate clears lock safely OFF
+  TEST_ASSERT(poleFeederMgr.executeFeederSwitch(2, MSCB_FEEDER_ACT_DEACTIVATE) == FEEDER_ACK_FEEDBACK_NOT_CONNECTED &&
+              poleStorage.isFeederDeactivated(2) &&
+              poleFeederMgr.executeFeederSwitch(2, MSCB_FEEDER_ACT_ON) == FEEDER_ACK_REJECTED_LOCKED &&
+              poleFeederMgr.executeFeederSwitch(2, MSCB_FEEDER_ACT_TOGGLE) == FEEDER_ACK_REJECTED_LOCKED,
+              "AH.4 DEACTIVATE locks Feeder 2 against ON and TOGGLE");
+  TEST_ASSERT(poleFeederMgr.executeFeederSwitch(2, MSCB_FEEDER_ACT_ACTIVATE) == FEEDER_ACK_FEEDBACK_NOT_CONNECTED &&
+              !poleStorage.isFeederDeactivated(2) &&
+              !poleActuators.isRelayCommandedOn(1),
+              "AH.5 ACTIVATE clears lock and keeps Feeder 2 safely OFF");
+
+#if (MSCB_RELAYS_LOCKED_DISABLED == 0) && defined(MSCB_COMMISSIONING_LVDC_PROFILE) && (MSCB_COMMISSIONING_LVDC_PROFILE == 1) && defined(MSCB_BENCH_TEST_PROFILE_ENABLED) && (MSCB_BENCH_TEST_PROFILE_ENABLED == 1)
+  digitalWrite(POLE_PHYSICAL_AUTH_PIN, LOW);
+  poleActuators.servicePhysicalAuthorization();
+  delay(POLE_PHYSICAL_AUTH_DEBOUNCE_MS + 10);
+  poleActuators.servicePhysicalAuthorization();
+  poleActuators.setLocalPhysicalAuthorization(true);
+  poleActuators.setBenchTestOverride(true);
+  TEST_ASSERT(poleFeederMgr.executeFeederSwitch(3, MSCB_FEEDER_ACT_TOGGLE) == FEEDER_ACK_FEEDBACK_NOT_CONNECTED &&
+              poleActuators.isRelayCommandedOn(2) &&
+              poleFeederMgr.executeFeederSwitch(3, MSCB_FEEDER_ACT_TOGGLE) == FEEDER_ACK_FEEDBACK_NOT_CONNECTED &&
+              !poleActuators.isRelayCommandedOn(2),
+              "AH.6 Bench TOGGLE switches Feeder 3 OFF->ON->OFF accurately");
+  TEST_ASSERT(poleFeederMgr.executeFeederSwitch(3, MSCB_FEEDER_ACT_REMOVE) == FEEDER_ACK_FEEDBACK_NOT_CONNECTED &&
+              poleStorage.isFeederDeactivated(3) &&
+              poleFeederMgr.executeFeederSwitch(3, MSCB_FEEDER_ACT_ON) == FEEDER_ACK_REJECTED_LOCKED,
+              "AH.7 Bench REMOVE forces Feeder 3 OFF and rejects subsequent ON");
+  digitalWrite(POLE_PHYSICAL_AUTH_PIN, HIGH);
+  poleActuators.servicePhysicalAuthorization();
+#else
+  TEST_ASSERT(poleFeederMgr.executeFeederSwitch(3, MSCB_FEEDER_ACT_TOGGLE) == FEEDER_ACK_REJECTED_LOCKED &&
+              !poleActuators.isRelayCommandedOn(2),
+              "AH.6 Production build blocks TOGGLE from energizing relay");
+  TEST_ASSERT(poleFeederMgr.executeFeederSwitch(3, MSCB_FEEDER_ACT_REMOVE) == FEEDER_ACK_FEEDBACK_NOT_CONNECTED &&
+              poleStorage.isFeederDeactivated(3),
+              "AH.7 Production REMOVE executes safe OFF and persists per-feeder lock");
+#endif
+
+  // AH.8: Reject wrong targetPoleId without bogus ACK & reject empty 0xF0 groupMask
+  uint32_t txBeforeWrong = poleRadio.getPacketsTx();
+  PktFeederCmdPayload wrongTargetCmd;
+  memset(&wrongTargetCmd, 0, sizeof(wrongTargetCmd));
+  wrongTargetCmd.targetPoleId = 0x0099;
+  wrongTargetCmd.feederId = 1;
+  wrongTargetCmd.commandAction = MSCB_FEEDER_ACT_OFF;
+  wrongTargetCmd.sequenceNumber = 9999;
+  TEST_ASSERT(!poleFeederMgr.processCommandPayload(wrongTargetCmd) &&
+              poleRadio.getPacketsTx() == txBeforeWrong,
+              "AH.8 Wrong targetPoleId rejected silently without bogus FEEDER_ACK_RECEIVED");
+
+  AuthenticatedCommandEnvelope emptyGrpEnv;
+  cmdSecurity.createCommand(MSCB_GATEWAY_NODE_ID, 0x0005, MSCB_FEEDER_ID_GROUP_MASK,
+                            PKT_CMD_FEEDER_SWITCH, MSCB_FEEDER_ACT_ON, 0, emptyGrpEnv);
+  PktFeederCmdPayload emptyGrpCmd;
+  emptyGrpCmd.targetPoleId = 0x0005;
+  emptyGrpCmd.feederId = MSCB_FEEDER_ID_GROUP_MASK;
+  emptyGrpCmd.commandAction = MSCB_FEEDER_ACT_ON;
+  emptyGrpCmd.groupMask = 0x00;
+  emptyGrpCmd.sequenceNumber = emptyGrpEnv.sequenceNumber;
+  emptyGrpCmd.expiryEpochSec = emptyGrpEnv.expiryEpochSec;
+  memcpy(emptyGrpCmd.hmacTag, emptyGrpEnv.hmacTag, sizeof(emptyGrpCmd.hmacTag));
+  TEST_ASSERT(!poleFeederMgr.processCommandPayload(emptyGrpCmd),
+              "AH.8b Empty 0xF0 groupMask rejected instead of silent timeout");
+
+  // AH.9: GwNetworkQueue ACK classification does not falsely flag CONTACTOR_CLOSED/FEEDBACK_NOT_CONNECTED/RELAY_OUTPUT_ENERGIZED as rejected
+  gwNetworkQueue.begin();
+  TEST_ASSERT(gwNetworkQueue.startNetworkBatch(MSCB_FEEDER_ACT_ON, adminChatId),
+              "AH.9a Network batch ON started cleanly");
+  const NetworkPoleTask *firstTask = gwNetworkQueue.getTask(0);
+  TEST_ASSERT(firstTask != nullptr, "AH.9b Batch task allocated for active pole");
+  if (firstTask) {
+    uint16_t batchPole = firstTask->poleId;
+    uint32_t batchSeq = firstTask->seqNumber;
+    FeederCommandAckState states[6] = {
+      FEEDER_ACK_CONTACTOR_CLOSED,
+      FEEDER_ACK_RELAY_OUTPUT_ENERGIZED,
+      FEEDER_ACK_FEEDBACK_NOT_CONNECTED,
+      FEEDER_ACK_AUXILIARY_FEEDBACK_VERIFIED,
+      FEEDER_ACK_OUTPUT_CHANGED,
+      FEEDER_ACK_COMPLETED
+    };
+    for (uint8_t f = 1; f <= 6; f++) {
+      PktFeederAckPayload bAck;
+      memset(&bAck, 0, sizeof(bAck));
+      bAck.poleId = batchPole;
+      bAck.feederId = f;
+      bAck.sequenceNumber = batchSeq;
+      bAck.ackState = states[f - 1];
+      bAck.currentRelayMask = 0x3F;
+      bAck.currentAuxMask = 0x19;
+      bAck.currentMcbMask = 0x00;
+      gwNetworkQueue.onFeederAck(bAck);
+    }
+    TEST_ASSERT(firstTask->state == NET_TASK_CONFIRMED &&
+                firstTask->rejectedMask == 0 &&
+                firstTask->outputConfirmedMask == 0x3F &&
+                firstTask->terminalAckMask == 0x3F,
+                "AH.10 GwNetworkQueue classifies success ACKs >= 6 as CONFIRMED with rejectedMask == 0");
+  }
+  gwNetworkQueue.cancelBatch();
+
+  // -------------------------------------------------------------------------
+  // SECTION AI: P5 AUXILIARY MCB TRIP SAFETY OFF & CONTACTOR COIL SUPERVISION
+  // -------------------------------------------------------------------------
+  std::cout << "\n--- SECTION AI: P5 MCB SAFETY OFF & CONTACTOR COIL SUPERVISION ---" << std::endl;
+  {
+    poleStorage.begin();
+    poleStorage.saveRegistration(0x0005, "Pole-5-P5", MSCB_GATEWAY_NODE_ID, 0x55551234UL, false, 1);
+    poleRadio.setRadioDetected(true);
+    poleRadio.clearCapturedTx();
+    poleMesh.begin();
+    poleMesh.setNodeIdentity(0x0005, MSCB_GATEWAY_NODE_ID, 1);
+    poleActuators.init(true);
+    poleActuators.validateStartupState();
+    poleActuators.resetEmergencyState();
+    poleFeederMgr.begin();
+
+#if defined(MSCB_RELAYS_LOCKED_DISABLED) && (MSCB_RELAYS_LOCKED_DISABLED == 0) && defined(MSCB_COMMISSIONING_LVDC_PROFILE) && (MSCB_COMMISSIONING_LVDC_PROFILE == 1)
+    // Isolated LVDC bench profile: exercise real physical ON + pull-in + coil failure + MCB safety cutoff
+    poleFeederMgr.setBenchTestMode(true);
+    digitalWrite(POLE_PHYSICAL_AUTH_PIN, LOW);
+    poleActuators.servicePhysicalAuthorization();
+    g_simulatedMillis += 60UL;
+    poleFeederMgr.setLocalPhysicalAuthorization(true);
+
+    // 1. Feeder 1 ON succeeds with FEEDER_ACK_CONTACTOR_CLOSED when aux confirms closed after 50ms pull-in
+    poleFeederMgr.setSimulatedAuxHardware(true, 0x01, 0x00);
+    FeederCommandAckState ackOnOk = poleFeederMgr.executeFeederSwitch(1, MSCB_FEEDER_ACT_ON);
+    g_simulatedMillis += 150UL;
+    poleRadio.clearCapturedTx();
+    poleFeederMgr.service();
+    TEST_ASSERT(ackOnOk == FEEDER_ACK_CONTACTOR_CLOSED &&
+                poleActuators.isRelayCommandedOn(0) &&
+                poleFeederMgr.getCoilFailureMask() == 0 &&
+                poleRadio.getCapturedTxCount() == 0,
+                "AI.1 LVDC Bench ON with healthy aux returns CONTACTOR_CLOSED with 0 false coil faults");
+
+    // 2. Contactor Coil Failure: relay stays commanded ON, MCB healthy, yet aux opens -> ELEC_ALERT_COIL_FAILURE
+    poleFeederMgr.setSimulatedAuxHardware(true, 0x00, 0x00);
+    g_simulatedMillis += 150UL;
+    poleFeederMgr.service();
+    MeshWireFrame txF;
+    bool sawCoilFail = false;
+    while (poleRadio.popCapturedTx(txF)) {
+      if (txF.header.type == PKT_ALERT_OVERCURRENT && txF.header.payloadLen >= sizeof(PktElectricalAlertPayload)) {
+        PktElectricalAlertPayload ap;
+        memcpy(&ap, txF.payload, sizeof(ap));
+        if (ap.alertCode == ELEC_ALERT_COIL_FAILURE && (ap.feederMask & 0x01) != 0) sawCoilFail = true;
+      }
+    }
+    TEST_ASSERT(sawCoilFail && (poleFeederMgr.getCoilFailureMask() & 0x01) != 0,
+                "AI.2 Contactor aux opening while commanded ON & MCB healthy triggers ELEC_ALERT_COIL_FAILURE");
+
+    // 3. MCB Trip while Feeder 1 is ON -> emits ELEC_ALERT_MCB_TRIP AND safely de-energizes relay
+    poleFeederMgr.setSimulatedAuxHardware(true, 0x00, 0x01);
+    g_simulatedMillis += 150UL;
+    poleFeederMgr.service();
+    bool sawMcbTrip = false;
+    while (poleRadio.popCapturedTx(txF)) {
+      if (txF.header.type == PKT_ALERT_OVERCURRENT && txF.header.payloadLen >= sizeof(PktElectricalAlertPayload)) {
+        PktElectricalAlertPayload ap;
+        memcpy(&ap, txF.payload, sizeof(ap));
+        if (ap.alertCode == ELEC_ALERT_MCB_TRIP && (ap.feederMask & 0x01) != 0) sawMcbTrip = true;
+      }
+    }
+    TEST_ASSERT(sawMcbTrip && !poleActuators.isRelayCommandedOn(0),
+                "AI.3 MCB trip safely de-energizes ON relay and emits ELEC_ALERT_MCB_TRIP");
+
+    poleFeederMgr.setLocalPhysicalAuthorization(false);
+    digitalWrite(POLE_PHYSICAL_AUTH_PIN, HIGH);
+    poleFeederMgr.setBenchTestMode(false);
+#else
+    // Production-locked profile: ON strictly blocked, while welded contactor (aux CLOSED when OFF) STILL triggers!
+    poleFeederMgr.setSimulatedAuxHardware(true, 0x02, 0x00);
+    FeederCommandAckState ackProdOn = poleFeederMgr.executeFeederSwitch(2, MSCB_FEEDER_ACT_ON);
+    g_simulatedMillis += 150UL;
+    poleFeederMgr.service();
+    MeshWireFrame txF;
+    bool sawWelded = false;
+    while (poleRadio.popCapturedTx(txF)) {
+      if (txF.header.type == PKT_ALERT_OVERCURRENT && txF.header.payloadLen >= sizeof(PktElectricalAlertPayload)) {
+        PktElectricalAlertPayload ap;
+        memcpy(&ap, txF.payload, sizeof(ap));
+        if (ap.alertCode == ELEC_ALERT_CONTACTOR_WELDED && (ap.feederMask & 0x02) != 0) sawWelded = true;
+      }
+    }
+    TEST_ASSERT(ackProdOn == FEEDER_ACK_REJECTED_LOCKED &&
+                !poleActuators.isRelayCommandedOn(1) &&
+                sawWelded && (poleFeederMgr.getWeldedContactorMask() & 0x02) != 0,
+                "AI.1 Production lock blocks relay ON while still detecting welded contactor aux on Feeder 2");
+#endif
+    poleFeederMgr.setSimulatedAuxHardware(false, 0x00, 0x00);
+  }
 
   // Final Summary
   std::cout << "\n=====================================================================" << std::endl;

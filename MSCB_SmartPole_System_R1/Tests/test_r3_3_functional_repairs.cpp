@@ -139,6 +139,7 @@ int main() {
   g_simulatedMillis = 10000;
   gwRegistry.updateNodeTelemetry(id2, MSCB_GATEWAY_NODE_ID, 0, 1, 0, 0, 0,
                                  230.0f, 1.5f, -65, 8, 0, 0);
+  gwRegistry.confirmPoleHandshake(id2);
   gwHeartbeat.onHeartbeatReceived(id2, 10);
 
   g_simulatedMillis = 20000;
@@ -172,6 +173,7 @@ int main() {
   CHECK(gwRegistry.approvePending(mac2b, id2b, "Pole-2B", "Sector-A", "ADMIN"),
         "Pole 2B approved");
   g_simulatedMillis = 25000;
+  gwRegistry.confirmPoleHandshake(id2b);
   RegisteredPole *p2b = gwRegistry.findPoleById(id2b);
   if (p2b) p2b->lastSeenTimestamp = 15; // 10s before current uptime 25s
   gwHeartbeat.checkHealth(unixSyncEpoch + 145);
