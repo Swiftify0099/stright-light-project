@@ -129,8 +129,8 @@ void GwNetworkQueue::checkTimeouts() {
   uint32_t now = millis();
   for (uint8_t i = 0; i < totalPoles; i++) {
     if (tasks[i].state == NET_TASK_DISPATCHED) {
-      // 12 second timeout for staggered 6-feeder sequence
-      if (now - tasks[i].dispatchTimeMs >= 12000) {
+      // 21 second timeout for staggered 6-feeder LoRa sequence + quiet gaps
+      if (now - tasks[i].dispatchTimeMs >= 21000) {
         if (tasks[i].outputConfirmedMask > 0) {
           tasks[i].state = NET_TASK_PARTIAL;
           partialCount++;

@@ -70,6 +70,9 @@ struct GwTrackedCommand {
   uint8_t auxConfirmedMask;
   uint8_t mcbFaultMask;
   uint8_t rejectedMask;
+  uint8_t feedbackNotConnectedMask;
+  uint8_t feedbackUnavailableMask;
+  uint8_t timeUnsyncedMask;
   int64_t adminChatId;
   uint32_t sentMs;
   uint32_t timeoutMs;
@@ -166,6 +169,8 @@ public:
 
   // Multi-command Non-blocking Tracking
   bool pollCompletedCommand(GwTrackedCommand &outCmd);
+  bool hasActiveTrackedCommandForPole(uint16_t poleId) const;
+  uint8_t getFreeTrackedCommandSlots() const;
   bool pollElectricalFaultAlert(GwElectricalFaultAlert &outAlert);
   bool sendPingToPole(uint16_t poleId, int64_t adminChatId = 0, bool isAuto = false);
   bool pollCompletedPong(GwDiagPongNotice &outPong);

@@ -295,8 +295,12 @@ bool PoleFeederManager::processCommandPayload(const PktFeederCmdPayload &cmd) {
     return false;
   }
 
-  // 1. Progression: RECEIVED
-  sendAckUplink(cmd.feederId, cmd.sequenceNumber, FEEDER_ACK_RECEIVED);
+  bool isMultiFeeder = (cmd.feederId == MSCB_FEEDER_ID_ALL ||
+                        cmd.feederId == MSCB_FEEDER_ID_GROUP_MASK);
+  if (!isMultiFeeder) {
+    // 1. Progression: RECEIVED (single-feeder only; multi-feeder sends ACCEPTED directly to avoid LoRa ACK collisions)
+    sendAckUplink(cmd.feederId, cmd.sequenceNumber, FEEDER_ACK_RECEIVED);
+  }
 
   // 2. Progression: Security Envelope Verification (destination, epoch, expiry when synced, anti-replay, HMAC)
   AuthenticatedCommandEnvelope env;
@@ -629,16 +633,15 @@ void PoleFeederManager::service() {
   if (pendingStaggerMask == 0) return;
 
   uint32_t now = millis();
-  // 500ms stagger between sequential feeder coil activations
+  // 500ms quiet gap AFTER each feeder TX so Gateway/Sub-Gateway can receive/forward cleanly
   if (now - lastStaggerStepMs >= POLE_FEEDER_STAGGER_INTERVAL_MS) {
-    lastStaggerStepMs = now;
-
     // Find next bit in pendingStaggerMask
     for (uint8_t i = 0; i < 6; i++) {
       if (pendingStaggerMask & (1 << i)) {
         pendingStaggerMask &= ~(1 << i);
         FeederCommandAckState state = executeFeederSwitch(i + 1, pendingStaggerAction);
         sendAckUplink(i + 1, activeCommandSeq, state);
+        lastStaggerStepMs = millis();
         break;
       }
     }

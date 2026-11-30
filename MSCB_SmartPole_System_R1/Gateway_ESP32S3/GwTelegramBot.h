@@ -49,8 +49,13 @@
 // Network-wide ON/OFF is dispatched asynchronously: one tracked LoRa command
 // per interval, so a 50-pole command cannot block the control loop or overflow
 // the 16-entry ACK tracker.
-#define GW_TG_NET_BATCH_INTERVAL_MS  800UL
+#define GW_TG_NET_BATCH_INTERVAL_MS  1500UL
+#define GW_TG_NET_BATCH_ALL_SETTLE_MS 6500UL
 #define GW_TG_NET_BATCH_MAX_POLES    50
+#define GW_TG_SINGLE_SEND_PACE_MS    120UL
+#define GW_TG_SINGLE_MAX_RETRIES     3
+#define GW_TG_TX_QUEUE_CAP           48
+#define GW_TG_RX_QUEUE_CAP           48
 #define GW_TG_CB_DEDUP_SIZE          12
 #define GW_TG_CB_DEBOUNCE_MS         2000UL
 #define GW_TG_CONFIRM_EXPIRY_MS      120000UL
@@ -318,6 +323,8 @@ private:
   uint16_t netBatchDispatched;
   uint16_t netBatchFailed;
   uint32_t netBatchNextMs;
+  uint16_t netBatchLastPoleId;
+  uint32_t netBatchWaitStartMs;
 
   TgRecentCallback       recentCallbacks[GW_TG_CB_DEDUP_SIZE];
   uint8_t                recentCallbackCursor;
@@ -363,7 +370,7 @@ public:
   }
 
 private:
-  char lastSentKeyboardJson[1024];
+  char lastSentKeyboardJson[1536];
   char lastSentMessageText[2048];
 
 private:
@@ -394,6 +401,8 @@ private:
   QueueHandle_t    txResultQueue;
   volatile bool    workerOnlineActive;
   volatile bool    workerWifiConnected;
+  volatile uint32_t workerRateLimitUntilMs;
+  uint32_t         lastSingleSendMs;
   bool             onlineCheckInFlight;
   bool             alertBatchInFlight;
   uint8_t          inflightSlots[GW_TG_GROUP_BATCH_MAX];

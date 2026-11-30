@@ -833,6 +833,210 @@ int main() {
     TEST_ASSERT(gotAll && done.rejectedMask == 0x3E, "R3.3 ALL ON counts five locked feeders as rejected");
     TEST_ASSERT(gotAll && (done.auxConfirmedMask & 0x3F) == 0x01,
                 "R3.3 ALL ON verifies only the feeder that actually closed");
+
+    // -------------------------------------------------------------------------
+    // SECTION AO: BUTTON RESPONSE RELIABILITY, UTF-8 INTEGRITY & ALL-FEEDER TRUTH
+    // -------------------------------------------------------------------------
+    std::cout << "\n--- SECTION AO: BUTTON RELIABILITY, UTF-8 INTEGRITY & ALL-FEEDER TRUTH ---"
+              << std::endl;
+
+    auto isValidUtf8 = [](const char *s) -> bool {
+      if (!s) return false;
+      const unsigned char *p = (const unsigned char *)s;
+      while (*p) {
+        if (*p <= 0x7F) {
+          p++;
+        } else if ((p[0] & 0xE0) == 0xC0) {
+          if ((p[1] & 0xC0) != 0x80 || p[0] < 0xC2) return false;
+          p += 2;
+        } else if ((p[0] & 0xF0) == 0xE0) {
+          if ((p[1] & 0xC0) != 0x80 || (p[2] & 0xC0) != 0x80) return false;
+          p += 3;
+        } else if ((p[0] & 0xF8) == 0xF0) {
+          if ((p[1] & 0xC0) != 0x80 || (p[2] & 0xC0) != 0x80 || (p[3] & 0xC0) != 0x80) return false;
+          p += 4;
+        } else {
+          return false;
+        }
+      }
+      return true;
+    };
+
+    int64_t aoAdmins[] = {adminChatId};
+    gwTelegram.setTestAllowlistOverride(aoAdmins, 1);
+
+    // AO.1 Every interactive menu & command output stays cleanly UTF-8 valid (zero mid-char snprintf truncation)
+    bool allMenusUtf8Valid = true;
+    const char *callbacksToCheck[] = {
+        "MENU:MAIN",     "MENU:DASH",     "MENU:TOPO:0",  "MENU:SUBGW:0",
+        "MENU:POLES:0",  "P_SEL:2",       "P_FDRS:2:0",   "MENU:VOLT:2",
+        "MENU:FDR:0",    "MENU:FGRP:0",   "FDR_GRP_VIEW:1", "MENU:TIMESYNC",
+        "MENU:WIFI",     "MENU:OTA",      "OTA:CHECK",    "OTA:TEST",
+        "MENU:ALARMS",   "MENU:CONFIG",   "P_EDIT:2",     "LEGACY:STALE:BTN"
+    };
+    for (size_t c = 0; c < sizeof(callbacksToCheck) / sizeof(callbacksToCheck[0]); c++) {
+      gwTelegram.clearLastSent();
+      gwTelegram.handleCallback(adminChatId, callbacksToCheck[c]);
+      const char *msg = gwTelegram.getLastSentMessageText();
+      const char *kb = gwTelegram.getLastSentKeyboardJson();
+      if (!msg || strlen(msg) == 0 || !isValidUtf8(msg) || (kb && strlen(kb) > 0 && !isValidUtf8(kb))) {
+        allMenusUtf8Valid = false;
+        std::cout << "    [DEBUG] Failed UTF-8/non-empty check for callback: " << callbacksToCheck[c] << std::endl;
+      }
+    }
+    const char *cmdsToCheck[] = {
+        "/status", "/poles", "/pending", "/feeders", "🗺 Mesh Topology", "⚙ System Settings"
+    };
+    for (size_t c = 0; c < sizeof(cmdsToCheck) / sizeof(cmdsToCheck[0]); c++) {
+      gwTelegram.clearLastSent();
+      gwTelegram.handleCommand(adminChatId, cmdsToCheck[c]);
+      const char *msg = gwTelegram.getLastSentMessageText();
+      if (!msg || strlen(msg) == 0 || !isValidUtf8(msg)) {
+        allMenusUtf8Valid = false;
+        std::cout << "    [DEBUG] Failed UTF-8/non-empty check for cmd: " << cmdsToCheck[c] << std::endl;
+      }
+    }
+    TEST_ASSERT(allMenusUtf8Valid,
+                "AO.1 All interactive Telegram menus, buttons (with/without U+FE0F) & stale callbacks respond with valid non-truncated UTF-8");
+
+    // AO.2 Specific verification that U+FE0F-stripped reply buttons route cleanly
+    gwTelegram.clearLastSent();
+    gwTelegram.handleCommand(adminChatId, "🗺 Mesh Topology");
+    TEST_ASSERT(strstr(gwTelegram.getLastSentMessageText(), "MESH NETWORK TOPOLOGY") != nullptr,
+                "AO.2a '🗺 Mesh Topology' (without U+FE0F) routes cleanly");
+    gwTelegram.clearLastSent();
+    gwTelegram.handleCommand(adminChatId, "⚙ System Settings");
+    TEST_ASSERT(strstr(gwTelegram.getLastSentMessageText(), "SYSTEM CONFIGURATION") != nullptr,
+                "AO.2b '⚙ System Settings' (without U+FE0F) routes cleanly");
+
+    // AO.3 ALL-FEEDER ON when relays switched 6/6 and aux hardware is NOT CONNECTED -> truthful unverified message (NOT false fail or false verify)
+    uint32_t seqAllNoAux = 0;
+    bool sentAllNoAux = gwMesh.sendFeederCommand(GW_POLE_ID_START, 0x00, 1, 0x3F, seqAllNoAux, adminChatId);
+    TEST_ASSERT(sentAllNoAux && seqAllNoAux > 0, "AO.3a ALL-FEEDER ON dispatched for no-aux pole");
+    TEST_ASSERT(gwMesh.hasActiveTrackedCommandForPole(GW_POLE_ID_START),
+                "AO.3b Active tracked command detected on pole before ACKs arrive");
+    for (uint8_t f = 1; f <= 6; f++) {
+      sendFeederAck(f, seqAllNoAux, FEEDER_ACK_FEEDBACK_NOT_CONNECTED, (uint8_t)((1U << f) - 1U), 0x00);
+    }
+    TEST_ASSERT(!gwMesh.hasActiveTrackedCommandForPole(GW_POLE_ID_START),
+                "AO.3c Tracked command clears after all 6 feeder terminal ACKs");
+    gwTelegram.clearLastSent();
+    gwTelegram.service();
+    TEST_ASSERT(strstr(gwTelegram.getLastSentMessageText(), "ALL-FEEDER SWITCHED (AUXILIARY UNVERIFIED)") != nullptr &&
+                    strstr(gwTelegram.getLastSentMessageText(), "Relays driven: 6/6") != nullptr &&
+                    strstr(gwTelegram.getLastSentMessageText(), "Aux feedback verified: 0/6") != nullptr &&
+                    strstr(gwTelegram.getLastSentMessageText(), "NOT CONNECTED") != nullptr &&
+                    strstr(gwTelegram.getLastSentMessageText(), "COMMAND VERIFIED") == nullptr,
+                "AO.3d ALL-FEEDER without aux sensor reports SWITCHED (AUXILIARY UNVERIFIED) truthfully");
+
+    // AO.4 ALL-FEEDER partial failure (5 no-aux + 1 locked) still reports ALL-FEEDER COMMAND NOT FULLY VERIFIED
+    uint32_t seqAllPartial = 0;
+    TEST_ASSERT(gwMesh.sendFeederCommand(GW_POLE_ID_START, 0x00, 1, 0x3F, seqAllPartial, adminChatId),
+                "AO.4a Partial ALL-FEEDER dispatched");
+    for (uint8_t f = 1; f <= 5; f++) {
+      sendFeederAck(f, seqAllPartial, FEEDER_ACK_FEEDBACK_NOT_CONNECTED, (uint8_t)((1U << f) - 1U), 0x00);
+    }
+    sendFeederAck(6, seqAllPartial, FEEDER_ACK_REJECTED_LOCKED, 0x1F, 0x00);
+    gwTelegram.clearLastSent();
+    gwTelegram.service();
+    TEST_ASSERT(strstr(gwTelegram.getLastSentMessageText(), "ALL-FEEDER COMMAND NOT FULLY VERIFIED") != nullptr &&
+                    strstr(gwTelegram.getLastSentMessageText(), "Relays driven: 5/6") != nullptr &&
+                    strstr(gwTelegram.getLastSentMessageText(), "Rejected by field node: 1/6") != nullptr,
+                "AO.4b Mixed relay + rejected ACK accurately reports ALL-FEEDER COMMAND NOT FULLY VERIFIED");
+
+    // AO.5 ALL-FEEDER rejected by TIME_UNSYNCED triggers mesh time sync deferral report
+    uint32_t seqAllUnsync = 0;
+    TEST_ASSERT(gwMesh.sendFeederCommand(GW_POLE_ID_START, 0x00, 1, 0x3F, seqAllUnsync, adminChatId),
+                "AO.5a Time-unsynced ALL-FEEDER dispatched");
+    for (uint8_t f = 1; f <= 6; f++) {
+      sendFeederAck(f, seqAllUnsync, FEEDER_ACK_REJECTED_TIME_UNSYNCED, 0x00, 0x00);
+    }
+    gwTelegram.clearLastSent();
+    gwTelegram.service();
+    TEST_ASSERT(strstr(gwTelegram.getLastSentMessageText(), "ALL-FEEDER DEFERRED: POLE TIME UNSYNCED") != nullptr,
+                "AO.5b ALL-FEEDER with TIME_UNSYNCED ACKs reports time-sync deferral cleanly");
+
+    // AO.6 Multi-pole ALL-FEEDER network batch pauses Pole 2 while Pole 1 active, then resumes on completion
+    for (uint8_t k = 0; k < 2 && gwRegistry.getActiveCount() < 2; k++) {
+      uint8_t extraMac[6] = {0xAA, 0xBB, 0xCC, 0xDD, 0xFE, (uint8_t)(0x90 + k)};
+      PktRegisterRequestPayload reqK;
+      memset(&reqK, 0, sizeof(reqK));
+      memcpy(reqK.macAddress, extraMac, 6);
+      reqK.nodeType = 1;
+      reqK.firmwareVersion = 10;
+      reqK.candidateParent1 = MSCB_GATEWAY_NODE_ID;
+      reqK.sessionToken = 0x55667780UL + k;
+      reqK.nonce = 7001U + k;
+      cmdSecurity.computeRegisterRequestAuth(reqK, reqK.authTag);
+      PktRegisterResponsePayload respK;
+      gwRegistry.handleJoinRequest(reqK, -68, 9, respK);
+      uint16_t extraPoleId = 0;
+      char dName[24];
+      snprintf(dName, sizeof(dName), "Pole AO %u", (unsigned)(k + 1));
+      gwRegistry.approvePending(extraMac, extraPoleId, dName, "North Sector AO", "TestAdmin");
+      if (extraPoleId > 0) {
+        gwRegistry.updateNodeTelemetry(extraPoleId, MSCB_GATEWAY_NODE_ID, 0, 1, 0, 0, 0,
+                                       230.0f, 0.0f, -65, 9, 0, 0);
+      }
+    }
+
+    TEST_ASSERT(gwRegistry.getActiveCount() >= 2,
+                "AO.6pre Two active poles ready for batch stagger test");
+    uint32_t txBeforeBatch = gwRadio.getPacketsTx();
+    g_simulatedMillis += 2000UL;
+    gwTelegram.executeAllPolesNetworkWide(adminChatId, 1, 0);
+    TEST_ASSERT(gwRadio.getPacketsTx() == txBeforeBatch + 1,
+                "AO.6a Network batch dispatches only Pole 1 immediately");
+    g_simulatedMillis += GW_TG_NET_BATCH_INTERVAL_MS + 100UL;
+    gwTelegram.serviceNetworkBatch();
+    TEST_ASSERT(gwRadio.getPacketsTx() == txBeforeBatch + 1,
+                "AO.6b Network batch holds Pole 2 while Pole 1 ALL-FEEDER tracked command is still active");
+    g_simulatedMillis += GW_TG_NET_BATCH_ALL_SETTLE_MS;
+    gwTelegram.serviceNetworkBatch();
+    TEST_ASSERT(gwRadio.getPacketsTx() >= txBeforeBatch + 2,
+                "AO.6c Network batch resumes Pole 2 dispatch cleanly once settle budget elapses");
+    // Drain completion messages/commands
+    for (int step = 0; step < 8; step++) {
+      g_simulatedMillis += GW_TG_NET_BATCH_INTERVAL_MS + GW_TG_NET_BATCH_ALL_SETTLE_MS;
+      gwTelegram.serviceNetworkBatch();
+    }
+    while (gwMesh.pollCompletedCommand(done)) {
+    }
+
+    // AO.7 PoleFeederManager multi-feeder enqueue sends only 1 immediate ACCEPTED ACK (not duplicate RECEIVED+ACCEPTED)
+    poleRadio.setRadioDetected(true);
+    poleRadio.setForceTxFail(false);
+    poleStorage.clearRevokedLock();
+    poleStorage.saveRegistration(0x0002, "POLE_02", MSCB_GATEWAY_NODE_ID, 0x11223344UL, false, 1);
+    poleFeederMgr.begin();
+    poleTimeMgr.begin();
+    PktTimeSyncPayload tsPkt;
+    cmdSecurity.createTimeSyncPacket(1700000000UL, tsPkt);
+    poleTimeMgr.processTimeSyncPayload(tsPkt);
+    poleFeederMgr.setSimulatedAuxHardware(false, 0x00, 0x00);
+
+    uint16_t localPole = poleStorage.getAssignedPoleId();
+    poleMesh.setNodeIdentity(localPole, MSCB_GATEWAY_NODE_ID, 1);
+    AuthenticatedCommandEnvelope cmdEnv;
+    cmdSecurity.createCommand(MSCB_GATEWAY_NODE_ID, localPole, 0x00,
+                              PKT_CMD_FEEDER_SWITCH, MSCB_FEEDER_ACT_ACTIVATE,
+                              1700000600UL, cmdEnv);
+    PktFeederCmdPayload multiCmd;
+    memset(&multiCmd, 0, sizeof(multiCmd));
+    multiCmd.targetPoleId = cmdEnv.destAddress;
+    multiCmd.feederId = cmdEnv.feederId;
+    multiCmd.commandAction = cmdEnv.commandParam;
+    multiCmd.groupMask = 0x3F;
+    multiCmd.sequenceNumber = cmdEnv.sequenceNumber;
+    multiCmd.expiryEpochSec = cmdEnv.expiryEpochSec;
+    memcpy(multiCmd.hmacTag, cmdEnv.hmacTag, sizeof(multiCmd.hmacTag));
+
+    uint32_t poleTxBefore = poleRadio.getPacketsTx();
+    bool enqOk = poleFeederMgr.processCommandPayload(multiCmd);
+    TEST_ASSERT(enqOk && (poleRadio.getPacketsTx() == poleTxBefore + 1),
+                "AO.7 Multi-feeder processCommandPayload transmits single ACCEPTED ACK without redundant RECEIVED TX");
+
+    gwTelegram.clearTestAllowlistOverride();
   }
 
   // -------------------------------------------------------------------------

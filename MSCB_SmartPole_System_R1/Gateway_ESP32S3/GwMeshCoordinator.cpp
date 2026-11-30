@@ -1037,7 +1037,15 @@ bool GwMeshCoordinator::processIncomingWireFrame(const MeshWireFrame &frame,
                   ack.ackState == FEEDER_ACK_CONTACTOR_CLOSED ||
                   ack.ackState == FEEDER_ACK_COMPLETED) {
                 trackedCommands[i].auxConfirmedMask |= fBit;
+              } else if (ack.ackState == FEEDER_ACK_FEEDBACK_NOT_CONNECTED) {
+                trackedCommands[i].feedbackNotConnectedMask |= fBit;
               }
+            }
+            if (ack.ackState == FEEDER_ACK_FEEDBACK_UNAVAILABLE) {
+              trackedCommands[i].feedbackUnavailableMask |= fBit;
+            }
+            if (ack.ackState == FEEDER_ACK_REJECTED_TIME_UNSYNCED) {
+              trackedCommands[i].timeUnsyncedMask |= fBit;
             }
 
             if ((ack.currentMcbMask & fBit) != 0 ||
@@ -1613,10 +1621,27 @@ bool GwMeshCoordinator::sendFeederCommand(uint16_t poleId, uint8_t feederId,
       trackedCommands[i].auxConfirmedMask = 0;
       trackedCommands[i].mcbFaultMask = 0;
       trackedCommands[i].rejectedMask = 0;
+      trackedCommands[i].feedbackNotConnectedMask = 0;
+      trackedCommands[i].feedbackUnavailableMask = 0;
+      trackedCommands[i].timeUnsyncedMask = 0;
       trackedCommands[i].adminChatId = adminChatId;
       trackedCommands[i].sentMs = millis();
-      trackedCommands[i].timeoutMs =
-          (expMask == 0x3F || feederId == 0x00) ? 12000 : 5000;
+      uint8_t expCount = 0;
+      for (uint8_t b = 0; b < 6; b++) {
+        if (expMask & (1U << b)) expCount++;
+      }
+      if (expCount == 0) expCount = 1;
+      const RegisteredPole *tp = gwRegistry.findPoleById(poleId);
+      uint32_t hopFactor = (tp && tp->rank > 1 && tp->rank <= GW_MESH_MAX_HOPS)
+                               ? (uint32_t)tp->rank
+                               : 1UL;
+      uint32_t baseTimeoutMs =
+          (expCount > 1 || feederId == 0x00 || feederId == 0xF0)
+              ? (6000UL + (uint32_t)expCount * 2500UL)
+              : 5000UL;
+      uint32_t scaledTimeoutMs = baseTimeoutMs * hopFactor;
+      if (scaledTimeoutMs > 45000UL) scaledTimeoutMs = 45000UL;
+      trackedCommands[i].timeoutMs = scaledTimeoutMs;
       trackedCommands[i].lastAckState = FEEDER_ACK_SENT;
       trackedCommands[i].currentRelayMask = 0;
       trackedCommands[i].currentAuxMask = 0;
@@ -1766,6 +1791,26 @@ bool GwMeshCoordinator::pollCompletedCommand(GwTrackedCommand &outCmd) {
     }
   }
   return false;
+}
+
+bool GwMeshCoordinator::hasActiveTrackedCommandForPole(uint16_t poleId) const {
+  for (uint8_t i = 0; i < GW_MAX_TRACKED_COMMANDS; i++) {
+    if (trackedCommands[i].inUse && !trackedCommands[i].completed &&
+        trackedCommands[i].poleId == poleId) {
+      return true;
+    }
+  }
+  return false;
+}
+
+uint8_t GwMeshCoordinator::getFreeTrackedCommandSlots() const {
+  uint8_t freeCnt = 0;
+  for (uint8_t i = 0; i < GW_MAX_TRACKED_COMMANDS; i++) {
+    if (!trackedCommands[i].inUse) {
+      freeCnt++;
+    }
+  }
+  return freeCnt;
 }
 
 void GwMeshCoordinator::pushElectricalFaultAlert(const GwElectricalFaultAlert &ev) {
