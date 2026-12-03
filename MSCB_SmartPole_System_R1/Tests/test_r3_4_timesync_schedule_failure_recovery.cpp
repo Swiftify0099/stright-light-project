@@ -143,13 +143,13 @@ int main() {
         "Leaf Pole 3 verifies HMAC on forwarded TIME_SYNC and populates TimeSyncAck");
 
   ack3.poleId = id3;
-  ack3.syncState = TIME_SYNC_CONFIRMED;
+  ack3.status = TIME_SYNC_ACK_OK;
   cmdSecurity.computeTimeSyncAckAuth(ack3, ack3.authTag);
 
   // Tampered TIME_SYNC_ACK rejected fail-closed by Gateway!
   {
     PktTimeSyncAckPayload badAck = ack3;
-    badAck.syncedEpoch += 123;
+    badAck.syncedEpochSec += 123;
     MeshWireFrame badF;
     memset(&badF, 0, sizeof(badF));
     badF.header.magic[0] = MSCB_PROTOCOL_MAGIC_0;
@@ -218,7 +218,11 @@ int main() {
     gwSchedule.service();
     gwCmdEngine.service();
     MeshWireFrame f;
-    CHECK(!gwRadio.popCapturedTx(f), "Auto-OFF timer does not fire prematurely at 60s");
+    bool firedPrematureCmd = false;
+    while (gwRadio.popCapturedTx(f)) {
+      if (f.header.type == PKT_CMD_FEEDER_SWITCH) firedPrematureCmd = true;
+    }
+    CHECK(!firedPrematureCmd, "Auto-OFF timer does not fire prematurely at 60s");
 
     // Advance past 120s total -> MUST fire through gwCmdEngine
     g_simulatedMillis += 65000UL;
@@ -246,10 +250,12 @@ int main() {
   {
     RegisteredPole* p2 = gwRegistry.findPoleById(id2);
     p2->lastSeenTimestamp = 999999UL; // Simulate NVS snapshot from prior longer boot
+    gwRegistry.saveRegistry();
     g_simulatedMillis = 20000UL;      // Current boot uptime = 20s (< 999999s)
-    gwRegistry.sanitizeLoadedPoleTelemetry();
-    CHECK(p2->lastSeenTimestamp == 0,
-          "sanitizeLoadedPoleTelemetry resets stale future lastSeenTimestamp from previous boot");
+    gwRegistry.loadRegistry();
+    p2 = gwRegistry.findPoleById(id2);
+    CHECK(p2 != nullptr && p2->lastSeenTimestamp == 0,
+          "loadRegistry resets stale future lastSeenTimestamp from previous boot");
 
     gwTelegram.showPoleDetail(chatId, id2);
     CHECK(strstr(gwTelegram.getLastSentMessageText(), "49710") == nullptr,

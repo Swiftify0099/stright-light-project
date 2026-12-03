@@ -190,7 +190,14 @@ int main() {
               resMask.count == 1 && resMask.nodes[0].expectedMask == 0x08,
           "CMD_TARGET_POLE_FEEDER_MASK filters out deactivated feeders cleanly");
     gwCmdEngine.onFeederAck(PktFeederAckPayload{}); // no-op safety
-    gwMesh.clearCompletedCommands();
+    g_simulatedMillis += 15000UL;
+    gwCmdEngine.service();
+    {
+      GwSingleCommandResult drSr;
+      while (gwCmdEngine.pollSingleResult(drSr)) {}
+      GwTrackedCommand drTc;
+      while (gwMesh.pollCompletedCommand(drTc)) {}
+    }
     // Complete it cleanly via injected ACK
     gwRadio.clearCapturedTx();
     gwCmdEngine.submitRequest(rMask, nullptr, 0, &resMask);
@@ -369,10 +376,14 @@ int main() {
     CHECK(gwCmdEngine.submitRequest(rEmerg) && gwCmdEngine.isBatchActive() &&
               gwCmdEngine.getActiveBatch().targetKind == CMD_TARGET_EMERGENCY_OFF,
           "EMERGENCY_OFF preempts active ON batch cleanly");
-    g_simulatedMillis += 20000UL;
-    for (int s = 0; s < 10; s++) { g_simulatedMillis += 2000UL; gwCmdEngine.service(); }
+    g_simulatedMillis += 12000UL;
+    for (int s = 0; s < 40 && gwCmdEngine.isBatchActive(); s++) {
+      g_simulatedMillis += 2000UL;
+      gwCmdEngine.service();
+    }
     GwCommandBatchSummary emDone;
     gwCmdEngine.pollCompletedBatch(emDone);
+    CHECK(!gwCmdEngine.isBatchActive(), "Preempting EMERGENCY_OFF batch completed cleanly");
     gwRegistry.setFeederStatus(id6, 1, FEEDER_STATUS_ACTIVE);
   }
 
@@ -384,7 +395,7 @@ int main() {
               gwNetworkQueue.isInProgress() &&
               gwNetworkQueue.getTotalPoles() == 5,
           "GwNetworkQueue wrapper starts batch inside unified gwCmdEngine");
-    const GwBatchPoleTask* task0 = gwNetworkQueue.getTask(0);
+    const NetworkPoleTask* task0 = gwNetworkQueue.getTask(0);
     CHECK(task0 != nullptr && task0->seqNumber > 0,
           "GwNetworkQueue::getTask exposes dispatched sequence from gwCmdEngine");
     PktFeederAckPayload a;

@@ -64,7 +64,8 @@ int main() {
       0xD1, 0xD2, 0xD3, 0xD4, 0xD5, 0xD6, 0xD7, 0xD8};
   cmdSecurity.provisionKey(key, sizeof(key), 1);
 
-  // Boot Gateway stack
+  // Boot Gateway stack (replayProtector already initialized via gwMesh.begin() storage)
+  replayProtector.init();
   gwRadio.begin();
   gwRadio.setRadioDetected(true);
   gwRegistry.begin();
@@ -120,7 +121,6 @@ int main() {
   poleMesh.begin();
   poleTimeMgr.begin();
   poleFeederMgr.begin();
-  replayDefense.init();
 
   PktRegisterRequestPayload j3;
   memset(&j3, 0, sizeof(j3));
@@ -147,7 +147,7 @@ int main() {
   poleMesh.setNodeIdentity(id3, id2, 2);
   poleMesh.updateNeighborsFromBeacon(id2, 1, MSCB_GATEWAY_NODE_ID, -68, 8);
   poleMesh.selectBestParents();
-  replayDefense.registerNewSession(id3, 0x51000003UL, cmdSecurity.getActiveKeyEpoch(), 0);
+  replayProtector.registerNewSession(id3, 0x51000003UL, cmdSecurity.getActiveKeyEpoch(), 0);
 
   // Sync Pole 3 clock via GW -> Sub-GW -> Leaf-3 TIME_SYNC frame
   gwRadio.clearCapturedTx();
@@ -168,6 +168,41 @@ int main() {
   CHECK(poleTimeMgr.processTimeSyncPayload(tsPay, &tsAck) && poleTimeMgr.isTimeSynced(),
         "Leaf Pole 3 authenticated TIME_SYNC across 2 hops");
 
+  // Route Leaf Pole 3's signed TIME_SYNC_ACK uplink through Sub-GW 0x0002 -> Gateway
+  // so Sub-GW learns reverse child breadcrumb for 0x0003 and Gateway confirms sync!
+  {
+    tsAck.poleId = id3;
+    tsAck.status = TIME_SYNC_ACK_OK;
+    cmdSecurity.computeTimeSyncAckAuth(tsAck, tsAck.authTag);
+    MeshWireFrame tsUp, tsToGw;
+    memset(&tsUp, 0, sizeof(tsUp));
+    tsUp.header.magic[0] = MSCB_PROTOCOL_MAGIC_0;
+    tsUp.header.magic[1] = MSCB_PROTOCOL_MAGIC_1;
+    tsUp.header.version = MSCB_PROTOCOL_VERSION;
+    tsUp.header.type = PKT_CMD_TIME_SYNC_ACK;
+    tsUp.header.srcAddress = id3;
+    tsUp.header.dstAddress = MSCB_GATEWAY_NODE_ID;
+    tsUp.header.nextHop = id2;
+    tsUp.header.previousHopAddress = id3;
+    tsUp.header.maxHops = 6;
+    tsUp.header.seqNumber = 101;
+    tsUp.header.payloadLen = sizeof(tsAck);
+    memcpy(tsUp.payload, &tsAck, sizeof(tsAck));
+    tsUp.header.hopAuthToken = cmdSecurity.computeFrameHopAuthToken(tsUp);
+    bool tsFwd = false;
+    CHECK(subGwRouter.handleReceivedWireFrame(tsUp, -68, 8, tsToGw, tsFwd) && tsFwd &&
+              gwMesh.processIncomingWireFrame(tsToGw, -62, 10) &&
+              gwSchedule.getPoleTimeSyncState(id3) == TIME_SYNC_CONFIRMED,
+          "Leaf Pole 3 signed TIME_SYNC_ACK routed via Sub-GW 0x0002 -> Gateway");
+  }
+
+  // Drain any queued registration confirmation notifications before testing command flow
+  for (int i = 0; i < 6; i++) {
+    g_simulatedMillis += 5000UL;
+    gwTelegram.service();
+  }
+  gwTelegram.resetNotificationQueue();
+
   // ------------------------------------------------------------------
   // End-to-End Wired Feeder Command: Telegram F_SET:3:2:1 -> Leaf-3 -> Reverse ACK -> Telegram Result
   // ------------------------------------------------------------------
@@ -176,8 +211,8 @@ int main() {
   gwTelegram.clearLastSent();
 
   gwTelegram.handleCallback(chatId, "F_SET:3:2:1", chatId, false);
-  CHECK(strstr(gwTelegram.getLastSentMessageText(), "F2") != nullptr ||
-            strstr(gwTelegram.getLastSentMessageText(), "Feeder") != nullptr,
+  CHECK(strstr(gwTelegram.getLastSentMessageText(), "FEEDER SELECTOR") != nullptr ||
+            strstr(gwTelegram.getLastSentKeyboardJson(), "F2:") != nullptr,
         "Telegram dispatched command and rendered waiting dashboard");
 
   MeshWireFrame gwOut;
@@ -204,40 +239,45 @@ int main() {
   CHECK(rxCmd.feederId == 2 && rxCmd.groupMask == 0x00 && rxCmd.commandAction == 1,
         "Decoded wire payload cleanly: feederId=2, groupMask=0x00, action=ON");
 
+  // Under Production Lock (MSCB_RELAYS_LOCKED_DISABLED == 1), ON returns false after safety refusal
+  // and emits progression ACKs: RECEIVED -> ACCEPTED -> FEEDER_ACK_REJECTED_LOCKED.
   bool procOk = poleFeederMgr.processCommandPayload(rxCmd);
-  CHECK(procOk, "Leaf Pole PoleFeederManager verified HMAC + replay + time sync");
+  CHECK(!procOk, "Leaf Pole PoleFeederManager verified HMAC + replay + time sync and refused ON under production lock");
 
-  // PoleFeederManager transmitted PKT_CMD_FEEDER_ACK uplink to parent Sub-GW 0x0002
+  // Forward ALL uplink PKT_CMD_FEEDER_ACK progression frames from Leaf-3 -> Sub-GW-2 -> Gateway
   MeshWireFrame poleAckTx;
-  bool gotAckFrame = false;
+  bool gotTerminalLocked = false;
+  bool allAckReverseOk = true;
+  int ackFramesCount = 0;
   while (poleRadio.popCapturedTx(poleAckTx)) {
-    if (poleAckTx.header.type == PKT_CMD_FEEDER_ACK) {
-      gotAckFrame = true;
-      break;
+    if (poleAckTx.header.type != PKT_CMD_FEEDER_ACK) continue;
+    ackFramesCount++;
+    if (poleAckTx.header.dstAddress != MSCB_GATEWAY_NODE_ID ||
+        poleAckTx.header.nextHop != id2) {
+      allAckReverseOk = false;
+    }
+    PktFeederAckPayload sentAckPay;
+    memcpy(&sentAckPay, poleAckTx.payload, sizeof(sentAckPay));
+    if (sentAckPay.ackState == FEEDER_ACK_REJECTED_LOCKED &&
+        !poleActuators.isRelayCommandedOn(1)) {
+      gotTerminalLocked = true;
+    }
+    MeshWireFrame ackToGw;
+    bool fwdAckUp = false;
+    if (!subGwRouter.handleReceivedWireFrame(poleAckTx, -68, 8, ackToGw, fwdAckUp) ||
+        !fwdAckUp || ackToGw.header.nextHop != MSCB_GATEWAY_NODE_ID ||
+        ackToGw.header.hopCount != 1) {
+      allAckReverseOk = false;
+    } else if (!gwMesh.processIncomingWireFrame(ackToGw, -62, 10)) {
+      allAckReverseOk = false;
     }
   }
-  CHECK(gotAckFrame && poleAckTx.header.dstAddress == MSCB_GATEWAY_NODE_ID &&
-            poleAckTx.header.nextHop == id2,
-        "Leaf Pole 3 transmitted PKT_CMD_FEEDER_ACK via parent Sub-GW 0x0002");
-
-  // Notice: Under production build (MSCB_RELAYS_LOCKED_DISABLED == 1), Leaf Pole MUST return REJECTED_LOCKED!
-  PktFeederAckPayload sentAckPay;
-  memcpy(&sentAckPay, poleAckTx.payload, sizeof(sentAckPay));
-  CHECK(sentAckPay.ackState == FEEDER_ACK_REJECTED_LOCKED &&
-            !poleActuators.isRelayCommandedOn(1),
+  CHECK(ackFramesCount == 3 && allAckReverseOk,
+        "Leaf Pole 3 transmitted & Sub-GW 0x0002 reverse-routed all 3 PKT_CMD_FEEDER_ACK progression frames to Gateway");
+  CHECK(gotTerminalLocked,
         "Production lock enforced on Leaf Pole and reported truthfully as FEEDER_ACK_REJECTED_LOCKED");
 
-  // Reverse Hop: Sub-GW 0x0002 forwards ACK back to Gateway 0x0001
-  MeshWireFrame ackToGw;
-  bool fwdAckUp = false;
-  CHECK(subGwRouter.handleReceivedWireFrame(poleAckTx, -68, 8, ackToGw, fwdAckUp) &&
-            fwdAckUp && ackToGw.header.nextHop == MSCB_GATEWAY_NODE_ID &&
-            ackToGw.header.hopCount == 1,
-        "Sub-GW 0x0002 reverse-routed PKT_CMD_FEEDER_ACK back to Gateway");
-
   gwTelegram.clearLastSent();
-  CHECK(gwMesh.processIncomingWireFrame(ackToGw, -62, 10),
-        "Gateway verified multi-hop PKT_CMD_FEEDER_ACK frame");
   gwCmdEngine.service();
   gwTelegram.service();
   CHECK(strstr(gwTelegram.getLastSentMessageText(), "REJECTED") != nullptr &&
@@ -258,21 +298,28 @@ int main() {
   gwRadio.popCapturedTx(gwOff);
   subGwRouter.handleReceivedWireFrame(gwOff, -62, 10, subOff, subOffFwd);
   memcpy(&rxCmd, subOff.payload, sizeof(rxCmd));
-  poleFeederMgr.processCommandPayload(rxCmd);
+  CHECK(poleFeederMgr.processCommandPayload(rxCmd),
+        "Leaf Pole 3 safely executed OFF even with production lock engaged");
 
   MeshWireFrame offAckPole, offAckGw;
   bool offAckUp = false;
-  bool foundOffAck = false;
+  bool foundTerminalOffAck = false;
+  bool offReverseOk = true;
   while (poleRadio.popCapturedTx(offAckPole)) {
-    if (poleAckTx.header.type == PKT_CMD_FEEDER_ACK && offAckPole.header.type == PKT_CMD_FEEDER_ACK) {
-      foundOffAck = true;
-      break;
+    if (offAckPole.header.type != PKT_CMD_FEEDER_ACK) continue;
+    PktFeederAckPayload offPay;
+    memcpy(&offPay, offAckPole.payload, sizeof(offPay));
+    if (offPay.ackState == FEEDER_ACK_FEEDBACK_NOT_CONNECTED) {
+      foundTerminalOffAck = true;
+    }
+    if (!subGwRouter.handleReceivedWireFrame(offAckPole, -68, 8, offAckGw, offAckUp) ||
+        !offAckUp || !gwMesh.processIncomingWireFrame(offAckGw, -62, 10)) {
+      offReverseOk = false;
     }
   }
-  CHECK(foundOffAck && subGwRouter.handleReceivedWireFrame(offAckPole, -68, 8, offAckGw, offAckUp) && offAckUp,
-        "Multi-hop OFF ACK reverse-forwarded from Leaf-3 -> Sub-GW-2 -> Gateway");
+  CHECK(foundTerminalOffAck && offReverseOk,
+        "Multi-hop OFF progression ACKs reverse-forwarded from Leaf-3 -> Sub-GW-2 -> Gateway");
   gwTelegram.clearLastSent();
-  gwMesh.processIncomingWireFrame(offAckGw, -62, 10);
   gwCmdEngine.service();
   gwTelegram.service();
   CHECK(strstr(gwTelegram.getLastSentMessageText(), "OUTPUT CONFIRMED") != nullptr &&

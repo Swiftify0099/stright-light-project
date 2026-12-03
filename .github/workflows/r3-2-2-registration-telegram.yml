@@ -83,6 +83,13 @@ jobs:
             MSCB_SmartPole_System_R1/Gateway_ESP32S3/GwFirmwareManager.cpp \
             MSCB_SmartPole_System_R1/Gateway_ESP32S3/GwRadioDriver.cpp \
             MSCB_SmartPole_System_R1/Gateway_ESP32S3/GwNetworkQueue.cpp \
+            MSCB_SmartPole_System_R1/Gateway_ESP32S3/GwAuditLog.cpp \
+            MSCB_SmartPole_System_R1/Gateway_ESP32S3/GwCommandTargetResolver.cpp \
+            MSCB_SmartPole_System_R1/Gateway_ESP32S3/GwCommandEngine.cpp \
+            MSCB_SmartPole_System_R1/Gateway_ESP32S3/GwTgParser.cpp \
+            MSCB_SmartPole_System_R1/Gateway_ESP32S3/GwTgMenuBuilder.cpp \
+            MSCB_SmartPole_System_R1/Gateway_ESP32S3/GwTgOutbox.cpp \
+            MSCB_SmartPole_System_R1/Gateway_ESP32S3/GwTgScreens.cpp \
             -o test_r3_2_2
           ./test_r3_2_2
 
@@ -115,6 +122,13 @@ jobs:
             MSCB_SmartPole_System_R1/Gateway_ESP32S3/GwFirmwareManager.cpp \
             MSCB_SmartPole_System_R1/Gateway_ESP32S3/GwRadioDriver.cpp \
             MSCB_SmartPole_System_R1/Gateway_ESP32S3/GwNetworkQueue.cpp \
+            MSCB_SmartPole_System_R1/Gateway_ESP32S3/GwAuditLog.cpp \
+            MSCB_SmartPole_System_R1/Gateway_ESP32S3/GwCommandTargetResolver.cpp \
+            MSCB_SmartPole_System_R1/Gateway_ESP32S3/GwCommandEngine.cpp \
+            MSCB_SmartPole_System_R1/Gateway_ESP32S3/GwTgParser.cpp \
+            MSCB_SmartPole_System_R1/Gateway_ESP32S3/GwTgMenuBuilder.cpp \
+            MSCB_SmartPole_System_R1/Gateway_ESP32S3/GwTgOutbox.cpp \
+            MSCB_SmartPole_System_R1/Gateway_ESP32S3/GwTgScreens.cpp \
             -o test_r3
           ./test_r3
 

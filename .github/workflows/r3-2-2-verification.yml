@@ -74,7 +74,14 @@ jobs:
             ../Gateway_ESP32S3/GwWiFiManager.cpp \
             ../Gateway_ESP32S3/GwFirmwareManager.cpp \
             ../Gateway_ESP32S3/GwRadioDriver.cpp \
-            ../Gateway_ESP32S3/GwNetworkQueue.cpp
+            ../Gateway_ESP32S3/GwNetworkQueue.cpp \
+            ../Gateway_ESP32S3/GwAuditLog.cpp \
+            ../Gateway_ESP32S3/GwCommandTargetResolver.cpp \
+            ../Gateway_ESP32S3/GwCommandEngine.cpp \
+            ../Gateway_ESP32S3/GwTgParser.cpp \
+            ../Gateway_ESP32S3/GwTgMenuBuilder.cpp \
+            ../Gateway_ESP32S3/GwTgOutbox.cpp \
+            ../Gateway_ESP32S3/GwTgScreens.cpp
           ./test_r3
 
       - name: Compile and Run Registration & Telegram Reliability Suite (test_reg - 69 Tests)
@@ -101,7 +108,14 @@ jobs:
             ../Gateway_ESP32S3/GwWiFiManager.cpp \
             ../Gateway_ESP32S3/GwFirmwareManager.cpp \
             ../Gateway_ESP32S3/GwRadioDriver.cpp \
-            ../Gateway_ESP32S3/GwNetworkQueue.cpp
+            ../Gateway_ESP32S3/GwNetworkQueue.cpp \
+            ../Gateway_ESP32S3/GwAuditLog.cpp \
+            ../Gateway_ESP32S3/GwCommandTargetResolver.cpp \
+            ../Gateway_ESP32S3/GwCommandEngine.cpp \
+            ../Gateway_ESP32S3/GwTgParser.cpp \
+            ../Gateway_ESP32S3/GwTgMenuBuilder.cpp \
+            ../Gateway_ESP32S3/GwTgOutbox.cpp \
+            ../Gateway_ESP32S3/GwTgScreens.cpp
           ./test_reg
 
       - name: Compile and Run Production Lock Audit Suite (test_prod - 22 Tests)

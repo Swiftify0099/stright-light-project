@@ -1,10 +1,10 @@
 # 12 — MSCB Smart Pole Automation System: Telegram Bot Administrator Manual
 
 **Document ID**: MSCB-DOC-12  
+**Project**: MSCB Smart Pole System R3.4  
 **Classification**: Operations & Field User Manual  
 **Interface**: Secure Telegram Bot (HTTPS API)  
-**Date**: November 2026  
-**Status**: Authoritative Handover Documentation  
+**Authoritative Reference**: [R3_4_TELEGRAM_BUTTON_MANIFEST.md](file:///c:/Users/panka/OneDrive/Desktop/PS/MSCB_SmartPole_System_R1/Documentation/R3_4_TELEGRAM_BUTTON_MANIFEST.md)  
 
 ---
 
@@ -13,10 +13,9 @@
 The Master Gateway provides an encrypted, mobile-accessible administrative user interface via Telegram. All system management—from dynamic device registration to high-voltage feeder switching—is conducted through interactive inline keyboards.
 
 ### 1.1 Security Policy & Session Management
-- **Single Active Admin**: Only authorized Telegram Chat IDs provisioned during commissioning can interact with the bot. Unauthorized users receive an access denial response.
-- **Inactivity Timeout**: Administrator sessions expire automatically after **15 minutes** of inactivity (`TG_SESSION_TIMEOUT_MS = 900000`).
-- **Sensitive Button Expiration**: High-impact buttons (e.g. Delete Pole, All-Off, Wi-Fi Change) expire after **60 seconds** (`TG_BUTTON_TTL_MS = 60000`).
-- **Rate Limiting**: Commands are capped at **5 requests per 10 seconds** (`TG_RATE_LIMIT_MAX_CMDS = 5`).
+- **Authorized Admin Allowlist**: Only numeric Telegram Chat IDs provisioned during commissioning can interact with the bot. Unauthorized users receive an access denial response and are logged in `GwAuditLog`.
+- **Two-Step Confirmation Expiration**: High-impact confirmation cards (e.g. `F_ON`, `P_ALL_ON`/`P_ALL_OFF`, `SUBGW_EXEC`, `SUBTREE_EXEC`, `ALL:EXEC`, `EMERG:EXEC`, `FDR_GRP_EXEC`, `REM_CONFIRM`, `DEL_CONFIRM`) expire after **120 seconds** (`GW_TG_CONFIRM_EXPIRY_MS = 120000UL`) and are single-use.
+- **Callback Deduplication**: Double-taps within the callback debounce window (`GW_TG_CB_DEBOUNCE_MS`) are suppressed cleanly while dismissing the Telegram spinner via `answerCallbackQuery`.
 
 ---
 
@@ -31,23 +30,21 @@ The Master Gateway provides an encrypted, mobile-accessible administrative user 
 - If your Telegram User ID is in the approved admin registry, the bot initializes your session and displays the welcome banner with system uptime, firmware version (`GW_V10`), and Wi-Fi SSID.
 - If unauthenticated, the bot prompts: `⛔ Access Denied. Contact System Administrator.`
 
-### Workflow 3: Navigating the Main Dashboard
-- Press the `📊 Dashboard` button.
-- Displays network summary: Total Nodes Registered, Online/Offline count, Active Feeders (out of 300), and Global Alarm status.
+### Workflow 3: Navigating the 6-Button Main Menu & Dashboard
+- Send `/start` or `/menu` (or tap `MENU:MAIN`) to view the 6-button Main Menu (`📊 1. Dashboard`, `💡 2. Pole Directory`, `🌲 3. Sub-Gateways`, `🔌 4. Feeder Control`, `📋 5. Registrations`, `⚙️ 6. Settings`).
+- Press `📊 1. Dashboard` (`MENU:DASH`) to view Gateway Wi-Fi/RF/Security health, registered Online/Offline node counts, and Quick Shortcuts.
 
 ### Workflow 4: Discovering New Poles & Pending Queue
-- When an unprovisioned pole powers on, it transmits `JOIN_REQ`.
-- The Gateway automatically sends a Telegram alert:
-  `🆕 UNREGISTERED POLE DETECTED! MAC: A4:CF:12:89:BC:01 | RSSI: -65 dBm`
-- Navigate to `📋 Registrations` from the main menu.
+- When an unprovisioned pole powers on cleanly, it transmits an authenticated join request.
+- The Gateway deduplicates repeat join packets and sends a one-time Telegram notification (`NEW POLE REGISTRATION REQUEST`) with MAC, firmware, RSSI/SNR, and requested parent.
+- Navigate to `📋 5. Registrations` (`MENU:REG:0`) from the Main Menu.
 
 ### Workflow 5: Interactive 4-Step Pole Registration Wizard
-Approval strictly enforces mandatory non-empty Display Name and Installation Location:
-1. Tap `[🚀 Register]` next to the pending device.
-2. **Step 1: Custom Pole Name** — Send text `/reg_name <Custom Name>` (e.g. `/reg_name North Gate High Mast`).
-3. **Step 2: Physical Location** — Send text `/reg_loc <Location>` (e.g. `/reg_loc Ring Road Km 14 Junction`).
-4. **Step 3: Area & Landmark** — Send text `/reg_area <Area> | <Landmark>` (e.g. `/reg_area Sector 9 | Opp. Substation`) or `/reg_skip`.
-5. **Step 4: Review & Final Approval** — Review the summary card with custom feeder names and press `[✅ Confirm & Approve]`. The Gateway allocates a unique Pole ID, binds 6 feeders, provisions cryptographic keys, and issues `JOIN_ACCEPT`.
+Approval strictly enforces mandatory non-empty, non-duplicate Display Name and Installation Location (`GwNodeRegistry::approvePending`):
+1. Tap `📝 Setup & Approve` (`REG:WIZ:<MAC12>`).
+2. **Step 1: Display Name & Step 2: Location** — Reply with text prompts or `/reg_name` / `/reg_loc`.
+3. **Step 3: Parent Selection & Optional Area/GPS** — Choose Gateway or eligible active Sub-Gateway parent (`REG:PAR:<MAC12>:<pid>`), or `REG:SKIP` optional fields.
+4. **Step 4: Confirm & Approve** — Tap `REG:CONFIRM:<MAC12>`. The Gateway persists `POLE_STATUS_PENDING_ACK` and transmits `PKT_REGISTER_RESPONSE`; full `POLE_STATUS_ACTIVE` is confirmed upon the Field Pole's first signed heartbeat (`confirmPoleHandshake`).
 
 ### Workflow 6: Viewing Pole Directory
 - Press `💡 Poles` on the dashboard.
@@ -66,13 +63,12 @@ Approval strictly enforces mandatory non-empty Display Name and Installation Loc
   - `Primary Parent : POLE-0002 (Rank 1, Cost 25)`
   - `Backup Parent  : POLE-0004 (Rank 2, Cost 52, Path Diverse)`
 
-### Workflow 10: Monitoring 3-Phase Bus Voltage
-- Tap `⚡ Voltage Dashboard`.
-- Displays real-time True-RMS bus voltage for Phase R, Phase Y, Phase B, grid frequency (Hz), and phase sequence status (`RYB_NORMAL`). If sensors are offline, displays `DISCONNECTED` (zero synthetic 50Hz/230V data).
+### Workflow 10: Monitoring 3-Phase Bus Voltage & Real Metrology
+- Tap `📈 Live Metrology` (`MENU:VOLT:<pid>`) from a Pole Detail card or `⚡ Voltage` from the Reply Keyboard.
+- Displays hardware telemetry if connected; when no ADS131M08 board or valid reading is present, displays `SENSOR UNAVAILABLE` with zero synthetic `50 Hz` / `230 V` fallback.
 
-### Workflow 11: Monitoring 18-Channel Feeder Current
-- Tap `📈 Current Dashboard`.
-- Select pole to view all 18 current channels (6 Feeders $\times$ 3 Phases R/Y/B). Values display with 0.01A precision.
+### Workflow 11: Monitoring Feeder Current & Auxiliary Status
+- Open `FDR_VIEW:<pid>:<fid>` or inspect `P_SEL:<pid>` to view per-feeder commanded state, Contactor Aux (`FEEDBACK NOT CONNECTED` if unattached), and MCB Aux (`SENSOR UNAVAILABLE` or real trip state).
 
 ### Workflow 12: Inspecting Feeder Dashboard & Explicit Control
 - Navigate to `🔌 Feeders` -> `Select Pole` -> Choose pole from directory.
@@ -86,42 +82,32 @@ Approval strictly enforces mandatory non-empty Display Name and Installation Loc
   - Immediate Telegram pending status sent upon dispatch.
   - Final confirmation sent ONLY upon receiving the cryptographic Field Pole ACK.
 
-### Workflow 13: Per-Pole ALL Feeders Sequential Stagger Control
-- On the selected pole's Feeder Dashboard, press `[⚡ Pole ALL ON]` or `[⭕ Pole ALL OFF]`.
-- The Field Pole switches feeders F1 through F6 sequentially with 500 ms inrush intervals.
-- The Gateway aggregates all 6 expected responses (Mask `0x3F`).
-- Telegram truthfully displays per-feeder outcome and overall verdict (`ALL 6 CONFIRMED` or `PARTIAL SUCCESS (X/6)`).
+### Workflow 13: Per-Pole ALL Feeders & Logical Feeder Groups
+- On `P_SEL:<pid>`, press `P_ALL_ON_CONFIRM:<pid>` -> `P_ALL_ON:<pid>` or `P_ALL_OFF_CONFIRM:<pid>` -> `P_ALL_OFF:<pid>` (6-feeder stagger with mask `0x3F` via `GwCommandEngine`).
+- Under `MENU:FGRP`, tap `FDR_GRP_VIEW:<fid>` -> `FDR_GRP_CONF:<fid>:<0|1>` -> `FDR_GRP_EXEC:<fid>:<0|1>` to toggle a single logical circuit (`F1..F6`) across active poles.
 
-### Workflow 14: Network-Wide ALL Feeders Control (Up to 50 Poles)
-- From the main Feeder Menu, press `[⚡ ALL POLES ALL ON]` or `[⭕ ALL POLES ALL OFF]`.
-- The Gateway initiates a rate-limited batch queue (`GwNetworkQueue`):
-  - Up to 50 poles (300 feeders) tracked.
-  - At most 3 concurrent in-flight commands.
-  - Periodic progress updates sent to Telegram.
-  - Comprehensive final summary: Total targeted, fully confirmed, partial, and failed poles.
-- Option to select timed auto-off countdown: `[1 Hour]`, `[2 Hours]`, `[4 Hours]`.
+### Workflow 14: Network-Wide ALL Feeders Control & Emergency Preempt
+- Under `MENU:ALLCTRL`, tap `ALL:CONFIRM:<0|1>` -> `ALL:EXEC:<0|1>` (`CMD_TARGET_ALL_ACTIVE_POLES` via `GwCommandEngine` + `GwNetworkQueue` facade).
+- Tap `EMERG:CONF` -> `EMERG:EXEC` (or `/emerg_off`) for `CMD_TARGET_EMERGENCY_OFF`, which cancels any active ON batch and frees tracked mesh slots immediately (`releaseTrackedCommandSeq`) before dispatching priority OFF across all active poles.
 
-### Workflow 14: Executing Group Control
-- Tap `👥 Group Control`.
-- Select target feeder mask (e.g. All Street Lights across Pole Cluster).
-- Gateway dispatches staggered switching commands (500ms delay between actuations).
+### Workflow 15: Sub-Gateway Local Relays vs. Complete Attached Subtree
+- From Main Menu `🌲 3. Sub-Gateways` (`MENU:SUBGW:0`), open a Sub-Gateway (`SUBGW_SEL:<pid>`).
+- **Local Physical Relays Only**: `SUBGW_CONF:<pid>:<0|1>` -> `SUBGW_EXEC:<pid>:<0|1>` (or `/subgw_on <pid>`, `/subgw_off <pid>`) controls only that node's `F1..F6`.
+- **Complete Attached Subtree (Root + Descendants)**: `SUBTREE_CONF:<pid>:<0|1>` -> `SUBTREE_EXEC:<pid>:<0|1>` (or `/subtree_on <pid>`, `/subtree_off <pid>`) resolves a cycle-safe BFS hierarchy via `GwCommandTargetResolver` and dispatches through `GwCommandEngine`.
 
-### Workflow 15: All-Pole Master Control
-- Tap `🌐 All Poles Control`.
-- Select `[🚨 EMERGENCY ALL OFF]` to de-energize all 300 feeders simultaneously in 0 ms.
+### Workflow 16: Mesh Time Sync & Feeder Scheduling
+- Under `MENU:SCHED`, open `MENU:TIMESYNC` and tap `TIMESYNC:EXEC` to broadcast signed `PKT_CMD_TIME_SYNC` and track `PKT_CMD_TIME_SYNC_ACK` per pole.
+- Tap `SCHED:CHOOSE:0` -> `SCHED:P:<pid>` -> `SCHED:FDRS:<pid>:<pg>` (2-page 6-button layout) -> `SCHED:F:<pid>:<fid>` to arm monotonic Auto-OFF countdowns or NTP-gated IST daily ON/OFF schedules (dispatched via `GwCommandEngine`).
 
-### Workflow 16: Deactivating a Feeder (Maintenance Mode)
-- In Feeder Detail screen, press `[🔒 Deactivate Feeder]`.
-- Locks relay open in hardware; feeder will reject all automated schedules and group switching until reactivated.
+### Workflow 17: Temporary Remove, Permanent Revocation & Authenticated Restore
+- From `POLE_MANAGE:<pid>` or `MENU:DEL`, choose `DEL_PROMPT:<pid>`:
+  - **Temporary Detach (`REM_PROMPT:<pid>` -> `REM_CONFIRM:<pid>`)**: Migrates child poles, sends `PKT_CMD_DETACH_POLE`, does **not** blacklist MAC, permits clean re-enrolment.
+  - **Permanent Revoke (`REV_PROMPT:<pid>` -> `DEL_CONFIRM:<pid>`)**: Appends CRC32-protected `PermanentRevocationRecord`, migrates child poles, blacklists MAC.
+- From `MENU:REVOKED`, select `RST:SEL:<MAC12>` -> `RST:CONF:<MAC12>:<0|1>` to issue an authenticated 3-way restore challenge (`PKT_CMD_RESTORE_CHALLENGE` -> `RESTORE_ACK` -> `RESTORE_COMPLETE`).
 
-### Workflow 17: Permanent Pole Deletion
-- Tap `🗑️ Delete Pole` in the Pole Settings menu.
-- Bot displays confirmation warning: `⚠️ Confirm permanent deletion of POLE-0005?`
-- Press `[🔴 CONFIRM DELETE]`. Gateway triggers Two-Phase Commit revocation and blacklists the hardware MAC.
-
-### Workflow 18: Viewing Revocation History
-- Tap `📜 Revocation History`.
-- Lists blacklisted MAC addresses, revocation transaction UUIDs, and decommission dates.
+### Workflow 18: Parent Reassignment & Production Lock Notice
+- From `MENU:PAR` or `POLE_MANAGE:<pid>`, run `PAR_SEL:<pid>:<pg>` -> `PAR_SET:<pid>:<par>` (or `/reassign <pid> <par|gw>`) with cycle and hop validation.
+- While `MSCB_RELAYS_LOCKED_DISABLED == 1` is active in production firmware, ON commands are strictly rejected on Field Poles with `FEEDER_ACK_REJECTED_LOCKED` (relays remain safely de-energized).
 
 ### Workflow 19: Configuring Wi-Fi Credentials
 - Send command `/wifi` or tap `📶 Wi-Fi Settings`.

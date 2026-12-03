@@ -177,6 +177,10 @@ bool GwScheduleManager::broadcastMeshTimeSyncWithStatus() {
   frame.header.hopAuthToken = cmdSecurity.computeFrameHopAuthToken(frame);
 
   bool sent = gwRadio.sendPacket(frame);
+  if (sent) {
+    initialSyncSent = true;
+    lastMeshSyncMs = millis();
+  }
   lastBroadcastSeq = syncPkt.sequenceNumber;
   lastBroadcastEpoch = epoch;
 

@@ -1,7 +1,7 @@
 # Arduino IDE 2.x Configuration & Setup Guide
 
 **Project**: MSCB Smart Pole & Feeder Automation System  
-**Release**: System_R1 (Prompt 06 Modular Architecture)  
+**Release**: MSCB Smart Pole System R3.4 (Modular Command Engine & Telegram Split Architecture)  
 **Author**: Senior ESP32 Embedded Firmware Engineer & Arduino IDE Architect  
 **Date**: November 2026  
 
@@ -129,9 +129,9 @@ Headers in Gateway and Field Pole utilize automated dual-mode resolution:
 
 ---
 
-## 5. Step-by-Step Compilation Verification (R3.3.1 Production)
+## 5. Step-by-Step Compilation Verification (R3.4 Production)
 
-> **Authoritative Production Sketches Only:** Always open `Gateway_ESP32S3/Gateway_ESP32S3.ino` and `FieldPole_ESP32/FieldPole_ESP32.ino`. Legacy parent sketches (`Sender/` and `Resivers/`) are preserved solely for archival reference and must never be compiled or merged with R3.3+ firmware.
+> **Authoritative Production Sketches Only:** Always open `Gateway_ESP32S3/Gateway_ESP32S3.ino` (`37` files incl. modular `GwCommand*`, `GwTg*`, `GwAuditLog.*`) and `FieldPole_ESP32/FieldPole_ESP32.ino` (`25` files). Legacy parent sketches (`Sender/` `64` files and `Resivers/` `62` files; see root `LEGACY_ARCHIVE_NOTICE.md`) are preserved bit-identical to `65cccfa7` and must never be compiled or merged with R3.4 firmware.
 
 1. Run the shared library installer: `powershell -ExecutionPolicy Bypass -File .\scripts\install-mscbshared.ps1`
 2. Provision matching private keys in local `Gateway_ESP32S3/GwSecrets.h` and `FieldPole_ESP32/PoleSecrets.h` (copied from `.example`) and validate: `python .\scripts\verify-keys.py`
@@ -140,12 +140,12 @@ Headers in Gateway and Field Pole utilize automated dual-mode resolution:
    - Open `MSCB_SmartPole_System_R1/Gateway_ESP32S3/Gateway_ESP32S3.ino`.
    - Under **Tools -> Board**, select `ESP32S3 Dev Module`.
    - Ensure **PSRAM** is set to `OPI PSRAM` and **Flash Size** to `16MB`.
-   - Click **Verify (Ctrl+R)**. Compilation must conclude with exit code 0 (~1.27 MB on `app3M_fat9M_16MB`).
+   - Click **Verify (Ctrl+R)**. Observed R3.4 `--clean` `arduino-cli` size: `1,307,148` bytes flash (`99%` of default `1,310,720` B limit), `172,780` bytes RAM (`52%`); `app3M_fat9M_16MB` is recommended on hardware for OTA headroom.
 5. **Verify Field Pole Target**:
    - Open `MSCB_SmartPole_System_R1/FieldPole_ESP32/FieldPole_ESP32.ino`.
    - Under **Tools -> Board**, select `ESP32 Dev Module`.
    - Ensure **PSRAM** is set to `Disabled` and **Flash Size** to `4MB`.
-   - Click **Verify (Ctrl+R)**. Compilation must conclude with exit code 0 (~432 KB on `default` 4MB partition).
+   - Click **Verify (Ctrl+R)**. Observed R3.4 `arduino-cli` size: `448,657` bytes flash (`34%` of `1,310,720` B), `33,688` bytes RAM (`10%`).
 
 ---
 
@@ -155,4 +155,4 @@ Headers in Gateway and Field Pole utilize automated dual-mode resolution:
 | :--- | :--- | :--- |
 | `fatal error: CommandSecurity.h: No such file or directory` | `MSCBShared` not installed in Arduino libraries | Run `.\scripts\install-mscbshared.ps1` and restart Arduino IDE |
 | `undefined reference to cmdSecurity` | `#include <CommandSecurity.h>` not parsed by Arduino preprocessor | Ensure `#include <CommandSecurity.h>` is present in `.ino` and library is installed |
-| `fatal error: mbedtls/sha256.h: No such file or directory` | ESP32 Core upgraded to 4.x where MbedTLS paths changed | Downgrade ESP32 Board Package to verified Core **3.3.11** |
+| `fatal error: ...: Invalid argument` or `mbedtls` mismatch | Stale incremental Arduino build cache or older core path mismatch | Run `arduino-cli compile --clean` (verified with `esp32:esp32 4.0.0`) or use CI-pinned Core **3.3.11** |

@@ -1,0 +1,105 @@
+name: MSCB R3.4 Complete System Verification CI
+
+on:
+  push:
+    branches:
+      - r3.4-complete-system-functional-repair
+  pull_request:
+    branches:
+      - r3.4-complete-system-functional-repair
+
+jobs:
+  verify-protected-directories:
+    name: Verify Legacy Archives Untouched
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Check Sender/ and Resivers/ vs baseline 65cccfa7
+        run: |
+          BASE_COMMIT="65cccfa715d9d4f85ee829b1ab7c343e5093007c"
+          DIFF_FILES=$(git diff --name-only "$BASE_COMMIT" HEAD)
+          if echo "$DIFF_FILES" | grep -E '^Sender/|^Resivers/'; then
+            echo "ERROR: Protected legacy directories Sender/ or Resivers/ were modified!"
+            exit 1
+          fi
+          echo "SUCCESS: Sender/ and Resivers/ are bit-identical to baseline $BASE_COMMIT."
+
+  native-r34-suites:
+    name: Native C++ R3.4 & Regression Suites
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install build tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential g++
+
+      - name: Run R3.4 E2E, Production Lock, Registration, R3, and R4 Suites
+        run: |
+          cd MSCB_SmartPole_System_R1
+          SRCS="MSCBShared/CommandSecurity.cpp MSCBShared/ReplayProtection.cpp \
+            FieldPole_ESP32/PoleStorageManager.cpp FieldPole_ESP32/PoleActuators.cpp \
+            FieldPole_ESP32/PoleMeshRouter.cpp FieldPole_ESP32/PoleFeederManager.cpp \
+            FieldPole_ESP32/PoleMetrology.cpp FieldPole_ESP32/PoleTimeManager.cpp \
+            FieldPole_ESP32/PoleRegistrationClient.cpp FieldPole_ESP32/PoleRadioDriver.cpp \
+            FieldPole_ESP32/PoleHeartbeatSender.cpp \
+            Gateway_ESP32S3/GwNodeRegistry.cpp Gateway_ESP32S3/GwHeartbeatMonitor.cpp \
+            Gateway_ESP32S3/GwMeshCoordinator.cpp Gateway_ESP32S3/GwTelegramBot.cpp \
+            Gateway_ESP32S3/GwScheduleManager.cpp Gateway_ESP32S3/GwWiFiManager.cpp \
+            Gateway_ESP32S3/GwFirmwareManager.cpp Gateway_ESP32S3/GwRadioDriver.cpp \
+            Gateway_ESP32S3/GwNetworkQueue.cpp Gateway_ESP32S3/GwAuditLog.cpp \
+            Gateway_ESP32S3/GwCommandTargetResolver.cpp Gateway_ESP32S3/GwCommandEngine.cpp \
+            Gateway_ESP32S3/GwTgParser.cpp Gateway_ESP32S3/GwTgMenuBuilder.cpp \
+            Gateway_ESP32S3/GwTgOutbox.cpp Gateway_ESP32S3/GwTgScreens.cpp"
+          echo '#define ARDUINO_MOCK_IMPLEMENTATION' > /tmp/mock_impl.cpp
+          echo '#include "ArduinoMock.h"' >> /tmp/mock_impl.cpp
+          for t in \
+            Tests/test_r3_4_button_manifest_acceptance.cpp \
+            Tests/test_r3_4_command_engine_subtree_e2e.cpp \
+            Tests/test_r3_4_timesync_schedule_failure_recovery.cpp \
+            Tests/test_r3_4_wire_e2e_pipeline.cpp \
+            Tests/test_r3_real_hardware_functional_repair.cpp \
+            Tests/test_r3_2_2_registration_telegram.cpp \
+            Tests/test_r4_6node_mesh_telegram.cpp \
+            Tests/test_r3_3_1_lifecycle.cpp \
+            Tests/test_r3_3_3_telegram_button_dispatch.cpp; do
+            echo "=== Compiling $t ==="
+            g++ -O2 -std=c++14 -w -I. -ITests -IGateway_ESP32S3 -IFieldPole_ESP32 -IMSCBShared \
+              "$t" /tmp/mock_impl.cpp $SRCS -o /tmp/tbin
+            /tmp/tbin
+          done
+          g++ -O2 -std=c++14 -w -I. -ITests -IGateway_ESP32S3 -IFieldPole_ESP32 -IMSCBShared \
+            Tests/test_r3_2_2_production_lock.cpp FieldPole_ESP32/PoleActuators.cpp \
+            FieldPole_ESP32/PoleStorageManager.cpp -o /tmp/tprod
+          /tmp/tprod
+
+  arduino-cli-builds:
+    name: Dual Arduino CLI Builds (ESP32 & ESP32-S3 Default Partition)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Arduino CLI & ESP32 Core
+        run: |
+          curl -fsSL https://raw.githubusercontent.com/arduino/arduino-cli/master/install.sh | sh
+          sudo mv bin/arduino-cli /usr/local/bin/
+          arduino-cli config init
+          arduino-cli config set board_manager.additional_urls https://espressif.github.io/arduino-esp32/package_esp32_index.json
+          arduino-cli core update-index
+          arduino-cli core install esp32:esp32@3.3.11
+          arduino-cli lib install "UniversalTelegramBot"@1.3.0
+          arduino-cli lib install "ArduinoJson"@7.4.3
+          mkdir -p ~/Arduino/libraries/MSCBShared
+          cp -r MSCB_SmartPole_System_R1/MSCBShared/* ~/Arduino/libraries/MSCBShared/
+
+      - name: Compile Field Pole (ESP32)
+        run: arduino-cli compile --clean --fqbn esp32:esp32:esp32 MSCB_SmartPole_System_R1/FieldPole_ESP32
+
+      - name: Compile Gateway (ESP32-S3 OPI 16M & Default Partition Check)
+        run: |
+          arduino-cli compile --clean --fqbn esp32:esp32:esp32s3:PSRAM=opi,FlashSize=16M MSCB_SmartPole_System_R1/Gateway_ESP32S3
+          arduino-cli compile --clean --fqbn esp32:esp32:esp32s3 MSCB_SmartPole_System_R1/Gateway_ESP32S3

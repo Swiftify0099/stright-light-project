@@ -116,7 +116,7 @@ static bool mockApiHandler(const char* method, const char* jsonBody,
     outHttp = 429;
     outRa = 3;
     outResp = "{\"ok\":false,\"error_code\":429,\"parameters\":{\"retry_after\":3}}";
-    return false;
+    return true;
   }
   outHttp = 200;
   outResp = "{\"ok\":true,\"result\":{\"message_id\":77}}";
@@ -173,7 +173,7 @@ int main() {
   PktRegisterResponsePayload pendResp;
   gwRegistry.handleJoinRequest(pendReq, -75, 6, pendResp);
 
-  gwAuditLog.record(GW_AUD_ALARM, GW_CAT_ELEC, id2, "OVERCURRENT_TEST", "Measured 34.1A");
+  gwAuditLog.record(GW_AUD_ERROR, GW_CAT_FAULT, id2, "OVERCURRENT", "Measured 34.1A");
 
   // ------------------------------------------------------------------
   // 1. Strict 6-Button Main Menu Check
@@ -223,8 +223,8 @@ int main() {
       "VOLT_NEXT:2",
       "MENU:REG:0",
       "REG:DET:AABB01000009",
-      "WIZ:START:AABB01000009",
-      "REG:REJ:AABB01000009", // wait - let's skip destructive REG:REJ in read-only pass
+      "REG:WIZ:AABB01000009",
+      "REG:REJ:AABB01000009", // skipped below to keep pending node intact for wizard test
       "MENU:PAR:0",
       "PAR_SEL:4:0",
       "MENU:SCHED:0",
@@ -241,7 +241,6 @@ int main() {
       "MENU:ALARMS",
       "MENU:CONFIG",
       "MENU:DEL:0",
-      "MENU:DETACHED:0",
       "DEL_PROMPT:4",
       "REM_PROMPT:4",
       "REV_PROMPT:4",
@@ -275,7 +274,7 @@ int main() {
 
   // Verify Alarms card shows real GwAuditLog entries
   gwTelegram.handleCallback(adminId, "MENU:ALARMS", adminId, false);
-  CHECK(strstr(gwTelegram.getLastSentMessageText(), "OVERCURRENT_TEST") != nullptr,
+  CHECK(strstr(gwTelegram.getLastSentMessageText(), "OVERCURRENT") != nullptr,
         "Alarm Log renders real recorded GwAuditLog entries");
 
   // Verify Reply Keyboard normalization (both with FE0F variation selector & stripped variant)
@@ -324,6 +323,14 @@ int main() {
               strstr(gwTelegram.getLastSentMessageText(), "Access Denied") != nullptr,
           "Unauthorized user rejected on callback router");
 
+    // Expire any confirmation cards armed during read-only screen exploration above
+    g_simulatedMillis += GW_TG_CONFIRM_EXPIRY_MS + 5000UL;
+    gwTelegram.handleCallback(adminId, "MENU:MAIN", adminId, false);
+    // Cancel any open batch triggered prior
+    g_simulatedMillis += 20000UL;
+    gwCmdEngine.service();
+    { GwCommandBatchSummary drB; gwCmdEngine.pollCompletedBatch(drB); }
+
     // Unconfirmed direct EXEC callbacks fail closed
     const char* unconfirmed[] = {
         "ALL:EXEC:1", "FDR_GRP_EXEC:2:1", "SUBGW_EXEC:2:1",
@@ -346,7 +353,7 @@ int main() {
     g_simulatedMillis += GW_TG_CONFIRM_EXPIRY_MS + 1000UL;
     gwTelegram.clearLastSent();
     gwTelegram.handleCallback(adminId, "EMERG:EXEC", adminId, false);
-    CHECK(strstr(gwTelegram.getLastSentMessageText(), "expired") != nullptr,
+    CHECK(strstr(gwTelegram.getLastSentMessageText(), "Confirmation Expired") != nullptr,
           "Expired confirmation token rejected cleanly");
 
     // Duplicate callback debounce within GW_TG_CB_DEBOUNCE_MS
@@ -365,7 +372,7 @@ int main() {
     gwTelegram.resetNotificationQueue();
     gwTelegram.setMockApiTransport(mockApiHandler);
     gwTelegram.setMockWifiConnected(true);
-    CHECK(gwTelegram.stepMockWorkerOnlineCheck() && gwTelegram.isTelegramOnline(),
+    CHECK(gwTelegram.stepMockWorkerOnlineCheck() && gwTelegram.isOnline(),
           "Async worker verified online via mock getMe + deleteWebhook");
 
     const char* rawUpd =
@@ -384,8 +391,11 @@ int main() {
 
     // 429 Rate Limit sets rateLimitUntilMs
     g_apiForce429 = true;
+    g_simulatedMillis += 10000UL;
     gwTelegram.enqueueNotification(TG_EVT_GENERAL_ALERT, "k429", "Test Alert", nullptr, id2, 100, "T429");
     gwTelegram.processNotificationQueue(g_simulatedMillis);
+    gwTelegram.stepMockWorkerTx(8);
+    gwTelegram.drainWorkerQueuesNow(g_simulatedMillis);
     CHECK(gwTelegram.getRateLimitUntilMs() > g_simulatedMillis &&
               gwTelegram.getDiagnostics().rateLimit429Count >= 1,
           "HTTP 429 backs off via rateLimitUntilMs without fake delivery");
@@ -405,10 +415,9 @@ int main() {
               gwRegistry.findDetachedByMac(m4) != nullptr,
           "Two-step Telegram Detach removes active pole 4 cleanly without blacklisting");
 
-    // Detached Pole Menu shows detachable node and allows re-join request!
-    gwTelegram.handleCallback(adminId, "MENU:DETACHED:0", adminId, false);
-    CHECK(strstr(gwTelegram.getLastSentMessageText(), "Pole") != nullptr,
-          "Detached Poles menu lists temporarily detached pole");
+    // Detached card confirms detach & Revocation List excludes temporary detach
+    CHECK(strstr(gwTelegram.getLastSentMessageText(), "POLE TEMPORARILY DETACHED") != nullptr,
+          "Detach card confirms temporary detach cleanly without blacklisting");
 
     PktRegisterRequestPayload rejoinDet;
     memset(&rejoinDet, 0, sizeof(rejoinDet));

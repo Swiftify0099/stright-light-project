@@ -1831,6 +1831,18 @@ bool GwMeshCoordinator::pollCompletedCommand(GwTrackedCommand &outCmd) {
   return false;
 }
 
+void GwMeshCoordinator::releaseTrackedCommandSeq(uint32_t seqNumber) {
+  if (seqNumber == 0)
+    return;
+  for (uint8_t i = 0; i < GW_MAX_TRACKED_COMMANDS; i++) {
+    if (trackedCommands[i].inUse && trackedCommands[i].seqNumber == seqNumber) {
+      trackedCommands[i].inUse = false;
+      trackedCommands[i].completed = true;
+      trackedCommands[i].notified = true;
+    }
+  }
+}
+
 bool GwMeshCoordinator::hasActiveTrackedCommandForPole(uint16_t poleId) const {
   for (uint8_t i = 0; i < GW_MAX_TRACKED_COMMANDS; i++) {
     if (trackedCommands[i].inUse && !trackedCommands[i].completed &&

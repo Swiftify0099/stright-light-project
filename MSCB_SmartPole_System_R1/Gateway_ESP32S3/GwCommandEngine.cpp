@@ -369,11 +369,13 @@ void GwCommandEngine::checkTargetTimeouts(uint32_t nowMs) {
     if (t.status == CMD_EXEC_DISPATCHED &&
         (nowMs - t.dispatchTimeMs) >= GW_CMD_TARGET_TIMEOUT_MS) {
       if (t.retries < t.maxRetries) {
+        gwMesh.releaseTrackedCommandSeq(t.seqNumber);
         t.retries++;
         if (dispatchTarget(t, singleSlots[i].sourceTag, singleSlots[i].adminChatId)) {
           continue;
         }
       } else {
+        gwMesh.releaseTrackedCommandSeq(t.seqNumber);
         t.status = t.offlineHint ? CMD_EXEC_UNREACHABLE : CMD_EXEC_TIMEOUT;
       }
       GwSingleCommandResult done;
@@ -394,12 +396,14 @@ void GwCommandEngine::checkTargetTimeouts(uint32_t nowMs) {
     if (t.status == CMD_EXEC_DISPATCHED &&
         (nowMs - t.dispatchTimeMs) >= GW_CMD_TARGET_TIMEOUT_MS) {
       if (t.retries < t.maxRetries) {
+        gwMesh.releaseTrackedCommandSeq(t.seqNumber);
         t.retries++;
         if (dispatchTarget(t, activeBatch.sourceTag, activeBatch.adminChatId)) {
           continue;
         }
         if (batchInFlightCount > 0) batchInFlightCount--;
       } else {
+        gwMesh.releaseTrackedCommandSeq(t.seqNumber);
         if ((t.outputConfirmedMask & t.expectedMask) != 0) {
           t.status = CMD_EXEC_PARTIAL;
         } else {
@@ -463,6 +467,7 @@ void GwCommandEngine::onFeederAck(const PktFeederAckPayload& ack) {
   for (int i = 0; i < GW_CMD_SINGLE_SLOTS; i++) {
     if (!singleSlots[i].active) continue;
     if (applyAckToExec(singleSlots[i].exec, ack)) {
+      gwMesh.releaseTrackedCommandSeq(singleSlots[i].exec.seqNumber);
       GwSingleCommandResult done;
       done.valid       = true;
       done.commandId   = singleSlots[i].commandId;
@@ -480,6 +485,7 @@ void GwCommandEngine::onFeederAck(const PktFeederAckPayload& ack) {
   for (uint8_t i = 0; i < activeBatch.totalTargets; i++) {
     GwCommandTargetExec& t = activeBatch.targets[i];
     if (applyAckToExec(t, ack)) {
+      gwMesh.releaseTrackedCommandSeq(t.seqNumber);
       if (batchInFlightCount > 0) batchInFlightCount--;
       break;
     }
@@ -545,6 +551,7 @@ const GwCommandBatchSummary* GwCommandEngine::peekLastCompletedBatch() const {
 void GwCommandEngine::cancelBatch(const char* reason) {
   if (!batchActive) return;
   for (uint8_t i = 0; i < activeBatch.totalTargets; i++) {
+    gwMesh.releaseTrackedCommandSeq(activeBatch.targets[i].seqNumber);
     if (!commandExecIsTerminal(activeBatch.targets[i].status)) {
       activeBatch.targets[i].status = CMD_EXEC_REJECTED;
     }

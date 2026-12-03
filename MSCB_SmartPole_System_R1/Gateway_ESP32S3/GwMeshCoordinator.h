@@ -169,6 +169,7 @@ public:
 
   // Multi-command Non-blocking Tracking
   bool pollCompletedCommand(GwTrackedCommand &outCmd);
+  void releaseTrackedCommandSeq(uint32_t seqNumber);
   bool hasActiveTrackedCommandForPole(uint16_t poleId) const;
   uint8_t getFreeTrackedCommandSlots() const;
   bool pollElectricalFaultAlert(GwElectricalFaultAlert &outAlert);

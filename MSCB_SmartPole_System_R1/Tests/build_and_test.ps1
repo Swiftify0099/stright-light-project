@@ -63,9 +63,9 @@ $totalPassed = 0
 $totalFailed = 0
 $anyBuildFailed = $false
 
+try {
 foreach ($suite in $testSuites) {
-    Remove-Item $tempBinDir -Recurse -Force -ErrorAction SilentlyContinue
-Write-Host ""
+    Write-Host ""
     Write-Host "══════════════════════════════════════════════════════" -ForegroundColor Cyan
     Write-Host "  BUILD: $($suite.Label)" -ForegroundColor Cyan
     Write-Host "══════════════════════════════════════════════════════" -ForegroundColor Cyan
@@ -81,7 +81,7 @@ Write-Host ""
     }
     Write-Host "Build OK. Running..." -ForegroundColor Green
 
-    $runOut = & "$($suite.Output)" 2>&1
+    $runOut = & $suite.Output 2>&1
     $runOut | Write-Host
 
     # Parse PASSED / FAILED counts from summary line
@@ -91,8 +91,9 @@ Write-Host ""
         $totalPassed += $p; $totalFailed += $f
     }
 }
-
-Remove-Item $tempBinDir -Recurse -Force -ErrorAction SilentlyContinue
+} finally {
+    Remove-Item $tempBinDir -Recurse -Force -ErrorAction SilentlyContinue
+}
 Write-Host ""
 Write-Host "══════════════════════════════════════════════════════" -ForegroundColor $(if ($totalFailed -eq 0 -and -not $anyBuildFailed) { 'Green' } else { 'Red' })
 Write-Host "  ALL SUITES COMPLETE: $totalPassed PASSED, $totalFailed FAILED" -ForegroundColor $(if ($totalFailed -eq 0 -and -not $anyBuildFailed) { 'Green' } else { 'Red' })

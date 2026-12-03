@@ -88,10 +88,12 @@ After running the installer, reload Arduino IDE (`Ctrl+Shift+P` $\rightarrow$ `R
 
 ---
 
-## 3. Authoritative R3.3.1 Production Sketches & Build Configurations
+## 3. Authoritative R3.4 Production Sketches & Build Configurations
 
-> **IMPORTANT ARCHITECTURE RULE:** Only compile and flash the modular R3.3+ production sketches inside `MSCB_SmartPole_System_R1/`. Legacy directories `Sender/` and `Resivers/` are preserved strictly as historical baselines and must **NOT** be uploaded for R3.3+ operation or combined with R3.3+ modules.  
+> **IMPORTANT ARCHITECTURE RULE:** Only compile and flash the modular R3.4 production sketches inside `MSCB_SmartPole_System_R1/`. Legacy directories `Sender/` (`64` files) and `Resivers/` (`62` files) are preserved strictly untouched as historical baselines (`LEGACY_ARCHIVE_NOTICE.md`) and must **NOT** be uploaded or combined with `MSCB_SmartPole_System_R1/`.  
 > Before compiling, install `MSCBShared` (`powershell -File .\scripts\install-mscbshared.ps1`), create local `Gateway_ESP32S3/GwSecrets.h` and `FieldPole_ESP32/PoleSecrets.h` from their `.example` templates (matching non-example 32-byte key + epoch, private Wi-Fi & freshly rotated Telegram token), and validate with `python .\scripts\verify-keys.py`.
+>
+> **Authoritative Module Counts**: `Gateway_ESP32S3/` (`37` files including extracted `GwAuditLog.*`, `GwCommandTypes.h`, `GwCommandTargetResolver.*`, `GwCommandEngine.*`, `GwTgParser.*`, `GwTgMenuBuilder.*`, `GwTgOutbox.cpp`, `GwTgScreens.cpp`) | `FieldPole_ESP32/` (`25` files) | `MSCBShared/` (`9` files).
 
 ### 3.1 Gateway Controller (DOIT ESP32-S3-WROOM N16R8)
 
@@ -138,12 +140,12 @@ After running the installer, reload Arduino IDE (`Ctrl+Shift+P` $\rightarrow$ `R
 ## 4. Compilation & Flashing Procedure
 
 ### 4.1 Step-by-Step Build Verification
-1. Launch Arduino IDE 2.3.x.
-2. Select the target R3.3.1 production sketch (`MSCB_SmartPole_System_R1/Gateway_ESP32S3/Gateway_ESP32S3.ino` or `MSCB_SmartPole_System_R1/FieldPole_ESP32/FieldPole_ESP32.ino`).
+1. Launch Arduino IDE 2.3.x or use `arduino-cli` (verified locally with `arduino-cli 1.6.0` + `esp32:esp32 4.0.0`, and in CI with `esp32:esp32 3.3.11`).
+2. Select the target R3.4 production sketch (`MSCB_SmartPole_System_R1/Gateway_ESP32S3/Gateway_ESP32S3.ino` or `MSCB_SmartPole_System_R1/FieldPole_ESP32/FieldPole_ESP32.ino`).
 3. Verify board and menu settings as detailed in Section 3.
-4. Click **Verify** (`Ctrl+R`). The compiler must complete with exit code 0:
-   - `Gateway_ESP32S3`: ~1.27 MB program storage on the `3MB APP` partition (`app3M_fat9M_16MB`).
-   - `FieldPole_ESP32`: ~432 KB program storage on the `Default 4MB` partition.
+4. Click **Verify** (`Ctrl+R`) or compile with `arduino-cli`. Observed `--clean` / verified footprints on `esp32:esp32 4.0.0`:
+   - `Gateway_ESP32S3` (`esp32:esp32:esp32s3:PSRAM=opi,FlashSize=16M`): `1,307,148` bytes flash (`99%` of default `1,310,720`-byte limit) and `172,780` bytes global RAM (`52%`); select `app3M_fat9M_16MB` (`Huge APP / 3MB APP`) on 16MB hardware for OTA / headroom.
+   - `FieldPole_ESP32` (`esp32:esp32:esp32`): `448,657` bytes flash (`34%` of `1,310,720` B) and `33,688` bytes global RAM (`10%`).
 5. Connect target hardware via USB cable.
 6. Select the assigned COM port.
 7. Click **Upload** (`Ctrl+U`).
