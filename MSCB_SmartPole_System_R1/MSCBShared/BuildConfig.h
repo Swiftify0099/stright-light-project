@@ -18,7 +18,9 @@
 #define MSCB_FW_VERSION_MAJOR       1
 #define MSCB_FW_VERSION_MINOR       0
 #define MSCB_FW_VERSION_PATCH       0
-#define MSCB_FW_BUILD_DATE          "2026-11-22"
+// FIX M1: Use compiler-provided macros so the build date is never stale.
+// __DATE__ is e.g. "Nov 28 2026", __TIME__ is e.g. "14:22:00".
+#define MSCB_FW_BUILD_DATE          (__DATE__ " " __TIME__)
 #define MSCB_SYSTEM_NAME            "MSCB Smart Pole & Feeder Automation"
 #define MSCB_SYSTEM_CODENAME        "System_R1"
 
@@ -62,7 +64,36 @@
 //  SAFETY LOCKS & HARDWARE EXECUTION ENFORCEMENT
 // =====================================================================
 #define MSCB_SAFE_BOOT_MODE               1     // 1 = Safe startup mode enabled
-#define MSCB_RELAYS_LOCKED_DISABLED       1     // 1 = Relay drive strictly prohibited by default (isolated DC bench test only when unlocked)
+#if defined(MSCB_BENCH_RELAY_UNLOCK) && (MSCB_BENCH_RELAY_UNLOCK == 1)
+  #ifdef MSCB_RELAYS_LOCKED_DISABLED
+    #undef MSCB_RELAYS_LOCKED_DISABLED
+  #endif
+  #define MSCB_RELAYS_LOCKED_DISABLED     0
+  #ifdef MSCB_COMMISSIONING_LVDC_PROFILE
+    #undef MSCB_COMMISSIONING_LVDC_PROFILE
+  #endif
+  #define MSCB_COMMISSIONING_LVDC_PROFILE 1
+  #ifdef MSCB_BENCH_TEST_PROFILE_ENABLED
+    #undef MSCB_BENCH_TEST_PROFILE_ENABLED
+  #endif
+  #define MSCB_BENCH_TEST_PROFILE_ENABLED 1
+#endif
+#ifndef MSCB_RELAYS_LOCKED_DISABLED
+#define MSCB_RELAYS_LOCKED_DISABLED       1     // 1 = Production relay drive strictly prohibited (isolated DC bench test ONLY in dedicated LVDC build)
+#endif
+#ifndef MSCB_COMMISSIONING_LVDC_PROFILE
+  #define MSCB_COMMISSIONING_LVDC_PROFILE   0     // 0 = Production locked (default fail-closed)
+#endif
+#ifndef MSCB_BENCH_TEST_PROFILE_ENABLED
+  #define MSCB_BENCH_TEST_PROFILE_ENABLED   0     // 0 = Production locked (default fail-closed)
+#endif
+#if defined(MSCB_BENCH_RELAY_UNLOCK) && (MSCB_BENCH_RELAY_UNLOCK == 1)
+  #define MSCB_SAFETY_PROFILE_NAME        "BENCH_RELAY_UNLOCK_DEV_ONLY"
+#elif (MSCB_RELAYS_LOCKED_DISABLED == 0) && (MSCB_COMMISSIONING_LVDC_PROFILE == 1) && (MSCB_BENCH_TEST_PROFILE_ENABLED == 1)
+  #define MSCB_SAFETY_PROFILE_NAME        "LVDC_COMMISSIONING_BENCH_ONLY"
+#else
+  #define MSCB_SAFETY_PROFILE_NAME        "PRODUCTION_LOCKED_PERMANENT"
+#endif
 #define MSCB_SIMULATION_TELEMETRY_ONLY    0     // 0 = Real physical ADC sampling enforced; zero synthetic data allowed!
 
 // =====================================================================
@@ -81,6 +112,20 @@
   #define MSCB_TARGET_IS_ESP32S3          0
   #define MSCB_TARGET_IS_CLASSIC_ESP32    0
   #define MSCB_CURRENT_TARGET_NAME        "Generic / Unknown Target"
+#endif
+
+// =====================================================================
+//  SAFE STRING COPY MACRO
+//  Wraps strncpy to always guarantee null-termination at [sizeof(dst)-1].
+//  Eliminates the class of bugs where strncpy truncates without terminating.
+//  Usage: SAFE_STRCPY(destCharArray, srcCString);
+// =====================================================================
+#ifndef SAFE_STRCPY
+#define SAFE_STRCPY(dst, src) \
+  do { \
+    strncpy((dst), (src), sizeof(dst)); \
+    (dst)[sizeof(dst) - 1] = '\0'; \
+  } while (0)
 #endif
 
 #endif // MSCB_BUILD_CONFIG_H

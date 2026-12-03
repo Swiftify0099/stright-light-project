@@ -49,6 +49,8 @@
 #define MSCB_MAX_TRACKED_NODES       52
 #define MSCB_REPLAY_WINDOW_BITS      64
 #define NVS_COUNTER_BLOCK_SIZE       1000UL
+#define MSCB_RX_REPLAY_MAGIC         0x52585250UL // "RXRP"
+#define MSCB_PERSISTED_RX_SLOTS      8
 
 // Explicit durable 2-Phase Commit states for redundant NVS banks
 enum NonceCommitState : uint32_t {
@@ -66,7 +68,31 @@ struct PersistentNonceRecord {
   uint32_t commitState;              // NonceCommitState: COMMITTED (0x434F4D4D) or PREPARED (0x50524550)
   uint32_t crc32;                    // Record CRC-32 integrity
 };
+
+struct PersistentRxReplayEntry {
+  uint16_t node_id;
+  uint8_t  initialized;
+  uint8_t  reserved;
+  uint32_t current_session_id;
+  uint32_t key_epoch;
+  uint32_t max_seq;
+  uint64_t window_mask;
+};
+
+struct PersistentRxReplayRecord {
+  uint32_t magic;                    // MSCB_RX_REPLAY_MAGIC ("RXRP")
+  uint32_t generation;               // Monotonic write generation counter
+  uint32_t commitState;              // NonceCommitState: PREPARED / COMMITTED
+  uint8_t  entryCount;               // Number of valid entries (0..MSCB_PERSISTED_RX_SLOTS)
+  uint8_t  reserved[3];
+  PersistentRxReplayEntry entries[MSCB_PERSISTED_RX_SLOTS];
+  uint32_t crc32;                    // Record CRC-32 integrity
+};
 #pragma pack(pop)
+
+typedef void (*MscbRxReplaySyncCb)(const PersistentRxReplayRecord *bank0,
+                                   const PersistentRxReplayRecord *bank1,
+                                   void *ctx);
 
 // Node replay tracking state on Receiver (Gateway or Pole)
 struct MscbNodeReplayState {
@@ -108,7 +134,13 @@ public:
   // NIST SP 800-38D Deterministic 96-bit AES-GCM Nonce Construction
   static void constructGcmNonce96(uint16_t senderNodeId, uint16_t keyEpoch, uint64_t monotonicSeq, uint8_t outNonce[12]);
 
-  // Receiver: Anti-Replay Sliding Window & Session Management
+  // Receiver: Persistent Dual-Bank Anti-Replay & Sliding Window Management
+  bool initReceiverStorage(PersistentRxReplayRecord *flashBank0, PersistentRxReplayRecord *flashBank1);
+  bool reprovisionReceiverStorage(PersistentRxReplayRecord *flashBank0, PersistentRxReplayRecord *flashBank1);
+  void setRxSyncCallback(MscbRxReplaySyncCb cb, void *ctx);
+  bool isReceiverStorageReady() const { return rxStorageReady; }
+  bool isReceiverStorageCorrupt() const { return rxStorageCorrupt; }
+
   ReplayCheckResult checkPacket(uint16_t nodeId, uint32_t sessionId, uint32_t keyEpoch, uint32_t seq);
   bool commitPacket(uint16_t nodeId, uint32_t sessionId, uint32_t keyEpoch, uint32_t seq);
   void registerNewSession(uint16_t nodeId, uint32_t newSessionId, uint32_t keyEpoch, uint32_t startSeq);
@@ -119,12 +151,17 @@ public:
   // Power brownout / corruption test hooks
   void simulatePowerLoss();
   void simulateNvsCorruption(bool bank0, bool bank1);
+  void simulateRxPowerLoss();
+  void simulateRxNvsCorruption(bool bank0, bool bank1);
   void simulateFactoryReset();
 
 private:
   int findOrAllocateIndex(uint16_t nodeId);
   uint32_t calculateCrc32(const uint8_t *data, size_t len) const;
   bool commitCeilingToNvs(uint32_t newCeiling);
+  bool commitRxToNvs();
+  void populateFromRxRecord(const PersistentRxReplayRecord *rec);
+  bool isRxRecordBlank(const PersistentRxReplayRecord *rec) const;
 
   MscbNodeReplayState table[MSCB_MAX_TRACKED_NODES];
 
@@ -136,6 +173,14 @@ private:
   PersistentNonceRecord *nvsBank1;
   bool     transmitterStorageReady;
   bool     reprovisionRequired;
+
+  // Receiver persistent state
+  PersistentRxReplayRecord *rxNvsBank0;
+  PersistentRxReplayRecord *rxNvsBank1;
+  bool     rxStorageReady;
+  bool     rxStorageCorrupt;
+  MscbRxReplaySyncCb rxSyncCb;
+  void    *rxSyncCtx;
 };
 
 extern ReplayProtection replayProtector;

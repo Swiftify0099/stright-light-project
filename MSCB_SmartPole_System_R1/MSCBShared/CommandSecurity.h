@@ -73,7 +73,8 @@ enum CommandAuthResult : uint8_t {
   AUTH_ERR_COMMAND_EXPIRED     = 5, // Absolute expiry timestamp exceeded
   AUTH_ERR_REPLAY_DETECTED     = 6, // Sequence number already seen or outside sliding window
   AUTH_ERR_HMAC_INVALID        = 7, // Cryptographic signature mismatch
-  AUTH_ERR_OVERFLOW_SATURATION = 8  // Sequence counter reached 32-bit limit
+  AUTH_ERR_OVERFLOW_SATURATION = 8, // Sequence counter reached 32-bit limit
+  AUTH_ERR_TIME_UNSYNCED       = 9  // Unsynchronized clock: real epoch unavailable
 };
 
 inline const char* commandAuthResultToString(CommandAuthResult res) {
@@ -87,6 +88,7 @@ inline const char* commandAuthResultToString(CommandAuthResult res) {
     case AUTH_ERR_REPLAY_DETECTED:     return "REPLAY_DETECTED_OR_OUT_OF_WINDOW";
     case AUTH_ERR_HMAC_INVALID:        return "HMAC_INTEGRITY_MISMATCH";
     case AUTH_ERR_OVERFLOW_SATURATION: return "NONCE_COUNTER_SATURATED";
+    case AUTH_ERR_TIME_UNSYNCED:       return "TIME_UNSYNCED_FAIL_CLOSED";
     default:                           return "UNKNOWN_AUTH_ERROR";
   }
 }
@@ -98,6 +100,7 @@ public:
   // Secure Key Provisioning (Fails Closed if not provisioned)
   bool provisionKey(const uint8_t *keyBytes, size_t keyLen, uint32_t epoch);
   bool isKeyProvisioned() const { return keyProvisioned; }
+  bool isUsingExampleKey() const;
   uint32_t getActiveKeyEpoch() const { return activeKeyEpoch; }
   void revokeKey(); // Clears key from memory, locks out all operations
 
@@ -118,6 +121,159 @@ public:
     uint16_t localNodeId,
     uint32_t currentEpochSec // Absolute UTC Unix timestamp (NEVER millis()!)
   );
+
+  // Authenticated Time Synchronization
+  bool createTimeSyncPacket(uint32_t epochSec, PktTimeSyncPayload &outPkt);
+  bool verifyTimeSyncPacket(const PktTimeSyncPayload &pkt);
+
+  // Authenticated Revocation Envelope (Gateway / Pole)
+  bool createRevokeCommand(
+    uint16_t targetPoleId,
+    const uint8_t mac[6],
+    const char* txId,
+    const char* reason,
+    uint32_t currentEpochSec,
+    uint32_t expiryEpochSec,
+    PktRevokeCmdPayload &outPkt
+  );
+  CommandAuthResult verifyRevokeCommand(
+    const PktRevokeCmdPayload &pkt,
+    uint16_t localNodeId,
+    const uint8_t localMac[6],
+    uint32_t currentEpochSec
+  );
+
+  // Hop-Level Immediate-Transmitter Authentication (R3.2.2 P0)
+  uint32_t computeHopAuthToken(uint16_t prevHop, uint16_t nextHop, uint16_t seq, uint8_t type) const;
+  bool verifyHopAuthToken(uint16_t prevHop, uint16_t nextHop, uint16_t seq, uint8_t type, uint32_t token) const;
+  uint32_t computeFrameHopAuthToken(const MeshWireFrame &frame) const;
+  bool verifyFrameHopAuthToken(const MeshWireFrame &frame) const;
+
+  // Registration Authentication (R3.2.2 P0)
+  bool computeRegisterRequestAuth(
+    const PktRegisterRequestPayload &req,
+    uint8_t outAuthTag[16]
+  ) const;
+  bool verifyRegisterRequestAuth(
+    const PktRegisterRequestPayload &req
+  ) const;
+  bool computeRegisterResponseAuth(
+    const PktRegisterResponsePayload &resp,
+    uint8_t outAuthTag[16]
+  ) const;
+  bool verifyRegisterResponseAuth(
+    const PktRegisterResponsePayload &resp
+  ) const;
+
+  // Heartbeat Authentication (R3.2.2 P0)
+  bool computeHeartbeatAuth(
+    const PktHeartbeatPingPayload &hb,
+    uint8_t outAuthTag[16]
+  ) const;
+  bool verifyHeartbeatAuth(
+    const PktHeartbeatPingPayload &hb
+  ) const;
+
+  // Revoke ACK & Revoked Reappear Authentication (R3.3.1)
+  bool computeRevokeAckAuth(
+    const PktRevokeAckPayload &ack,
+    uint8_t outAuthTag[32]
+  ) const;
+  bool verifyRevokeAckAuth(
+    const PktRevokeAckPayload &ack
+  ) const;
+  bool computeRevokedReappearAuth(
+    const PktRevokedReappearPayload &pkt,
+    uint8_t outAuthTag[16]
+  ) const;
+  bool verifyRevokedReappearAuth(
+    const PktRevokedReappearPayload &pkt
+  ) const;
+
+  // Temporary Detach Command & ACK Authentication (R3.3.1)
+  bool createDetachCommand(
+    uint16_t targetPoleId,
+    const uint8_t mac[6],
+    const char* reason,
+    uint32_t currentEpochSec,
+    uint32_t expiryEpochSec,
+    PktDetachCmdPayload &outPkt
+  );
+  CommandAuthResult verifyDetachCommand(
+    const PktDetachCmdPayload &pkt,
+    uint16_t localNodeId,
+    const uint8_t localMac[6],
+    uint32_t currentEpochSec
+  );
+  bool computeDetachAckAuth(
+    const PktDetachAckPayload &ack,
+    uint8_t outAuthTag[32]
+  ) const;
+  bool verifyDetachAckAuth(
+    const PktDetachAckPayload &ack
+  ) const;
+
+  // Authenticated Recovery / Restore 3-Way Handshake (R3.3.1)
+  bool createRestoreChallenge(
+    uint16_t previousPoleId,
+    const uint8_t mac[6],
+    uint32_t sessionToken,
+    uint32_t challengeNonce,
+    uint32_t currentEpochSec,
+    uint32_t expiryEpochSec,
+    PktRestoreChallengePayload &outPkt
+  ) const;
+  CommandAuthResult verifyRestoreChallenge(
+    const PktRestoreChallengePayload &pkt,
+    const uint8_t localMac[6],
+    uint32_t currentEpochSec
+  ) const;
+  bool computeRestoreAckAuth(
+    const PktRestoreAckPayload &ack,
+    uint8_t outAuthTag[32]
+  ) const;
+  bool verifyRestoreAckAuth(
+    const PktRestoreAckPayload &ack
+  ) const;
+  bool createRestoreComplete(
+    uint16_t previousPoleId,
+    const uint8_t mac[6],
+    uint32_t sessionToken,
+    uint32_t challengeNonce,
+    uint8_t status,
+    uint32_t currentEpochSec,
+    PktRestoreCompletePayload &outPkt
+  ) const;
+  CommandAuthResult verifyRestoreComplete(
+    const PktRestoreCompletePayload &pkt,
+    const uint8_t localMac[6]
+  ) const;
+
+  // Gateway-Coordinated Parent Reassignment & ACK Authentication (P6)
+  bool createSetParentCommand(
+    uint16_t targetPoleId,
+    uint16_t newParentId,
+    uint16_t backupParentId,
+    uint8_t  expectedRank,
+    uint8_t  lockHoldSec,
+    uint32_t expiryEpochSec,
+    PktSetParentCmdPayload &outPkt
+  );
+  CommandAuthResult verifySetParentCommand(
+    const PktSetParentCmdPayload &pkt,
+    uint16_t localNodeId,
+    uint32_t currentEpochSec
+  );
+  bool computeSetParentAckAuth(
+    const PktSetParentAckPayload &ack,
+    uint8_t outAuthTag[32]
+  ) const;
+  bool verifySetParentAckAuth(
+    const PktSetParentAckPayload &ack
+  ) const;
+
+  // Non-secret key fingerprint (e.g. CRC16 hex, NEVER prints raw key bytes!)
+  void getKeyFingerprint(char* outBuf, size_t maxLen) const;
 
   // Cryptographic HMAC-SHA256
   static void computeHmacSha256(

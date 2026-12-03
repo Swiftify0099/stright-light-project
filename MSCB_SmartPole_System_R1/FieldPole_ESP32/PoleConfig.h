@@ -11,6 +11,9 @@
 #define POLE_CONFIG_H
 
 #include <Arduino.h>
+#if defined(ARDUINO) && __has_include("PoleSecrets.h")
+  #include "PoleSecrets.h"
+#endif
 #include "PoleBoardPins.h"
 
 // =====================================================================
@@ -21,11 +24,15 @@
   #include "../MSCBShared/NetworkTypes.h"
   #include "../MSCBShared/Protocol.h"
   #include "../MSCBShared/StorageTypes.h"
+  #include "../MSCBShared/CommandSecurity.h"
+  #include "../MSCBShared/ReplayProtection.h"
 #elif __has_include(<BuildConfig.h>)
   #include <BuildConfig.h>
   #include <NetworkTypes.h>
   #include <Protocol.h>
   #include <StorageTypes.h>
+  #include <CommandSecurity.h>
+  #include <ReplayProtection.h>
 #else
   #error "MSCBShared headers not found! Ensure MSCBShared directory is adjacent to sketch or installed in Arduino/libraries."
 #endif
@@ -39,8 +46,9 @@
 //  NODE IDENTIFIER & ADDRESSING
 // =====================================================================
 #define POLE_FIRMWARE_NAME            "MSCB_FieldPole_ESP32"
-#define POLE_DEFAULT_NODE_ADDRESS     0x0002 // Default address for Pole #2 (modifiable via NVS)
-#define POLE_DEFAULT_STRING_ID        "POLE_02"
+#define POLE_DEFAULT_NODE_ADDRESS     0x0002 // Legacy test default ID
+#define POLE_UNASSIGNED_NODE_ADDRESS  0xFFFE // Explicit unassigned address prior to Gateway approval
+#define POLE_DEFAULT_STRING_ID        "POLE_UNASSIGNED"
 
 // =====================================================================
 //  RELAY DRIVE SAFETY SPECIFICATIONS

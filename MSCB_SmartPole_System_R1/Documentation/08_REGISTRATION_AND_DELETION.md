@@ -93,8 +93,14 @@ sequenceDiagram
 1. **Gateway Blacklist**: The Gateway appends the revoked node's physical MAC address to the persistent `revoc` NVS namespace (`MAX_REVOKED_NODES = 50`). Any future `JOIN_REQ` from this hardware is silently rejected without notifying the admin.
 2. **Pole Anti-Replay Lock**: The revoked pole's internal flash is flagged with `REVOKED_PERMANENT`. Even if rebooted or power-cycled, the node will never transmit registration probes or energize relay coils. Re-commissioning requires physical factory reprogramming over USB.
 
-### 3.3 Downstream Child Impact Mitigation
-When an intermediate relay node is deleted:
-1. All downstream children detect the loss of parent beacons within 90 seconds (`PARENT_TIMEOUT_MS = 90000`).
-2. Children immediately promote their pre-configured Backup Parents (`P_2`) to Primary (`P_1`), preserving electrical switching states without dropping downstream feeders.
-3. If no backup parent is available, children enter controlled Orphan State and issue Route Requests (`RREQ`) to find new cluster heads.
+### 3.3 Downstream Child Impact Mitigation & R3.3.1 Recovery Workflow
+When an intermediate relay node is removed or revoked:
+1. **Temporary Remove vs Permanent Revoke (`DEL_PROMPT`)**:
+   - **Temporary Remove (`REM_CONFIRM`)**: Cleanly detaches the pole via `PKT_CMD_DETACH_POLE` / signed `PKT_CMD_DETACH_ACK`, migrates downstream children cleanly, and leaves its hardware MAC **unblacklisted** so re-enrolment works cleanly without recovery ceremony.
+   - **Permanent Revoke (`DEL_CONFIRM`)**: Persists the hardware MAC to the Gateway blacklist, transmits `PKT_CMD_REVOKE_POLE`, waits for signed `PKT_CMD_REVOKE_ACK` (`DELIVERY_CONFIRMED`) or marks `UNREACHABLE` on retry timeout, and locks the Field Pole into `REVOKED_LOCKED` with all 6 feeder relays OFF (`HIGH`).
+2. **Child Failover**: Downstream children promote backup parents or migrate routes cleanly without dropping feeder safety interlocks.
+3. **Authenticated Multi-Step Restore (`/revoked` -> `RST:SEL` -> `RST:CONF`)**:
+   - Two-step Telegram confirmation sets `REAUTHORIZATION_PENDING` with administrator choice of **Reuse Former ID (if free)** or **Allocate New ID**.
+   - Multi-hop / direct `PKT_ALERT_REVOKED_REAPPEAR` triggers signed `PKT_CMD_RESTORE_CHALLENGE` -> Pole verifies + optional GPIO39 physical window (when `MSCB_ENFORCE_PHYSICAL_REAUTH_PIN` is enabled) -> signed `PKT_CMD_RESTORE_ACK` -> Gateway verifies & unlocks blacklist -> signed `PKT_CMD_RESTORE_COMPLETE` unlocks Field Pole flash safely with relays locked OFF -> fresh `JOIN` -> `PENDING_APPROVAL` -> `APPROVED_WAITING_ACK` -> first heartbeat -> `ACTIVE`.
+4. **16-State Field Pole Lifecycle**:
+   `UNREGISTERED`, `RADIO_INITIALIZING`, `RADIO_UNAVAILABLE`, `DISCOVERING_PARENT`, `READY_TO_REGISTER`, `REQUEST_TRANSMITTED`, `WAITING_FOR_GATEWAY`, `PENDING_APPROVAL`, `APPROVAL_RECEIVED`, `WAITING_FOR_HANDSHAKE`, `REGISTERED`, `REGISTRATION_ERROR`, `REJECTED`, `REVOKED_LOCKED`, `REAUTHORIZE_PENDING`, `REAUTHENTICATING`.

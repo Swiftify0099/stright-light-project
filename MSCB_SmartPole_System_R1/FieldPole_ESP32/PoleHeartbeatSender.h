@@ -22,7 +22,14 @@
 #include "PoleMeshRouter.h"
 #include "PoleActuators.h"
 #include "PoleMetrology.h"
-#include "../MSCBShared/Protocol.h"
+#include "PoleFeederManager.h"
+#if __has_include("../MSCBShared/Protocol.h")
+  #include "../MSCBShared/Protocol.h"
+#elif __has_include(<Protocol.h>)
+  #include <Protocol.h>
+#else
+  #include "Protocol.h"
+#endif
 
 class PoleHeartbeatSender {
 public:
@@ -32,6 +39,7 @@ public:
   void service(); // Periodic heartbeat transmission
 
   void sendHeartbeat();
+  bool sendTelemetrySummary();
   void handleHeartbeatAck(const PktHeartbeatAckPayload &ack);
 
   uint32_t getHeartbeatsSent() const { return heartbeatsSent; }
@@ -41,6 +49,7 @@ private:
   uint32_t lastHeartbeatMs;
   uint32_t heartbeatsSent;
   uint32_t acksReceived;
+  uint32_t hbSeqNonce;
 };
 
 extern PoleHeartbeatSender poleHeartbeat;

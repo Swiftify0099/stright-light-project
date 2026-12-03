@@ -21,11 +21,15 @@
   #include "../MSCBShared/NetworkTypes.h"
   #include "../MSCBShared/Protocol.h"
   #include "../MSCBShared/StorageTypes.h"
+  #include "../MSCBShared/CommandSecurity.h"
+  #include "../MSCBShared/ReplayProtection.h"
 #elif __has_include(<BuildConfig.h>)
   #include <BuildConfig.h>
   #include <NetworkTypes.h>
   #include <Protocol.h>
   #include <StorageTypes.h>
+  #include <CommandSecurity.h>
+  #include <ReplayProtection.h>
 #else
   #error "MSCBShared headers not found! Ensure MSCBShared directory is adjacent to sketch or installed in Arduino/libraries."
 #endif
@@ -59,19 +63,19 @@
 #endif
 
 #ifndef MSCB_WIFI_SSID
-  #define MSCB_WIFI_SSID              "CONFIGURE_YOUR_SSID_IN_PRIVATE_CONFIG"
+  #define MSCB_WIFI_SSID              ""
 #endif
 
 #ifndef MSCB_WIFI_PASS
-  #define MSCB_WIFI_PASS              "CONFIGURE_YOUR_PASSWORD_IN_PRIVATE_CONFIG"
+  #define MSCB_WIFI_PASS              ""
 #endif
 
 #ifndef MSCB_TELEGRAM_BOT_TOKEN
-  #define MSCB_TELEGRAM_BOT_TOKEN     "CONFIGURE_YOUR_TELEGRAM_TOKEN"
+  #define MSCB_TELEGRAM_BOT_TOKEN     ""
 #endif
 
 #ifndef MSCB_TELEGRAM_CHAT_ID
-  #define MSCB_TELEGRAM_CHAT_ID       "CONFIGURE_YOUR_CHAT_ID"
+  #define MSCB_TELEGRAM_CHAT_ID       ""
 #endif
 
 #ifndef MSCB_TELEGRAM_ADMIN_ALLOWLIST
@@ -83,7 +87,7 @@
 //  TIMING & WATCHDOG CONFIGURATION
 // =====================================================================
 #define GW_WIFI_RECONNECT_INTERVAL_MS 15000UL
-#define GW_TELEGRAM_POLL_INTERVAL_MS  2000UL
+#define GW_TELEGRAM_POLL_INTERVAL_MS  500UL    // 500ms fast-polling for ultra-responsive bot
 #define GW_POLE_OFFLINE_TIMEOUT_MS    120000UL // 2 minutes without packet = pole offline
 #define GW_WATCHDOG_TIMEOUT_SEC       30
 

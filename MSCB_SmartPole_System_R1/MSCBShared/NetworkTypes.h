@@ -35,12 +35,73 @@ enum FeederRelayState : uint8_t {
 };
 
 enum McbTripStatus : uint8_t {
-  MCB_STATUS_HEALTHY = 0, // Mains switch auxiliary contact closed (normal)
-  MCB_STATUS_TRIPPED = 1, // Auxiliary contact open (overload / short circuit)
-  MCB_STATUS_UNKNOWN = 2  // Input line disconnected / unmonitored
+  MCB_STATUS_HEALTHY     = 0, // Mains switch auxiliary contact closed (normal)
+  MCB_STATUS_TRIPPED     = 1, // Auxiliary contact open (overload / short circuit)
+  MCB_STATUS_UNKNOWN     = 2, // Input line disconnected / unmonitored
+  MCB_STATUS_UNAVAILABLE = 3  // Hardware unpopulated
 };
 
-// Section 7 Mandatory Command State Progression:
+// =====================================================================
+//  EXPLICIT TRUTHFUL HARDWARE FEEDBACK STATES (R3.2.1 P0)
+// =====================================================================
+enum ContactorState : uint8_t {
+  CONTACTOR_CLOSED      = 0,
+  CONTACTOR_OPEN        = 1,
+  CONTACTOR_UNKNOWN     = 2,
+  CONTACTOR_UNAVAILABLE = 3
+};
+
+inline const char* contactorStateToString(ContactorState st) {
+  switch (st) {
+    case CONTACTOR_CLOSED:      return "CLOSED";
+    case CONTACTOR_OPEN:        return "OPEN";
+    case CONTACTOR_UNKNOWN:     return "UNKNOWN";
+    case CONTACTOR_UNAVAILABLE: return "UNAVAILABLE";
+    default:                    return "UNKNOWN";
+  }
+}
+
+enum McbState : uint8_t {
+  MCB_HEALTHY     = 0,
+  MCB_TRIPPED     = 1,
+  MCB_UNKNOWN     = 2,
+  MCB_UNAVAILABLE = 3
+};
+
+inline const char* mcbStateToString(McbState st) {
+  switch (st) {
+    case MCB_HEALTHY:     return "HEALTHY";
+    case MCB_TRIPPED:     return "TRIPPED";
+    case MCB_UNKNOWN:     return "UNKNOWN";
+    case MCB_UNAVAILABLE: return "UNAVAILABLE";
+    default:              return "UNKNOWN";
+  }
+}
+
+enum MeasurementValidity : uint8_t {
+  MEAS_VALID              = 0,
+  MEAS_INVALID            = 1,
+  MEAS_SENSOR_UNAVAILABLE = 2,
+  MEAS_OUT_OF_RANGE       = 3,
+  MEAS_UNKNOWN            = 4,
+  MEAS_NOT_CALIBRATED     = 5,
+  MEAS_STALE              = 6
+};
+
+inline const char* measurementValidityToString(MeasurementValidity st) {
+  switch (st) {
+    case MEAS_VALID:              return "VALID";
+    case MEAS_INVALID:            return "INVALID_READING";
+    case MEAS_SENSOR_UNAVAILABLE: return "SENSOR_UNAVAILABLE";
+    case MEAS_OUT_OF_RANGE:       return "OUT_OF_RANGE";
+    case MEAS_NOT_CALIBRATED:     return "NOT_CALIBRATED";
+    case MEAS_STALE:              return "STALE";
+    case MEAS_UNKNOWN:
+    default:                      return "UNKNOWN";
+  }
+}
+
+// Section 7 Mandatory Command State Progression & Explicit Truth States:
 // SENT -> RECEIVED -> ACCEPTED -> OUTPUT_CHANGED -> AUXILIARY_FEEDBACK_VERIFIED -> COMPLETED
 enum FeederCommandAckState : uint8_t {
   FEEDER_ACK_SENT                        = 0,
@@ -53,24 +114,83 @@ enum FeederCommandAckState : uint8_t {
   FEEDER_ACK_REJECTED_LOCKED             = 7,
   FEEDER_ACK_REJECTED_FAULT              = 8,
   FEEDER_ACK_FEEDBACK_NOT_CONNECTED      = 9,
-  FEEDER_ACK_FEEDBACK_UNAVAILABLE        = 10
+  FEEDER_ACK_FEEDBACK_UNAVAILABLE        = 10,
+  FEEDER_ACK_REJECTED_TIME_UNSYNCED      = 11,
+  FEEDER_ACK_RELAY_OUTPUT_ENERGIZED      = 12,
+  FEEDER_ACK_CONTACTOR_CLOSED            = 13,
+  FEEDER_ACK_MCB_TRIPPED                 = 14,
+  FEEDER_ACK_COMMAND_TIMEOUT             = 15,
+  FEEDER_ACK_HARDWARE_FAULT              = 16
 };
+
+// Required Architecture Truth State Aliases (Phase 2 & 9)
+#define TRUTH_STATE_COMMAND_RECEIVED          FEEDER_ACK_RECEIVED
+#define TRUTH_STATE_COMMAND_ACCEPTED          FEEDER_ACK_ACCEPTED
+#define TRUTH_STATE_RELAY_OUTPUT_ENERGIZED    FEEDER_ACK_RELAY_OUTPUT_ENERGIZED
+#define TRUTH_STATE_CONTACTOR_CLOSED          FEEDER_ACK_CONTACTOR_CLOSED
+#define TRUTH_STATE_MCB_TRIPPED               FEEDER_ACK_MCB_TRIPPED
+#define TRUTH_STATE_COMMAND_REJECTED          FEEDER_ACK_REJECTED_LOCKED
+#define TRUTH_STATE_FEEDBACK_UNAVAILABLE      FEEDER_ACK_FEEDBACK_UNAVAILABLE
+#define TRUTH_STATE_COMMAND_TIMEOUT           FEEDER_ACK_COMMAND_TIMEOUT
+#define TRUTH_STATE_HARDWARE_FAULT            FEEDER_ACK_HARDWARE_FAULT
 
 inline const char* feederAckStateToString(FeederCommandAckState st) {
   switch (st) {
     case FEEDER_ACK_SENT:                        return "SENT";
-    case FEEDER_ACK_RECEIVED:                    return "RECEIVED";
-    case FEEDER_ACK_ACCEPTED:                    return "ACCEPTED";
+    case FEEDER_ACK_RECEIVED:                    return "COMMAND_RECEIVED";
+    case FEEDER_ACK_ACCEPTED:                    return "COMMAND_ACCEPTED";
     case FEEDER_ACK_OUTPUT_CHANGED:              return "OUTPUT_CHANGED";
     case FEEDER_ACK_AUXILIARY_FEEDBACK_VERIFIED: return "AUXILIARY_FEEDBACK_VERIFIED";
     case FEEDER_ACK_COMPLETED:                   return "COMPLETED";
     case FEEDER_ACK_REJECTED_STALE:              return "REJECTED_STALE";
-    case FEEDER_ACK_REJECTED_LOCKED:             return "REJECTED_LOCKED";
-    case FEEDER_ACK_REJECTED_FAULT:              return "REJECTED_FAULT";
+    case FEEDER_ACK_REJECTED_LOCKED:             return "COMMAND_REJECTED";
+    case FEEDER_ACK_REJECTED_FAULT:              return "COMMAND_REJECTED_FAULT";
     case FEEDER_ACK_FEEDBACK_NOT_CONNECTED:      return "FEEDBACK_NOT_CONNECTED";
     case FEEDER_ACK_FEEDBACK_UNAVAILABLE:        return "FEEDBACK_UNAVAILABLE";
+    case FEEDER_ACK_REJECTED_TIME_UNSYNCED:      return "REJECTED_TIME_UNSYNCED";
+    case FEEDER_ACK_RELAY_OUTPUT_ENERGIZED:      return "RELAY_OUTPUT_ENERGIZED";
+    case FEEDER_ACK_CONTACTOR_CLOSED:            return "CONTACTOR_CLOSED";
+    case FEEDER_ACK_MCB_TRIPPED:                 return "MCB_TRIPPED";
+    case FEEDER_ACK_COMMAND_TIMEOUT:             return "COMMAND_TIMEOUT";
+    case FEEDER_ACK_HARDWARE_FAULT:              return "HARDWARE_FAULT";
     default:                                     return "UNKNOWN";
   }
+}
+
+inline bool mscbIsRejectedFeederAck(uint8_t s) {
+  switch (s) {
+    case FEEDER_ACK_REJECTED_STALE:
+    case FEEDER_ACK_REJECTED_LOCKED:
+    case FEEDER_ACK_REJECTED_FAULT:
+    case FEEDER_ACK_REJECTED_TIME_UNSYNCED:
+    case FEEDER_ACK_HARDWARE_FAULT:
+    case FEEDER_ACK_MCB_TRIPPED:
+    case FEEDER_ACK_COMMAND_TIMEOUT:
+      return true;
+    default:
+      return false;
+  }
+}
+
+inline bool mscbIsConfirmedOutputFeederAck(uint8_t s) {
+  return (s == FEEDER_ACK_COMPLETED ||
+          s == FEEDER_ACK_CONTACTOR_CLOSED ||
+          s == FEEDER_ACK_OUTPUT_CHANGED ||
+          s == FEEDER_ACK_RELAY_OUTPUT_ENERGIZED ||
+          s == FEEDER_ACK_AUXILIARY_FEEDBACK_VERIFIED ||
+          s == FEEDER_ACK_FEEDBACK_NOT_CONNECTED);
+}
+
+inline bool mscbIsConfirmedAuxFeederAck(uint8_t s) {
+  return (s == FEEDER_ACK_AUXILIARY_FEEDBACK_VERIFIED ||
+          s == FEEDER_ACK_CONTACTOR_CLOSED ||
+          s == FEEDER_ACK_COMPLETED);
+}
+
+inline bool mscbIsTerminalFeederAck(uint8_t s) {
+  return mscbIsRejectedFeederAck(s) ||
+         mscbIsConfirmedOutputFeederAck(s) ||
+         s == FEEDER_ACK_FEEDBACK_UNAVAILABLE;
 }
 
 // =====================================================================
@@ -114,6 +234,39 @@ inline const char* channelDataStateToString(ChannelDataState st) {
     case CHANNEL_OVER_RANGE_CLIPPING:  return "CLIPPED";
     case CHANNEL_SENSOR_FAULT:         return "SENSOR_FAULT";
     default:                           return "UNKNOWN";
+  }
+}
+
+// =====================================================================
+//  HARDWARE FEEDBACK VALIDITY ENUMS (MCP23S17 CONTACT SUPERVISION)
+// =====================================================================
+enum AuxFeedbackState : uint8_t {
+  AUX_NOT_CONNECTED = 0,
+  AUX_UNKNOWN       = 1,
+  AUX_VALID         = 2
+};
+
+enum McbFeedbackState : uint8_t {
+  MCB_FEEDBACK_NOT_CONNECTED = 0,
+  MCB_FEEDBACK_UNKNOWN       = 1,
+  MCB_FEEDBACK_VALID         = 2
+};
+
+inline const char* auxFeedbackStateToString(AuxFeedbackState st) {
+  switch (st) {
+    case AUX_VALID:         return "VALID";
+    case AUX_UNKNOWN:       return "UNKNOWN";
+    case AUX_NOT_CONNECTED:
+    default:                return "NOT_CONNECTED";
+  }
+}
+
+inline const char* mcbFeedbackStateToString(McbFeedbackState st) {
+  switch (st) {
+    case MCB_FEEDBACK_VALID:         return "VALID";
+    case MCB_FEEDBACK_UNKNOWN:       return "UNKNOWN";
+    case MCB_FEEDBACK_NOT_CONNECTED:
+    default:                         return "NOT_CONNECTED";
   }
 }
 
