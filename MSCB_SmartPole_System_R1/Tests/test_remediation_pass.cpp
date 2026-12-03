@@ -10,6 +10,7 @@
  */
 
 #include "ArduinoMock.h"
+#include <cmath>
 #include "../FieldPole_ESP32/PoleActuators.h"
 #include "../FieldPole_ESP32/PoleMetrology.h"
 #include "../MSCBShared/CommandSecurity.h"
@@ -80,8 +81,8 @@ void test_section_adc_safety_and_metrology() {
   TEST_ASSERT(metrology.areAllAdcsDetected() == false, "areAllAdcsDetected() is FALSE");
   TEST_ASSERT(metrology.getChannelState(1) == CHANNEL_ADC_NOT_CONNECTED,
               "Channel 1 reports CHANNEL_ADC_NOT_CONNECTED when hardware absent");
-  TEST_ASSERT(metrology.getChannelValue(1) == 0.0f,
-              "Channel 1 RMS value is 0.0f (strictly no simulated sine wave!)");
+  TEST_ASSERT(std::isnan(metrology.getChannelValue(1)),
+              "Channel 1 RMS value is NAN when ADC absent (strictly no simulated sine wave!)");
 
   // 2. Authoritative Physical 24-Raw-Channel Mapping Verification
   std::cout << "\n  Verifying Authoritative 24-Raw-Channel Physical Allocation:" << std::endl;

@@ -36,6 +36,10 @@
 #include "GwFirmwareManager.h"
 #include "GwScheduleManager.h"
 #include "GwTelegramCert.h"
+#include "GwCommandEngine.h"
+#include "GwAuditLog.h"
+#include "GwTgParser.h"
+#include "GwTgMenuBuilder.h"
 
 #define GW_TG_NOTIFY_QUEUE_CAPACITY 64
 #define GW_TG_MAX_RETRIES           5
@@ -299,12 +303,16 @@ public:
   void showTopologyMenu(int64_t chatId, uint8_t page = 0);
   void showSubGatewaysMenu(int64_t chatId, uint8_t page = 0);
   void showSubGatewayDetail(int64_t chatId, uint16_t poleId);
+  void showSubGatewayChildren(int64_t chatId, uint16_t poleId, uint8_t page = 0);
   void showPolesMenu(int64_t chatId, uint8_t page = 0);
   void showPoleDetail(int64_t chatId, uint16_t poleId);
+  void showPoleManageMenu(int64_t chatId, uint16_t poleId);
   void showPoleFeederList(int64_t chatId, uint16_t poleId, uint8_t page = 0);
   void showFeederControlDetail(int64_t chatId, uint16_t poleId, uint8_t feederId);
   void showVoltageDashboard(int64_t chatId, uint16_t poleId = 0);
   void showFeederPoleSelectMenu(int64_t chatId, uint8_t page = 0);
+  void showGridAllControlMenu(int64_t chatId);
+  void showEmergencyOffConfirm(int64_t chatId);
   void showFeederDashboard(int64_t chatId, uint16_t poleId = 0);
   void showFeederGroupsMenu(int64_t chatId, uint8_t page = 0);
   void showFeederGroupDetail(int64_t chatId, uint8_t feederId);
@@ -313,6 +321,7 @@ public:
   void showParentReassignPoleSelect(int64_t chatId, uint8_t page = 0);
   void showParentReassignMenu(int64_t chatId, uint16_t poleId, uint8_t page = 0);
   void showDeleteMenu(int64_t chatId, uint8_t page = 0);
+  void showDetachConfirm(int64_t chatId, uint16_t poleId);
   void showDeleteConfirm(int64_t chatId, uint16_t poleId);
   void showConfirmAllPoles(int64_t chatId, uint8_t action);
   void showFeederScheduleMenu(int64_t chatId, uint8_t page = 0);
@@ -351,6 +360,9 @@ private:
   void cmdFeeder(int64_t chatId, uint16_t poleId, uint8_t feederId, uint8_t action);
   void cmdGroup(int64_t chatId, uint16_t poleId, uint8_t groupMask, uint8_t action);
   void cmdAll(int64_t chatId, uint16_t poleId, uint8_t action);
+  void cmdSubGwLocal(int64_t chatId, uint16_t poleId, uint8_t action);
+  void cmdSubtree(int64_t chatId, uint16_t rootSubGwId, uint8_t action);
+  void cmdEmergencyAllOff(int64_t chatId);
   void cmdReassignParent(int64_t chatId, uint16_t poleId, uint16_t newParentId);
   void sendDeleteDisabledNotice(int64_t chatId, uint16_t poleId = 0);
   void cmdDeletePrompt(int64_t chatId, uint16_t poleId);
@@ -393,20 +405,7 @@ private:
   uint64_t notifyDirtyMask;
   bool     notifyMetaDirty;
   void     markNotifySlotDirty(uint8_t idx);
-
-  // Asynchronous network-wide & feeder-circuit dispatch state
-  bool     netBatchActive;
-  int64_t  netBatchChatId;
-  uint8_t  netBatchAction;
-  uint8_t  netBatchFeederId; // 0 = all 6 feeders (0x3F), 1..6 = specific Feeder circuit across poles
-  uint16_t netBatchPoleIds[GW_TG_NET_BATCH_MAX_POLES];
-  uint16_t netBatchTotal;
-  uint16_t netBatchCursor;
-  uint16_t netBatchDispatched;
-  uint16_t netBatchFailed;
-  uint32_t netBatchNextMs;
-  uint16_t netBatchLastPoleId;
-  uint32_t netBatchWaitStartMs;
+  void     applyTokenChangeOutboxReset();
 
   TgRecentCallback       recentCallbacks[GW_TG_CB_DEDUP_SIZE];
   uint8_t                recentCallbackCursor;
@@ -507,6 +506,14 @@ private:
   bool respondIfAlreadyRegisteredOrRevoked(int64_t chatId, const uint8_t mac[6], bool allowRetryButton = true);
   void executePendingApproval(int64_t chatId, const uint8_t mac[6]);
   void reportUnknownCallback(int64_t chatId, const char* msg);
+  void reportInvalidCallbackParams(int64_t chatId);
+  void appendPagedPoleRowsKb(String& kb, uint8_t startIndex, uint8_t pageSize,
+                             uint8_t total, const char* cbPrefix,
+                             bool withHealthEmoji) const;
+  void openQuickScreen(int64_t chatId, uint8_t screenIdx);
+  void sendWizardInactive(int64_t chatId);
+  void cmdPingPole(int64_t chatId, uint16_t poleId, bool withNavButtons);
+  bool activateWizardForPending(int64_t chatId, const uint8_t mac[6], uint8_t stepOverride);
   bool enqueueWorkerTextJob(int64_t chatId, const char* text, const char* markupKey,
                             const char* markupArrayJson, bool isReplyKeyboard, bool hasKeyboard);
   void sendActionConfirmCard(int64_t chatId, const char* execCb, const char* bodyText,
@@ -537,6 +544,9 @@ private:
 
   bool             isDuplicateUpdateIdLocked(int64_t uid) const;
   void             rememberProcessedUpdateIdLocked(int64_t uid);
+  void             lockTgState();
+  void             unlockTgState();
+  void             clearWorkerStagingQueues();
   bool             sendRxToQueueRaw(const TgWorkerIncomingEvent& ev, uint32_t waitMs);
   bool             enqueueRxEvent(const TgWorkerIncomingEvent& ev, bool allowStaging,
                                   bool* outStaged = nullptr);

@@ -18,18 +18,21 @@ int main() {
   memset(&flashBank1, 0xFF, sizeof(flashBank1));
 
   ReplayProtection transmitterNode;
-  transmitterNode.initTransmitterStorage(&flashBank0, &flashBank1);
+  bool blankInit = transmitterNode.initTransmitterStorage(&flashBank0, &flashBank1);
+  assert(!blankInit && transmitterNode.requiresKeyReprovisioning());
+  bool provOk = transmitterNode.reprovisionStorage(1, &flashBank0, &flashBank1);
+  assert(provOk);
 
   std::cout << "--- TEST 1: INITIAL BOOT & PERSISTENT LEASE ALLOCATION ---" << std::endl;
   std::cout << "  Initial Leased Ceiling in NVS: " << transmitterNode.getCurrentCeiling() << std::endl;
   assert(transmitterNode.getCurrentCeiling() == 1000);
 
-  // Consume some sequence numbers
+  // Consume some sequence numbers (0 reserved as invalid/fail-closed)
   uint32_t seq1 = transmitterNode.getNextMonotonicSeq();
   uint32_t seq2 = transmitterNode.getNextMonotonicSeq();
   uint32_t seq3 = transmitterNode.getNextMonotonicSeq();
   std::cout << "  Issued Nonces: " << seq1 << ", " << seq2 << ", " << seq3 << std::endl;
-  assert(seq1 == 0 && seq2 == 1 && seq3 == 2);
+  assert(seq1 == 1 && seq2 == 2 && seq3 == 3);
 
   // 2. Simulate Sudden Power Interruption / Brownout
   std::cout << "\n--- TEST 2: SUDDEN POWER INTERRUPTION / CRASH RECOVERY ---" << std::endl;
@@ -48,16 +51,21 @@ int main() {
   assert(postRebootSeq1 > seq3);
   std::cout << "  VERIFICATION: Nonce uniqueness preserved across crash! (Old: 2, New: " << postRebootSeq1 << ")" << std::endl;
 
-  // 3. Simulate NVS Bank Corruption (Power cut during write)
-  std::cout << "\n--- TEST 3: NVS SINGLE-BANK CORRUPTION RECOVERY (PING-PONG) ---" << std::endl;
+  // 3. Simulate NVS Bank Corruption (DEF-023 Strategy A: Fail-Closed without silent rollback)
+  std::cout << "\n--- TEST 3: NVS SINGLE-BANK CORRUPTION FAIL-CLOSED RECOVERY (PING-PONG) ---" << std::endl;
   // Corrupt Bank 0
   transmitterNode.simulateNvsCorruption(true, false);
   ReplayProtection corruptedRecoverNode;
-  corruptedRecoverNode.initTransmitterStorage(&flashBank0, &flashBank1);
+  bool recoverInit = corruptedRecoverNode.initTransmitterStorage(&flashBank0, &flashBank1);
+  assert(!recoverInit);
+  assert(corruptedRecoverNode.requiresKeyReprovisioning());
+  assert(corruptedRecoverNode.getNextMonotonicSeq() == 0);
+  std::cout << "  Bank 0 CRC corrupted. Strategy A failed closed cleanly (0 returned); reprovisioning under Epoch 2..." << std::endl;
+  bool reprovOk = corruptedRecoverNode.reprovisionStorage(2, &flashBank0, &flashBank1);
+  assert(reprovOk);
   uint32_t recoveredSeq = corruptedRecoverNode.getNextMonotonicSeq();
-  std::cout << "  Bank 0 CRC corrupted. Recovery selected Bank 1 successfully." << std::endl;
-  std::cout << "  Next Guaranteed Unique Sequence: " << recoveredSeq << std::endl;
-  assert(recoveredSeq >= 2000);
+  std::cout << "  Next Guaranteed Unique Epoch-2 Sequence: " << recoveredSeq << std::endl;
+  assert(recoveredSeq == 1);
 
   // 4. Receiver Anti-Replay Sliding Window Tests
   std::cout << "\n--- TEST 4: RECEIVER ANTI-REPLAY SLIDING WINDOW & RANDOM SESSION ---" << std::endl;

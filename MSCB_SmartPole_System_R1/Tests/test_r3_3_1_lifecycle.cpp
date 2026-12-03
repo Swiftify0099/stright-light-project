@@ -454,20 +454,25 @@ int main() {
   // Revoke ACK, Offline Unreachable, Authenticated Restore & Multi-hop Recovery
   // ------------------------------------------------------------------
   std::cout << "\n[SECTION 4: REMOVAL, REVOCATION, AUTHENTICATED RESTORE & RE-ENROLMENT]\n";
-  // Temporary removal refusal via Telegram UI + internal detach API preservation (Policy #1)
+  // Guarded two-step removal: unconfirmed confirm callbacks fail closed; prompts are non-destructive
   uint8_t activeBeforeDel = gwRegistry.getActiveCount();
+  gwTelegram.handleCallback(5505296197LL, "DEL_CONFIRM:3");
+  bool directDelBlocked = (strstr(gwTelegram.getLastSentMessageText(), "Confirmation") != nullptr &&
+                           gwRegistry.getActiveCount() == activeBeforeDel &&
+                           gwRegistry.findPoleById(idB) != nullptr);
   gwTelegram.handleCallback(5505296197LL, "DEL_PROMPT:3"); // idB is 3
-  CHECK(strstr(gwTelegram.getLastSentMessageText(), "POLE DELETION DISABLED") != nullptr &&
+  CHECK(directDelBlocked &&
+            strstr(gwTelegram.getLastSentKeyboardJson(), "REV_PROMPT:3") != nullptr &&
             gwRegistry.getActiveCount() == activeBeforeDel &&
             gwRegistry.findPoleById(idB) != nullptr,
-        "M19a Telegram DEL_PROMPT refuses destructive removal and preserves registered Pole B");
+        "M19a Unconfirmed DEL_CONFIRM refuses fail-closed and DEL_PROMPT offers guarded 2-step options");
 
   char remCb[32];
   snprintf(remCb, sizeof(remCb), "REM_CONFIRM:%u", idB);
   gwTelegram.handleCallback(5505296197LL, remCb);
-  CHECK(strstr(gwTelegram.getLastSentMessageText(), "POLE DELETION DISABLED") != nullptr &&
+  CHECK(strstr(gwTelegram.getLastSentMessageText(), "Confirmation") != nullptr &&
             gwRegistry.findPoleById(idB) != nullptr,
-        "M19a-2 Telegram REM_CONFIRM refuses detach callback and preserves Pole B");
+        "M19a-2 Unconfirmed REM_CONFIRM fails closed without detaching Pole B");
 
   // Exercise preserved internal non-Telegram removePoleTemporarily API for child migration verification
   PoleDeleteResult internalDetachRes =

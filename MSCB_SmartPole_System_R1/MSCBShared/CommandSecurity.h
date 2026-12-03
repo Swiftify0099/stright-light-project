@@ -122,9 +122,11 @@ public:
     uint32_t currentEpochSec // Absolute UTC Unix timestamp (NEVER millis()!)
   );
 
-  // Authenticated Time Synchronization
+  // Authenticated Time Synchronization & Per-Pole ACK
   bool createTimeSyncPacket(uint32_t epochSec, PktTimeSyncPayload &outPkt);
   bool verifyTimeSyncPacket(const PktTimeSyncPayload &pkt);
+  bool computeTimeSyncAckAuth(const PktTimeSyncAckPayload &ack, uint8_t outAuthTag[16]) const;
+  bool verifyTimeSyncAckAuth(const PktTimeSyncAckPayload &ack) const;
 
   // Authenticated Revocation Envelope (Gateway / Pole)
   bool createRevokeCommand(

@@ -136,7 +136,11 @@ void GwNodeRegistry::resetExtendedMetrologyEntry(int idx) {
 }
 
 void GwNodeRegistry::sanitizeLoadedPoleTelemetry() {
+  uint32_t nowUptime = (uint32_t)(millis() / 1000UL);
   for (uint8_t i = 0; i < activeCount && i < GW_MAX_MANAGED_POLES; i++) {
+    if (poles[i].lastSeenTimestamp > nowUptime) {
+      poles[i].lastSeenTimestamp = 0;
+    }
     if (poles[i].voltageValid == MEAS_UNKNOWN || std::isnan(poles[i].lastBusVoltage)) {
       poles[i].voltageValid = MEAS_SENSOR_UNAVAILABLE;
       poles[i].lastBusVoltage = NAN;

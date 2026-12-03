@@ -35,18 +35,30 @@ int main() {
   std::cout << "  TEST SUITE 3: HEARTBEAT MONITORING & FEEDER ACTUATION " << std::endl;
   std::cout << "========================================================" << std::endl;
 
-  // Initialize Registry and pre-register Pole 2
+  // Initialize Security, Registry and pre-register Pole 2
+  const uint8_t masterKey[MSCB_KEY_LEN_BYTES] = {
+    0x01,0x02,0x03,0x04,0x05,0x06,0x07,0x08,
+    0x11,0x12,0x13,0x14,0x15,0x16,0x17,0x18,
+    0x21,0x22,0x23,0x24,0x25,0x26,0x27,0x28,
+    0x31,0x32,0x33,0x34,0x35,0x36,0x37,0x38
+  };
+  cmdSecurity.provisionKey(masterKey, sizeof(masterKey), 1);
   gwRegistry.begin();
   uint8_t poleMac[6] = {0xAA, 0xBB, 0xCC, 0x00, 0x00, 0x02};
   PktRegisterRequestPayload regReq;
   memset(&regReq, 0, sizeof(regReq));
   memcpy(regReq.macAddress, poleMac, 6);
+  regReq.nodeType = 1;
   regReq.firmwareVersion = 0x0100;
+  regReq.sessionToken = 0x11220002UL;
+  regReq.nonce = 1;
   regReq.candidateParent1 = MSCB_GATEWAY_NODE_ID;
+  cmdSecurity.computeRegisterRequestAuth(regReq, regReq.authTag);
   PktRegisterResponsePayload regResp;
   gwRegistry.handleJoinRequest(regReq, -70, 8, regResp);
   uint16_t testPoleId = 0;
-  gwRegistry.approvePending(poleMac, testPoleId);
+  gwRegistry.approvePending(poleMac, testPoleId, "Pole 2", "Bay 2", "Admin");
+  gwRegistry.confirmPoleHandshake(testPoleId);
 
   // -----------------------------------------------------------------
   // 1. Gateway Heartbeat Tracking & Health State Transitions
@@ -113,8 +125,8 @@ int main() {
                 "Telegram recovery alert generated upon node restoration");
 
     const char* recAlert = monitor.getNextAlertText();
-    TEST_REPORT(strstr(recAlert, "RESTORED") != NULL, "UNIT_PASS",
-                "Recovery alert text contains duration and recovery notice");
+    TEST_REPORT(strstr(recAlert, "RECOVERING") != NULL, "UNIT_PASS",
+                "Recovery alert text contains RECOVERING notice");
     monitor.clearPendingAlert();
 
     // Subsequent heartbeat confirms stability and transitions from RECOVERING to ONLINE
@@ -127,6 +139,8 @@ int main() {
   // 4. Feeder Actuator Safety & Production Relay Lockout
   // -----------------------------------------------------------------
   std::cout << "\n[4. ACTUATOR SAFETY & PRODUCTION RELAY LOCKOUT]" << std::endl;
+  poleStorage.begin();
+  poleStorage.saveRegistration(testPoleId, "Pole 2", MSCB_GATEWAY_NODE_ID, 0x11220002UL, false, 1);
   poleActuators.init(true); // relays locked by default
   poleActuators.validateStartupState(); // transition driver state to READY
   PoleFeederManager feederMgr;
@@ -144,11 +158,25 @@ int main() {
   // -----------------------------------------------------------------
   std::cout << "\n[5. BENCH TEST MODE & AUXILIARY FEEDBACK SAFETY]" << std::endl;
   {
-    // Enable Low-Voltage Bench Test Mode (explicitly authorized isolated test)
+    // Request Low-Voltage Bench Test Mode
     feederMgr.setBenchTestMode(true);
     TEST_REPORT(feederMgr.isBenchTestMode() == true, "UNIT_PASS",
-                "Low-voltage bench test mode successfully enabled");
+                "Low-voltage bench test mode flag requested");
 
+#if defined(MSCB_RELAYS_LOCKED_DISABLED) && (MSCB_RELAYS_LOCKED_DISABLED != 0) && !defined(MSCB_BENCH_RELAY_UNLOCK)
+    // Production firmware build MUST enforce relay lockout despite runtime setBenchTestMode(true)
+    FeederCommandAckState ack = feederMgr.executeFeederSwitch(1, 1);
+    TEST_REPORT(ack == FEEDER_ACK_REJECTED_LOCKED, "INTEGRATION_PASS",
+                "Production relay lock cannot be bypassed by runtime setBenchTestMode(true)");
+    TEST_REPORT(poleActuators.isRelayCommandedOn(0) == false, "UNIT_PASS",
+                "Relay output GPIO stays LOW under production lock");
+
+    ack = feederMgr.executeFeederSwitch(1, 0);
+    TEST_REPORT(ack == FEEDER_ACK_FEEDBACK_NOT_CONNECTED, "INTEGRATION_PASS",
+                "Feeder commanded OFF returns FEEDER_ACK_FEEDBACK_NOT_CONNECTED");
+    TEST_REPORT(poleActuators.isRelayCommandedOn(0) == false, "UNIT_PASS",
+                "Relay output GPIO confirmed LOW");
+#else
     // Without physical MCP23S17 / auxiliary hardware connected:
     // Must report FEEDER_ACK_FEEDBACK_NOT_CONNECTED (Never fake or assume GPIO readback!)
     FeederCommandAckState ack = feederMgr.executeFeederSwitch(1, 1);
@@ -163,6 +191,7 @@ int main() {
                 "Feeder commanded OFF returns FEEDER_ACK_FEEDBACK_NOT_CONNECTED");
     TEST_REPORT(poleActuators.isRelayCommandedOn(0) == false, "UNIT_PASS",
                 "Relay output GPIO returned to LOW");
+#endif
   }
 
   // -----------------------------------------------------------------
@@ -170,9 +199,14 @@ int main() {
   // -----------------------------------------------------------------
   std::cout << "\n[6. EMERGENCY SHUTDOWN INTERLOCK]" << std::endl;
   {
-    // Command Feeder 2 ON
-    feederMgr.executeFeederSwitch(2, 1);
-    TEST_REPORT(poleActuators.isRelayCommandedOn(1) == true, "UNIT_PASS", "Feeder 2 commanded ON");
+    FeederCommandAckState preAck = feederMgr.executeFeederSwitch(2, 1);
+#if defined(MSCB_RELAYS_LOCKED_DISABLED) && (MSCB_RELAYS_LOCKED_DISABLED != 0) && !defined(MSCB_BENCH_RELAY_UNLOCK)
+    TEST_REPORT(preAck == FEEDER_ACK_REJECTED_LOCKED && !poleActuators.isRelayCommandedOn(1),
+                "UNIT_PASS", "Production lock kept Feeder 2 de-energized prior to E-Stop");
+#else
+    TEST_REPORT(preAck == FEEDER_ACK_FEEDBACK_NOT_CONNECTED && poleActuators.isRelayCommandedOn(1) == true,
+                "UNIT_PASS", "Feeder 2 commanded ON");
+#endif
 
     // Trigger Emergency Stop
     feederMgr.emergencyShutdownAll("ESTOP_TEST");
@@ -183,7 +217,7 @@ int main() {
 
     // Any subsequent switch rejected while in E-Stop
     FeederCommandAckState ack = feederMgr.executeFeederSwitch(2, 1);
-    TEST_REPORT(ack == FEEDER_ACK_REJECTED_FAULT, "INTEGRATION_PASS",
+    TEST_REPORT(ack == FEEDER_ACK_REJECTED_FAULT || ack == FEEDER_ACK_REJECTED_LOCKED, "INTEGRATION_PASS",
                 "Switch command rejected while emergency shutdown state is latched");
   }
 

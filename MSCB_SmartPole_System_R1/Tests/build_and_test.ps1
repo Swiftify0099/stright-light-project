@@ -20,6 +20,13 @@ $commonSources = @(
     "Gateway_ESP32S3/GwScheduleManager.cpp",
     "Gateway_ESP32S3/GwFirmwareManager.cpp",
     "Gateway_ESP32S3/GwNetworkQueue.cpp",
+    "Gateway_ESP32S3/GwAuditLog.cpp",
+    "Gateway_ESP32S3/GwCommandTargetResolver.cpp",
+    "Gateway_ESP32S3/GwCommandEngine.cpp",
+    "Gateway_ESP32S3/GwTgParser.cpp",
+    "Gateway_ESP32S3/GwTgMenuBuilder.cpp",
+    "Gateway_ESP32S3/GwTgOutbox.cpp",
+    "Gateway_ESP32S3/GwTgScreens.cpp",
     "FieldPole_ESP32/PoleRegistrationClient.cpp",
     "FieldPole_ESP32/PoleActuators.cpp",
     "FieldPole_ESP32/PoleMeshRouter.cpp",
@@ -40,13 +47,16 @@ $cxxFlags = @("-std=c++14", "-w")
 # ─────────────────────────────────────────────────
 # Test suite definitions: (label, test-cpp, exe)
 # ─────────────────────────────────────────────────
+$tempBinDir = Join-Path $env:TEMP ("mscb_suite_" + $PID)
+New-Item -ItemType Directory -Path $tempBinDir -Force | Out-Null
+
 $testSuites = @(
-    @{ Label = "R3.2.2 — Registration & Telegram Verification (96 tests)";
+    @{ Label = "R3.2.2 — Registration & Telegram Verification";
        Source = "Tests/test_r3_2_2_registration_telegram.cpp";
-       Output = "Tests/test_r3.exe" },
-    @{ Label = "R4 — 6-Node Mesh, Sub-Gateways, Anti-Dup & Telegram Control (30 tests)";
+       Output = (Join-Path $tempBinDir "test_r3.exe") },
+    @{ Label = "R4 — 6-Node Mesh, Sub-Gateways, Anti-Dup & Telegram Control";
        Source = "Tests/test_r4_6node_mesh_telegram.cpp";
-       Output = "Tests/test_r4.exe" }
+       Output = (Join-Path $tempBinDir "test_r4.exe") }
 )
 
 $totalPassed = 0
@@ -54,7 +64,8 @@ $totalFailed = 0
 $anyBuildFailed = $false
 
 foreach ($suite in $testSuites) {
-    Write-Host ""
+    Remove-Item $tempBinDir -Recurse -Force -ErrorAction SilentlyContinue
+Write-Host ""
     Write-Host "══════════════════════════════════════════════════════" -ForegroundColor Cyan
     Write-Host "  BUILD: $($suite.Label)" -ForegroundColor Cyan
     Write-Host "══════════════════════════════════════════════════════" -ForegroundColor Cyan
@@ -70,7 +81,7 @@ foreach ($suite in $testSuites) {
     }
     Write-Host "Build OK. Running..." -ForegroundColor Green
 
-    $runOut = & ".\$($suite.Output)" 2>&1
+    $runOut = & "$($suite.Output)" 2>&1
     $runOut | Write-Host
 
     # Parse PASSED / FAILED counts from summary line
@@ -81,6 +92,7 @@ foreach ($suite in $testSuites) {
     }
 }
 
+Remove-Item $tempBinDir -Recurse -Force -ErrorAction SilentlyContinue
 Write-Host ""
 Write-Host "══════════════════════════════════════════════════════" -ForegroundColor $(if ($totalFailed -eq 0 -and -not $anyBuildFailed) { 'Green' } else { 'Red' })
 Write-Host "  ALL SUITES COMPLETE: $totalPassed PASSED, $totalFailed FAILED" -ForegroundColor $(if ($totalFailed -eq 0 -and -not $anyBuildFailed) { 'Green' } else { 'Red' })

@@ -100,11 +100,11 @@ int main() {
                 "Tampered envelope strictly fails authentication (AUTH_ERR_HMAC_INVALID)");
   }
 
-  // 1.6 Command expiry check (fresh sequence number, expired epoch)
+  // 1.6 Command expiry check (fresh sequence number, real UTC expired epoch)
   {
     AuthenticatedCommandEnvelope expiredEnv;
-    sec.createCommand(MSCB_GATEWAY_NODE_ID, 0x0002, 1, PKT_CMD_FEEDER_SWITCH, 1, 400, expiredEnv); // Expired at 400s
-    CommandAuthResult res = sec.verifyCommand(expiredEnv, 0x0002, 500); // Received at 500s > 400s
+    sec.createCommand(MSCB_GATEWAY_NODE_ID, 0x0002, 1, PKT_CMD_FEEDER_SWITCH, 1, 1750000400UL, expiredEnv); // Expired at 1750000400
+    CommandAuthResult res = sec.verifyCommand(expiredEnv, 0x0002, 1750000500UL); // Received at 1750000500 > 1750000400
     TEST_REPORT(res == AUTH_ERR_COMMAND_EXPIRED, "INTEGRATION_PASS",
                 "Expired command strictly rejected with AUTH_ERR_COMMAND_EXPIRED");
   }

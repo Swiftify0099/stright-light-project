@@ -5,12 +5,27 @@
  */
 
 #include "GwScheduleManager.h"
+#include "GwCommandEngine.h"
 #include "GwMeshCoordinator.h"
 #include "GwNodeRegistry.h"
+#include "GwAuditLog.h"
 #include <string.h>
 #include <stdio.h>
 
 GwScheduleManager gwSchedule;
+
+static void dispatchScheduleCommand(uint16_t poleId, uint8_t feederId,
+                                    uint8_t action, uint8_t activeGroupMask,
+                                    const char* srcTag) {
+  GwCommandRequest req;
+  if (feederId == 0) {
+    uint8_t mask = (activeGroupMask != 0) ? activeGroupMask : (uint8_t)MSCB_FEEDER_MASK_ALL;
+    gwInitCommandRequest(req, CMD_TARGET_POLE_FEEDER_MASK, poleId, 0, mask, action, 0, srcTag);
+  } else {
+    gwInitCommandRequest(req, CMD_TARGET_SINGLE_FEEDER, poleId, feederId, 0, action, 0, srcTag);
+  }
+  gwCmdEngine.submitRequest(req);
+}
 
 GwScheduleManager::GwScheduleManager() :
   ruleCount(0),
@@ -19,9 +34,14 @@ GwScheduleManager::GwScheduleManager() :
   lastNtpCheckMs(0),
   initialSyncSent(false),
   pendingImmediateSync(false),
-  pendingSyncAtMs(0)
+  pendingSyncAtMs(0),
+  lastBroadcastSeq(0),
+  lastBroadcastEpoch(0)
 {
   memset(rules, 0, sizeof(rules));
+  memset(autoOffStartMs, 0, sizeof(autoOffStartMs));
+  memset(autoOffArmedMsValid, 0, sizeof(autoOffArmedMsValid));
+  memset(timeSyncNodes, 0, sizeof(timeSyncNodes));
 }
 
 bool GwScheduleManager::begin() {
@@ -32,11 +52,16 @@ bool GwScheduleManager::begin() {
   configTzTime("IST-5:30", "pool.ntp.org", "time.google.com", "time.windows.com");
 #endif
   loadSchedules();
+  memset(autoOffStartMs, 0, sizeof(autoOffStartMs));
+  memset(autoOffArmedMsValid, 0, sizeof(autoOffArmedMsValid));
+  memset(timeSyncNodes, 0, sizeof(timeSyncNodes));
   lastServiceMs = millis();
   lastMeshSyncMs = millis();
   initialSyncSent = false;
   pendingImmediateSync = false;
   pendingSyncAtMs = 0;
+  lastBroadcastSeq = 0;
+  lastBroadcastEpoch = 0;
   return true;
 }
 
@@ -85,11 +110,41 @@ void GwScheduleManager::getIstTimeStr(char* outBuf, size_t maxLen) const {
 }
 
 void GwScheduleManager::broadcastMeshTimeSync() {
+  (void)broadcastMeshTimeSyncWithStatus();
+}
+
+int GwScheduleManager::findTimeSyncSlot(uint16_t poleId) const {
+  for (int i = 0; i < GW_MAX_MANAGED_POLES; i++) {
+    if (timeSyncNodes[i].inUse && timeSyncNodes[i].poleId == poleId) {
+      return i;
+    }
+  }
+  return -1;
+}
+
+int GwScheduleManager::ensureTimeSyncSlot(uint16_t poleId) {
+  int idx = findTimeSyncSlot(poleId);
+  if (idx >= 0) return idx;
+  for (int i = 0; i < GW_MAX_MANAGED_POLES; i++) {
+    if (!timeSyncNodes[i].inUse) {
+      memset(&timeSyncNodes[i], 0, sizeof(timeSyncNodes[i]));
+      timeSyncNodes[i].inUse  = true;
+      timeSyncNodes[i].poleId = poleId;
+      timeSyncNodes[i].state  = TIME_SYNC_UNSYNCED;
+      return i;
+    }
+  }
+  return -1;
+}
+
+bool GwScheduleManager::broadcastMeshTimeSyncWithStatus() {
   if (!isTimeSynced()) {
     #if defined(ARDUINO)
     Serial.println(F("[SCHEDULE] Cannot broadcast time sync: Gateway NTP not synced yet."));
     #endif
-    return;
+    gwAuditLog.record(GW_AUD_WARN, GW_CAT_TIME, 0, "TIME_UNSYNC",
+                      "Skipped time broadcast: Gateway NTP unsynced");
+    return false;
   }
   uint32_t epoch = getEpoch();
   PktTimeSyncPayload syncPkt;
@@ -97,7 +152,9 @@ void GwScheduleManager::broadcastMeshTimeSync() {
     #if defined(ARDUINO)
     Serial.println(F("[SCHEDULE] Failed to create authenticated time sync packet (key not provisioned)."));
     #endif
-    return;
+    gwAuditLog.record(GW_AUD_WARN, GW_CAT_TIME, 0, "TIME_NOKEY",
+                      "Skipped time broadcast: key unprovisioned");
+    return false;
   }
 
   MeshWireFrame frame;
@@ -119,10 +176,86 @@ void GwScheduleManager::broadcastMeshTimeSync() {
   memcpy(frame.payload, &syncPkt, sizeof(PktTimeSyncPayload));
   frame.header.hopAuthToken = cmdSecurity.computeFrameHopAuthToken(frame);
 
-  gwRadio.sendPacket(frame);
+  bool sent = gwRadio.sendPacket(frame);
+  lastBroadcastSeq = syncPkt.sequenceNumber;
+  lastBroadcastEpoch = epoch;
+
+  uint8_t totalPoles = gwRegistry.getActiveCount();
+  for (uint8_t i = 0; i < totalPoles; i++) {
+    const RegisteredPole* p = gwRegistry.getPoleByIndex(i);
+    if (!p || p->status != POLE_STATUS_ACTIVE) continue;
+    int slot = ensureTimeSyncSlot(p->poleId);
+    if (slot >= 0) {
+      timeSyncNodes[slot].lastSentSeq = syncPkt.sequenceNumber;
+      timeSyncNodes[slot].state = sent ? TIME_SYNC_SENT : TIME_SYNC_FAILED;
+    }
+  }
+
+  gwAuditLog.recordf(sent ? GW_AUD_INFO : GW_AUD_ERROR, GW_CAT_TIME, 0,
+                     "TIME_BCAST", "seq=%lu ep=%lu tx=%s",
+                     (unsigned long)syncPkt.sequenceNumber,
+                     (unsigned long)epoch,
+                     sent ? "OK" : "FAIL");
   #if defined(ARDUINO)
-  Serial.printf("[SCHEDULE] Broadcasted authenticated mesh time sync UTC epoch: %lu\n", (unsigned long)epoch);
+  Serial.printf("[SCHEDULE] Broadcasted authenticated mesh time sync UTC epoch: %lu (tx=%s)\n",
+                (unsigned long)epoch, sent ? "OK" : "FAIL");
   #endif
+  return sent;
+}
+
+void GwScheduleManager::onTimeSyncAck(const PktTimeSyncAckPayload& ack) {
+  if (!mscbIsValidAssignedPoleId(ack.poleId)) return;
+  int slot = ensureTimeSyncSlot(ack.poleId);
+  if (slot < 0) return;
+
+  GwPoleTimeSyncEntry& e = timeSyncNodes[slot];
+  e.lastAckSeq      = ack.sequenceNumber;
+  e.lastSyncedEpoch = ack.syncedEpochSec;
+  e.lastAckMs       = millis();
+  e.state           = (ack.status == TIME_SYNC_ACK_OK) ? TIME_SYNC_CONFIRMED : TIME_SYNC_FAILED;
+
+  gwAuditLog.recordf((ack.status == TIME_SYNC_ACK_OK) ? GW_AUD_INFO : GW_AUD_WARN,
+                     GW_CAT_TIME, ack.poleId, "TIME_ACK",
+                     "seq=%lu ep=%lu st=%u",
+                     (unsigned long)ack.sequenceNumber,
+                     (unsigned long)ack.syncedEpochSec,
+                     (unsigned)ack.status);
+}
+
+TimeSyncNodeState GwScheduleManager::getPoleTimeSyncState(uint16_t poleId) const {
+  int slot = findTimeSyncSlot(poleId);
+  if (slot < 0) return TIME_SYNC_UNSYNCED;
+  return timeSyncNodes[slot].state;
+}
+
+void GwScheduleManager::getTimeSyncSummary(GwTimeSyncSummary& outSummary) const {
+  memset(&outSummary, 0, sizeof(outSummary));
+  outSummary.gatewayTimeSynced  = isTimeSynced();
+  outSummary.lastBroadcastSeq   = lastBroadcastSeq;
+  outSummary.lastBroadcastEpoch = lastBroadcastEpoch;
+
+  uint8_t totalPoles = gwRegistry.getActiveCount();
+  for (uint8_t i = 0; i < totalPoles; i++) {
+    const RegisteredPole* p = gwRegistry.getPoleByIndex(i);
+    if (!p || p->status != POLE_STATUS_ACTIVE) continue;
+    outSummary.totalActivePoles++;
+    TimeSyncNodeState st = getPoleTimeSyncState(p->poleId);
+    switch (st) {
+      case TIME_SYNC_CONFIRMED: outSummary.confirmedCount++; break;
+      case TIME_SYNC_SENT:
+      case TIME_SYNC_PENDING:   outSummary.sentCount++; break;
+      case TIME_SYNC_FAILED:    outSummary.failedCount++; break;
+      case TIME_SYNC_UNSYNCED:
+      default:                  outSummary.unsyncedCount++; break;
+    }
+  }
+}
+
+void GwScheduleManager::removeTimeSyncForPole(uint16_t poleId) {
+  int slot = findTimeSyncSlot(poleId);
+  if (slot >= 0) {
+    memset(&timeSyncNodes[slot], 0, sizeof(timeSyncNodes[slot]));
+  }
 }
 
 bool GwScheduleManager::addSchedule(uint16_t poleId, uint8_t feederId,
@@ -152,13 +285,17 @@ bool GwScheduleManager::addSchedule(uint16_t poleId, uint8_t feederId,
 
 bool GwScheduleManager::armAutoOffTimer(uint16_t poleId, uint8_t feederId, uint32_t minutes) {
   if (minutes == 0) return false;
+  uint32_t nowMs = millis();
 
   // Check if existing rule exists for this pole/feeder
   for (uint8_t i = 0; i < ruleCount; i++) {
     if (rules[i].poleId == poleId && rules[i].feederId == feederId) {
+      rules[i].enabled = true;
       rules[i].autoOffArmed = true;
       rules[i].autoOffMinutes = minutes;
       rules[i].autoOffStartEpoch = getEpoch();
+      autoOffStartMs[i] = nowMs;
+      autoOffArmedMsValid[i] = true;
       saveSchedules();
       return true;
     }
@@ -166,7 +303,8 @@ bool GwScheduleManager::armAutoOffTimer(uint16_t poleId, uint8_t feederId, uint3
 
   // Create new rule for countdown auto-off
   if (ruleCount < GW_MAX_SCHEDULE_RULES) {
-    FeederScheduleRule &r = rules[ruleCount++];
+    uint8_t idx = ruleCount++;
+    FeederScheduleRule &r = rules[idx];
     r.enabled = true;
     r.poleId = poleId;
     r.feederId = feederId;
@@ -178,6 +316,8 @@ bool GwScheduleManager::armAutoOffTimer(uint16_t poleId, uint8_t feederId, uint3
     r.autoOffArmed = true;
     r.autoOffMinutes = minutes;
     r.autoOffStartEpoch = getEpoch();
+    autoOffStartMs[idx] = nowMs;
+    autoOffArmedMsValid[idx] = true;
     saveSchedules();
     return true;
   }
@@ -191,6 +331,8 @@ bool GwScheduleManager::cancelAutoOffTimer(uint16_t poleId, uint8_t feederId) {
       rules[i].autoOffArmed = false;
       rules[i].autoOffMinutes = 0;
       rules[i].autoOffStartEpoch = 0;
+      autoOffStartMs[i] = 0;
+      autoOffArmedMsValid[i] = false;
       found = true;
     }
   }
@@ -209,8 +351,12 @@ bool GwScheduleManager::removeSchedule(uint8_t index) {
   if (index >= ruleCount) return false;
   for (uint8_t i = index; i < ruleCount - 1; i++) {
     rules[i] = rules[i + 1];
+    autoOffStartMs[i] = autoOffStartMs[i + 1];
+    autoOffArmedMsValid[i] = autoOffArmedMsValid[i + 1];
   }
   ruleCount--;
+  autoOffStartMs[ruleCount] = 0;
+  autoOffArmedMsValid[ruleCount] = false;
   saveSchedules();
   return true;
 }
@@ -221,9 +367,13 @@ void GwScheduleManager::removeSchedulesForPole(uint16_t poleId) {
     if (rules[i].poleId == poleId) {
       for (uint8_t j = (uint8_t)i; j + 1 < ruleCount; j++) {
         rules[j] = rules[j + 1];
+        autoOffStartMs[j] = autoOffStartMs[j + 1];
+        autoOffArmedMsValid[j] = autoOffArmedMsValid[j + 1];
       }
       ruleCount--;
       memset(&rules[ruleCount], 0, sizeof(FeederScheduleRule));
+      autoOffStartMs[ruleCount] = 0;
+      autoOffArmedMsValid[ruleCount] = false;
       changed = true;
     }
   }
@@ -240,9 +390,13 @@ void GwScheduleManager::removeSchedulesForFeeder(uint16_t poleId, uint8_t feeder
     if (rules[i].poleId == poleId && rules[i].feederId == feederId) {
       for (uint8_t j = (uint8_t)i; j + 1 < ruleCount; j++) {
         rules[j] = rules[j + 1];
+        autoOffStartMs[j] = autoOffStartMs[j + 1];
+        autoOffArmedMsValid[j] = autoOffArmedMsValid[j + 1];
       }
       ruleCount--;
       memset(&rules[ruleCount], 0, sizeof(FeederScheduleRule));
+      autoOffStartMs[ruleCount] = 0;
+      autoOffArmedMsValid[ruleCount] = false;
       changed = true;
     }
   }
@@ -283,21 +437,31 @@ void GwScheduleManager::evaluateSchedules(uint32_t nowEpoch) {
     }
     uint8_t activeGroupMask = (uint8_t)(0x3F & ~gwRegistry.getFeederDisabledMask(r.poleId));
 
-    // 1. Auto-OFF Countdown Timer Evaluation
+    // 1. Auto-OFF Countdown Timer Evaluation (monotonic millis() avoids NTP step jumps)
     if (r.autoOffArmed && r.autoOffMinutes > 0) {
-      uint32_t elapsedSec = (nowEpoch >= r.autoOffStartEpoch) ? (nowEpoch - r.autoOffStartEpoch) : 0;
-      if (elapsedSec >= (r.autoOffMinutes * 60)) {
+      bool fired = false;
+      if (autoOffArmedMsValid[i]) {
+        uint32_t elapsedMs = (uint32_t)(millis() - autoOffStartMs[i]);
+        fired = (elapsedMs >= (uint32_t)(r.autoOffMinutes * 60000UL));
+      } else {
+        // After reboot: rebase monotonic timer unless both epochs are valid synced UTC times
+        if (synced && r.autoOffStartEpoch > 1700000000UL && nowEpoch >= r.autoOffStartEpoch) {
+          fired = ((nowEpoch - r.autoOffStartEpoch) >= (r.autoOffMinutes * 60UL));
+        } else {
+          autoOffStartMs[i] = millis();
+          autoOffArmedMsValid[i] = true;
+        }
+      }
+      if (fired) {
         #if defined(ARDUINO)
         Serial.printf("[SCHEDULE] ⏰ Auto-OFF timer fired for Pole 0x%04X Feeder %u\n", r.poleId, r.feederId);
         #endif
-        uint32_t seq = 0;
-        if (r.feederId == 0) {
-          gwMesh.sendFeederCommand(r.poleId, 0x00, 0, activeGroupMask ? activeGroupMask : 0x3F, seq);
-        } else {
-          gwMesh.sendFeederCommand(r.poleId, r.feederId, 0, 0, seq);
-        }
+        dispatchScheduleCommand(r.poleId, r.feederId, 0, activeGroupMask, "AUTOOFF");
         r.autoOffArmed = false;
         r.autoOffMinutes = 0;
+        r.autoOffStartEpoch = 0;
+        autoOffStartMs[i] = 0;
+        autoOffArmedMsValid[i] = false;
       }
     }
 
@@ -314,12 +478,7 @@ void GwScheduleManager::evaluateSchedules(uint32_t nowEpoch) {
           #if defined(ARDUINO)
           Serial.printf("[SCHEDULE] ⏰ Scheduled ON fired for Pole 0x%04X Feeder %u\n", r.poleId, r.feederId);
           #endif
-          uint32_t seq = 0;
-          if (r.feederId == 0) {
-            gwMesh.sendFeederCommand(r.poleId, 0x00, 1, activeGroupMask, seq);
-          } else {
-            gwMesh.sendFeederCommand(r.poleId, r.feederId, 1, 0, seq);
-          }
+          dispatchScheduleCommand(r.poleId, r.feederId, 1, activeGroupMask, "SCHED");
         }
         if (!r.recurringDaily) {
           r.enabled = false; // Disable one-time schedule
@@ -334,12 +493,7 @@ void GwScheduleManager::evaluateSchedules(uint32_t nowEpoch) {
         #if defined(ARDUINO)
         Serial.printf("[SCHEDULE] ⏰ Scheduled OFF fired for Pole 0x%04X Feeder %u\n", r.poleId, r.feederId);
         #endif
-        uint32_t seq = 0;
-        if (r.feederId == 0) {
-          gwMesh.sendFeederCommand(r.poleId, 0x00, 0, activeGroupMask ? activeGroupMask : 0x3F, seq);
-        } else {
-          gwMesh.sendFeederCommand(r.poleId, r.feederId, 0, 0, seq);
-        }
+        dispatchScheduleCommand(r.poleId, r.feederId, 0, activeGroupMask, "SCHED");
       }
     }
   }

@@ -1009,3 +1009,29 @@ bool CommandSecurity::verifySetParentAckAuth(
   if (!computeSetParentAckAuth(ack, expectedTag)) return false;
   return constantTimeCompare(expectedTag, ack.hmacTag, 32);
 }
+
+bool CommandSecurity::computeTimeSyncAckAuth(
+    const PktTimeSyncAckPayload &ack,
+    uint8_t outAuthTag[16]) const {
+  if (!keyProvisioned || !outAuthTag) return false;
+  uint8_t buf[17];
+  buf[0] = 'T';
+  buf[1] = 'A';
+  writeU16BE(&buf[2], ack.poleId);
+  writeU32BE(&buf[4], ack.sequenceNumber);
+  writeU32BE(&buf[8], ack.syncedEpochSec);
+  buf[12] = ack.status;
+  writeU32BE(&buf[13], activeKeyEpoch);
+  uint8_t fullMac[MSCB_HMAC_TAG_BYTES];
+  computeHmacSha256(provisionedKey, MSCB_KEY_LEN_BYTES, buf, sizeof(buf), fullMac);
+  memcpy(outAuthTag, fullMac, 16);
+  return true;
+}
+
+bool CommandSecurity::verifyTimeSyncAckAuth(
+    const PktTimeSyncAckPayload &ack) const {
+  if (!keyProvisioned || !mscbHasNonZeroBytes(ack.authTag, 16)) return false;
+  uint8_t expectedTag[16];
+  if (!computeTimeSyncAckAuth(ack, expectedTag)) return false;
+  return constantTimeCompare(expectedTag, ack.authTag, 16);
+}

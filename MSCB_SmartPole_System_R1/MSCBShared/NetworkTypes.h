@@ -271,6 +271,54 @@ inline const char* mcbFeedbackStateToString(McbFeedbackState st) {
 }
 
 // =====================================================================
+//  R3.4 COMMAND TARGETS, EXECUTION STATUS & TIME SYNC STATE
+// =====================================================================
+enum CommandTargetKind : uint8_t {
+  CMD_TARGET_SINGLE_POLE            = 1,
+  CMD_TARGET_SINGLE_FEEDER          = 2,
+  CMD_TARGET_POLE_ALL_FEEDERS       = 3,
+  CMD_TARGET_POLE_FEEDER_MASK       = 4,
+  CMD_TARGET_LOGICAL_FEEDER_NETWORK = 5,
+  CMD_TARGET_POLE_GROUP             = 6,
+  CMD_TARGET_SUBGW_LOCAL            = 7,
+  CMD_TARGET_SUBGW_SUBTREE          = 8,
+  CMD_TARGET_ALL_ACTIVE_POLES       = 9,
+  CMD_TARGET_EMERGENCY_OFF          = 10
+};
+
+enum CommandExecStatus : uint8_t {
+  CMD_EXEC_QUEUED                  = 0,
+  CMD_EXEC_DISPATCHED              = 1,
+  CMD_EXEC_CONFIRMED_AUX           = 2,
+  CMD_EXEC_CONFIRMED_OUTPUT_NO_AUX = 3,
+  CMD_EXEC_PARTIAL                 = 4,
+  CMD_EXEC_REJECTED                = 5,
+  CMD_EXEC_TIME_UNSYNCED           = 6,
+  CMD_EXEC_TIMEOUT                 = 7,
+  CMD_EXEC_DISPATCH_FAILED         = 8,
+  CMD_EXEC_UNREACHABLE             = 9
+};
+
+enum TimeSyncNodeState : uint8_t {
+  TIME_SYNC_UNSYNCED  = 0,
+  TIME_SYNC_PENDING   = 1,
+  TIME_SYNC_SENT      = 2,
+  TIME_SYNC_CONFIRMED = 3,
+  TIME_SYNC_FAILED    = 4
+};
+
+inline const char* timeSyncNodeStateToString(TimeSyncNodeState st) {
+  switch (st) {
+    case TIME_SYNC_CONFIRMED: return "TIME_SYNC_CONFIRMED";
+    case TIME_SYNC_SENT:      return "TIME_SYNC_SENT";
+    case TIME_SYNC_PENDING:   return "TIME_SYNC_PENDING";
+    case TIME_SYNC_FAILED:    return "TIME_SYNC_FAILED";
+    case TIME_SYNC_UNSYNCED:
+    default:                  return "TIME_UNSYNCED";
+  }
+}
+
+// =====================================================================
 //  ELECTRICAL MEASUREMENT DATA STRUCTURES (21 CHANNELS PER POLE)
 // =====================================================================
 

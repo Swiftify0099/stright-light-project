@@ -140,6 +140,15 @@ public:
   void toLowerCase() {
     std::transform(begin(), end(), begin(), ::tolower);
   }
+  void trim() {
+    size_t start = find_first_not_of(" \t\r\n");
+    if (start == std::string::npos) {
+      clear();
+      return;
+    }
+    size_t endPos = find_last_not_of(" \t\r\n");
+    assign(substr(start, endPos - start + 1));
+  }
 };
 
 class MockSerial {

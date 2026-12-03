@@ -354,7 +354,20 @@ void loop() {
             if (inFrame.header.payloadLen >= sizeof(PktTimeSyncPayload)) {
               PktTimeSyncPayload syncPkt;
               memcpy(&syncPkt, inFrame.payload, sizeof(PktTimeSyncPayload));
-              poleTimeMgr.processTimeSyncPayload(syncPkt);
+              PktTimeSyncAckPayload tsAck;
+              poleTimeMgr.processTimeSyncPayload(syncPkt, &tsAck);
+              if (poleStorage.isRegistered() &&
+                  mscbIsValidAssignedPoleId(poleStorage.getAssignedPoleId()) &&
+                  poleMesh.isGatewayReachable() &&
+                  cmdSecurity.isKeyProvisioned()) {
+                tsAck.poleId = poleStorage.getAssignedPoleId();
+                if (cmdSecurity.computeTimeSyncAckAuth(tsAck, tsAck.authTag)) {
+                  poleMesh.sendUplinkPacket(PKT_CMD_TIME_SYNC_ACK,
+                                            (const uint8_t*)&tsAck,
+                                            sizeof(PktTimeSyncAckPayload),
+                                            PRIO_NORMAL);
+                }
+              }
             }
             break;
           }

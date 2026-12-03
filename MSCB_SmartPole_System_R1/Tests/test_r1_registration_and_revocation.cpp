@@ -6,6 +6,7 @@
 #include "ArduinoMock.h"
 #include "../MSCBShared/Protocol.h"
 #include "../MSCBShared/NetworkTypes.h"
+#include "../MSCBShared/CommandSecurity.h"
 #include "../Gateway_ESP32S3/GwNodeRegistry.h"
 #include "../FieldPole_ESP32/PoleRegistrationClient.h"
 #include "../FieldPole_ESP32/PoleStorageManager.h"
@@ -31,6 +32,14 @@ int main() {
   std::cout << "  TEST SUITE 2: NODE DISCOVERY, REGISTRATION & REVOCATION" << std::endl;
   std::cout << "========================================================" << std::endl;
 
+  const uint8_t masterKey[MSCB_KEY_LEN_BYTES] = {
+    0x01,0x02,0x03,0x04,0x05,0x06,0x07,0x08,
+    0x11,0x12,0x13,0x14,0x15,0x16,0x17,0x18,
+    0x21,0x22,0x23,0x24,0x25,0x26,0x27,0x28,
+    0x31,0x32,0x33,0x34,0x35,0x36,0x37,0x38
+  };
+  cmdSecurity.provisionKey(masterKey, sizeof(masterKey), 1);
+
   GwNodeRegistry reg;
   reg.begin();
   poleStorage.begin();
@@ -44,9 +53,12 @@ int main() {
     PktRegisterRequestPayload req;
     memset(&req, 0, sizeof(req));
     memcpy(req.macAddress, mac1, 6);
+    req.nodeType = 1;
     req.firmwareVersion = 0x0100;
     req.candidateParent1 = MSCB_GATEWAY_NODE_ID;
     req.sessionToken = 0x12345678;
+    req.nonce = 1;
+    cmdSecurity.computeRegisterRequestAuth(req, req.authTag);
 
     PktRegisterResponsePayload resp;
     uint8_t status = reg.handleJoinRequest(req, -68, 8, resp);
@@ -57,6 +69,8 @@ int main() {
                 "Pending registration queue count incremented to 1");
 
     // Duplicate join request while pending should not duplicate queue entries
+    req.nonce = 2;
+    cmdSecurity.computeRegisterRequestAuth(req, req.authTag);
     status = reg.handleJoinRequest(req, -67, 9, resp);
     TEST_REPORT(status == REG_RESP_PENDING_APPROVAL && reg.getPendingCount() == 1, "UNIT_PASS",
                 "Duplicate join request from same MAC suppressed; pending count unchanged");
@@ -68,7 +82,8 @@ int main() {
   std::cout << "\n[2. TELEGRAM ADMIN APPROVAL & LOGICAL ID ALLOCATION]" << std::endl;
   uint16_t assignedId1 = 0;
   {
-    bool approved = reg.approvePending(mac1, assignedId1);
+    bool approved = reg.approvePending(mac1, assignedId1, "Pole 1", "Zone A", "Admin");
+    reg.confirmPoleHandshake(assignedId1);
     TEST_REPORT(approved, "INTEGRATION_PASS", "Admin approval transaction succeeded");
     TEST_REPORT(assignedId1 == GW_POLE_ID_START, "UNIT_PASS",
                 "First approved Pole allocated starting logical ID (0x0002)");
@@ -88,6 +103,7 @@ int main() {
     PoleRegistrationClient client;
     client.begin();
     client.setMacAddress(mac1);
+    client.triggerRegistrationRequest();
 
     PktRegisterResponsePayload resp;
     memset(&resp, 0, sizeof(resp));
@@ -96,6 +112,10 @@ int main() {
     resp.assignedPoleId = assignedId1;
     resp.assignedParent = MSCB_GATEWAY_NODE_ID;
     resp.heartbeatIntervalSec = 30;
+    resp.networkKeyEpoch = cmdSecurity.getActiveKeyEpoch();
+    resp.sessionToken = client.getSessionToken();
+    resp.nonce = client.getLastRequestNonce();
+    cmdSecurity.computeRegisterResponseAuth(resp, resp.authTag);
 
     bool processed = client.handleRegisterResponse(resp);
     TEST_REPORT(processed, "INTEGRATION_PASS", "Field Pole successfully processed approved registration");
@@ -114,8 +134,12 @@ int main() {
     PktRegisterRequestPayload req;
     memset(&req, 0, sizeof(req));
     memcpy(req.macAddress, mac2, 6);
+    req.nodeType = 1;
     req.firmwareVersion = 0x0100;
     req.candidateParent1 = MSCB_GATEWAY_NODE_ID;
+    req.sessionToken = 0x12345679;
+    req.nonce = 3;
+    cmdSecurity.computeRegisterRequestAuth(req, req.authTag);
 
     PktRegisterResponsePayload resp;
     reg.handleJoinRequest(req, -80, 5, resp);
@@ -137,12 +161,20 @@ int main() {
     for (uint8_t i = 2; i <= GW_MAX_MANAGED_POLES; i++) {
       uint8_t m[6] = {0x00, 0x50, 0x00, 0x00, 0x00, i};
       PktRegisterRequestPayload req;
+      memset(&req, 0, sizeof(req));
       memcpy(req.macAddress, m, 6);
+      req.nodeType = 1;
       req.firmwareVersion = 0x0100;
+      req.candidateParent1 = MSCB_GATEWAY_NODE_ID;
+      req.sessionToken = 0x50000000UL + i;
+      req.nonce = 10U + i;
+      cmdSecurity.computeRegisterRequestAuth(req, req.authTag);
       PktRegisterResponsePayload resp;
       reg.handleJoinRequest(req, -70, 8, resp);
       uint16_t id = 0;
-      reg.approvePending(m, id);
+      char dName[24];
+      snprintf(dName, sizeof(dName), "Cap Pole %u", (unsigned)i);
+      reg.approvePending(m, id, dName, "Zone B", "Admin");
     }
 
     TEST_REPORT(reg.getActiveCount() == GW_MAX_MANAGED_POLES, "INTEGRATION_PASS",
@@ -151,8 +183,14 @@ int main() {
     // Attempt to register the 51st node
     uint8_t mac51[6] = {0xFF, 0xFF, 0x51, 0x51, 0x51, 0x51};
     PktRegisterRequestPayload req51;
+    memset(&req51, 0, sizeof(req51));
     memcpy(req51.macAddress, mac51, 6);
+    req51.nodeType = 1;
     req51.firmwareVersion = 0x0100;
+    req51.candidateParent1 = MSCB_GATEWAY_NODE_ID;
+    req51.sessionToken = 0x51515151UL;
+    req51.nonce = 99;
+    cmdSecurity.computeRegisterRequestAuth(req51, req51.authTag);
     PktRegisterResponsePayload resp51;
     uint8_t status51 = reg.handleJoinRequest(req51, -70, 8, resp51);
 
@@ -176,8 +214,13 @@ int main() {
 
     // Now, attempt to re-register the revoked hardware MAC
     PktRegisterRequestPayload rejoinReq;
+    memset(&rejoinReq, 0, sizeof(rejoinReq));
     memcpy(rejoinReq.macAddress, mac1, 6);
+    rejoinReq.nodeType = 1;
     rejoinReq.firmwareVersion = 0x0100;
+    rejoinReq.sessionToken = 0x12349999UL;
+    rejoinReq.nonce = 100;
+    cmdSecurity.computeRegisterRequestAuth(rejoinReq, rejoinReq.authTag);
     PktRegisterResponsePayload rejoinResp;
 
     uint8_t rejoinStatus = reg.handleJoinRequest(rejoinReq, -65, 10, rejoinResp);

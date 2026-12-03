@@ -975,6 +975,7 @@ int main() {
       snprintf(dName, sizeof(dName), "Pole AO %u", (unsigned)(k + 1));
       gwRegistry.approvePending(extraMac, extraPoleId, dName, "North Sector AO", "TestAdmin");
       if (extraPoleId > 0) {
+        gwRegistry.confirmPoleHandshake(extraPoleId);
         gwRegistry.updateNodeTelemetry(extraPoleId, MSCB_GATEWAY_NODE_ID, 0, 1, 0, 0, 0,
                                        230.0f, 0.0f, -65, 9, 0, 0);
       }

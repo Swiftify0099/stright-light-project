@@ -55,6 +55,8 @@ static void initGatewayLoopWatchdog(uint32_t timeoutSec) {
 #include "GwFirmwareManager.h"
 #include "GwScheduleManager.h"
 #include "GwNetworkQueue.h"
+#include "GwCommandEngine.h"
+#include "GwAuditLog.h"
 #include <CommandSecurity.h>
 
 // =====================================================================
@@ -196,10 +198,10 @@ void setup() {
     Serial.println(F("[LORA] 🚨 RADIO_FAULT: SX1278 transceiver not detected on FSPI bus! LoRa mesh offline."));
   }
 
-  // Initialize Mesh Coordinator
+  // Initialize Audit Log, Mesh Coordinator & Authoritative Command Engine
+  gwAuditLog.begin();
   gwMesh.begin();
-
-  // Initialize Bounded Network-Wide Command Queue
+  gwCmdEngine.begin();
   gwNetworkQueue.begin();
 
   // Initialize Heartbeat & Offline Monitor
@@ -259,8 +261,9 @@ void loop() {
   // 3. Service Telegram Admin Bot (polling & alert dispatch)
   gwTelegram.service();
 
-  // 4. Service Feeder Schedule Manager & NTP Clock
+  // 4. Service Feeder Schedule Manager, Command Engine & NTP Clock
   gwSchedule.service();
+  gwNetworkQueue.service();
 
   // 5. Periodic Pole Heartbeat & Offline State Check (every 5 seconds)
   if (currentMs - s_lastHealthCheckMs >= 5000) {

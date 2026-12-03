@@ -260,6 +260,7 @@ int main() {
   std::cout << "\n[TEST 15: REGISTRATION APPROVAL & HANDSHAKE]" << std::endl;
   uint16_t assignedId = 0;
   bool approved = gwRegistry.approvePending(poleMac, assignedId, "Pole 2", "Bay 2", "Admin");
+  if (approved) gwRegistry.confirmPoleHandshake(assignedId);
   TEST_ASSERT(approved && assignedId == GW_POLE_ID_START, "INTEGRATION_PASS", "Approved pending node assigned Pole ID 0x0002");
   TEST_ASSERT(gwRegistry.getActiveCount() == 1, "UNIT_PASS", "Active pole count updated to 1");
   TEST_ASSERT(gwRegistry.getPendingCount() == 0, "UNIT_PASS", "Pending queue decremented upon approval");
@@ -276,7 +277,7 @@ int main() {
   appResp.assignedPoleId = assignedId;
   appResp.assignedParent = MSCB_GATEWAY_NODE_ID;
   appResp.heartbeatIntervalSec = 30;
-  appResp.keyEpoch = cmdSecurity.getActiveKeyEpoch();
+  appResp.networkKeyEpoch = cmdSecurity.getActiveKeyEpoch();
   appResp.sessionToken = regClient.getSessionToken();
   appResp.nonce = regClient.getLastRequestNonce();
   cmdSecurity.computeRegisterResponseAuth(appResp, appResp.authTag);
@@ -329,8 +330,10 @@ int main() {
     gwRegistry.handleJoinRequest(regReq, -65, 10, regResp);
     uint16_t allocId = 0;
     char pName[24];
-    snprintf(pName, sizeof(pName), "Pole %u", (unsigned)p);
-    gwRegistry.approvePending(m, allocId, pName, "Road A", "Admin");
+    snprintf(pName, sizeof(pName), "Pole Net %u", (unsigned)p);
+    if (gwRegistry.approvePending(m, allocId, pName, "Road A", "Admin")) {
+      gwRegistry.confirmPoleHandshake(allocId);
+    }
   }
   TEST_ASSERT(gwRegistry.getActiveCount() == 50, "INTEGRATION_PASS", "All 50 Pole slots active in registry");
 
@@ -412,7 +415,7 @@ int main() {
   gwTelegram.clearLastSent();
   gwTelegram.executeAllPolesNetworkWide(adminChatId, 0); // All OFF
   TEST_ASSERT(gwRadio.getPacketsTx() > txBeforeNet &&
-              strstr(gwTelegram.getLastSentMessageText(), "NETWORK-WIDE ALL FEEDERS OFF STARTED") != nullptr,
+              strstr(gwTelegram.getLastSentMessageText(), "NETWORK ALL OFF STARTED") != nullptr,
               "INTEGRATION_PASS", "Network-wide command iterates and dispatches per-pole authenticated commands");
 
   // -------------------------------------------------------------

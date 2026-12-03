@@ -47,6 +47,17 @@ struct FeederScheduleRule {
   uint32_t autoOffStartEpoch; // Epoch when timer started
 };
 
+struct GwTimeSyncSummary {
+  bool     gatewayTimeSynced;
+  uint32_t lastBroadcastSeq;
+  uint32_t lastBroadcastEpoch;
+  uint8_t  totalActivePoles;
+  uint8_t  confirmedCount;
+  uint8_t  sentCount;
+  uint8_t  unsyncedCount;
+  uint8_t  failedCount;
+};
+
 class GwScheduleManager {
 public:
   GwScheduleManager();
@@ -59,7 +70,13 @@ public:
   uint32_t getEpoch() const;
   void getIstTimeStr(char* outBuf, size_t maxLen) const;
   void broadcastMeshTimeSync();
+  bool broadcastMeshTimeSyncWithStatus();
   void requestMeshTimeSyncSoon(uint32_t delayMs = 800UL);
+  void onTimeSyncAck(const PktTimeSyncAckPayload& ack);
+  TimeSyncNodeState getPoleTimeSyncState(uint16_t poleId) const;
+  void getTimeSyncSummary(struct GwTimeSyncSummary& outSummary) const;
+  void removeTimeSyncForPole(uint16_t poleId);
+  uint32_t getLastBroadcastSeq() const { return lastBroadcastSeq; }
 
   // Schedule Management
   bool addSchedule(uint16_t poleId, uint8_t feederId,
@@ -85,12 +102,28 @@ private:
 
   uint8_t            ruleCount;
   FeederScheduleRule rules[GW_MAX_SCHEDULE_RULES];
+  uint32_t           autoOffStartMs[GW_MAX_SCHEDULE_RULES];
+  bool               autoOffArmedMsValid[GW_MAX_SCHEDULE_RULES];
   uint32_t           lastServiceMs;
   uint32_t           lastMeshSyncMs;
   uint32_t           lastNtpCheckMs;
   bool               initialSyncSent;
   bool               pendingImmediateSync;
   uint32_t           pendingSyncAtMs;
+  uint32_t           lastBroadcastSeq;
+  uint32_t           lastBroadcastEpoch;
+  struct GwPoleTimeSyncEntry {
+    bool              inUse;
+    uint16_t          poleId;
+    TimeSyncNodeState state;
+    uint32_t          lastSentSeq;
+    uint32_t          lastAckSeq;
+    uint32_t          lastSyncedEpoch;
+    uint32_t          lastAckMs;
+  };
+  GwPoleTimeSyncEntry timeSyncNodes[GW_MAX_MANAGED_POLES];
+  int                 findTimeSyncSlot(uint16_t poleId) const;
+  int                 ensureTimeSyncSlot(uint16_t poleId);
 
 #if defined(ARDUINO)
   Preferences        prefs;

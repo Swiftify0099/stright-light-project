@@ -18,13 +18,12 @@
 #include <cassert>
 #include <sstream>
 
-// Definitions for Arduino mock globals
-unsigned long g_simulatedTimeMs = 1000UL;
+// Definitions for Arduino mock globals (bind g_simulatedTimeMs to ArduinoMock::g_simulatedMillis)
+#define g_simulatedTimeMs g_simulatedMillis
 uint8_t g_pinModes[40] = {0};
 uint8_t g_pinOutputs[40] = {0};
 uint8_t g_pinInputs[40] = {0};
 MockSerial Serial;
-MockESP ESP;
 
 // Configuration definitions
 #define RELAY_ACTIVE_LOW true

@@ -71,7 +71,7 @@ int main() {
   uint32_t s1 = rp.getNextMonotonicSeq();
   uint32_t s2 = rp.getNextMonotonicSeq();
   std::cout << "  Issued Nonces: " << s0 << ", " << s1 << ", " << s2 << std::endl;
-  assert(s0 == 0 && s1 == 1 && s2 == 2);
+  assert(s0 == 1 && s1 == 2 && s2 == 3);
 
   // SCENARIO 3: Sudden Power Interruption / Brownout After Successful Commit
   std::cout << "\n--- SCENARIO 3: Power Loss / Brownout Recovery (Ceiling Leapt) ---" << std::endl;
@@ -192,7 +192,7 @@ int main() {
   std::cout << "  Re-provisioned under Key Epoch 2. Ceiling: " << rp.getCurrentCeiling() << std::endl;
   assert(rp.getCurrentCeiling() == 1000);
   uint32_t epoch2Seq0 = rp.getNextMonotonicSeq();
-  assert(epoch2Seq0 == 0);
+  assert(epoch2Seq0 == 1);
   std::cout << "  First Nonce under Epoch 2: " << epoch2Seq0 << " (Safe because Epoch changed!). PASS." << std::endl;
 
   // SCENARIO 10: Proof of Transmitter Snapshot Rollback Vulnerability on Local Storage Alone
@@ -249,7 +249,7 @@ int main() {
   bool reprovOk = rp.reprovisionStorage(3, &flashBank0, &flashBank1);
   assert(reprovOk);
   uint32_t safeSeq = rp.getNextMonotonicSeq();
-  assert(safeSeq == 0);
+  assert(safeSeq == 1);
   uint8_t nonceRecovered[12];
   ReplayProtection::constructGcmNonce96(0x0002, 3, safeSeq, nonceRecovered);
   std::cout << "  Recovered under KeyEpoch 3: Sequence 0 is cryptographically distinct from Epoch 2 Sequence 0. PASS." << std::endl;

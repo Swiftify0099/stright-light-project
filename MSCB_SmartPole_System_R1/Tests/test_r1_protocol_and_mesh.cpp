@@ -6,6 +6,7 @@
 #include "ArduinoMock.h"
 #include "../MSCBShared/Protocol.h"
 #include "../MSCBShared/NetworkTypes.h"
+#include "../MSCBShared/CommandSecurity.h"
 #include "../FieldPole_ESP32/PoleMeshRouter.h"
 #include "../Gateway_ESP32S3/GwMeshCoordinator.h"
 #include "../Gateway_ESP32S3/GwNodeRegistry.h"
@@ -102,6 +103,7 @@ int main() {
   {
     PoleMeshRouter router;
     router.begin();
+    router.setNodeIdentity(POLE_DEFAULT_NODE_ADDRESS, MSCB_GATEWAY_NODE_ID, 1);
 
     // Downstream child (Pole 5) tries to announce beacon with primary parent set to this node (Pole 2)
     // Router MUST ignore to prevent cyclic routing loops!
@@ -148,6 +150,7 @@ int main() {
   {
     PoleMeshRouter router;
     router.begin();
+    router.setNodeIdentity(POLE_DEFAULT_NODE_ADDRESS, MSCB_GATEWAY_NODE_ID, 1);
     router.updateNeighborsFromBeacon(MSCB_GATEWAY_NODE_ID, 0, 0, -70, 8);
     router.selectBestParents();
 
@@ -158,6 +161,8 @@ int main() {
     inFrame.header.version = MSCB_PROTOCOL_VERSION;
     inFrame.header.srcAddress = 0x0007; // Origin: Pole 7
     inFrame.header.dstAddress = MSCB_GATEWAY_NODE_ID; // Destination: Gateway
+    inFrame.header.nextHop = POLE_DEFAULT_NODE_ADDRESS;
+    inFrame.header.previousHopAddress = 0x0007;
     inFrame.header.hopCount = 2;
     inFrame.header.maxHops = 6;
     inFrame.header.seqNumber = 55;
@@ -185,11 +190,19 @@ int main() {
   {
     PoleMeshRouter router;
     router.begin();
+    router.setNodeIdentity(POLE_DEFAULT_NODE_ADDRESS, MSCB_GATEWAY_NODE_ID, 1);
+    router.updateNeighborsFromBeacon(MSCB_GATEWAY_NODE_ID, 0, 0, -70, 8);
+    router.selectBestParents();
 
     MeshWireFrame frame;
     memset(&frame, 0, sizeof(MeshWireFrame));
+    frame.header.magic[0] = MSCB_PROTOCOL_MAGIC_0;
+    frame.header.magic[1] = MSCB_PROTOCOL_MAGIC_1;
+    frame.header.version = MSCB_PROTOCOL_VERSION;
     frame.header.srcAddress = 0x0009;
     frame.header.dstAddress = MSCB_GATEWAY_NODE_ID;
+    frame.header.nextHop = POLE_DEFAULT_NODE_ADDRESS;
+    frame.header.previousHopAddress = 0x0009;
     frame.header.seqNumber = 4001;
     frame.header.hopCount = 1;
     frame.header.maxHops = 6;
@@ -209,24 +222,46 @@ int main() {
   // -----------------------------------------------------------------
   std::cout << "\n[8. CHILD ROUTE MIGRATION UPON PARENT DELETION]" << std::endl;
   {
+    const uint8_t masterKey[MSCB_KEY_LEN_BYTES] = {
+      0x01,0x02,0x03,0x04,0x05,0x06,0x07,0x08,
+      0x11,0x12,0x13,0x14,0x15,0x16,0x17,0x18,
+      0x21,0x22,0x23,0x24,0x25,0x26,0x27,0x28,
+      0x31,0x32,0x33,0x34,0x35,0x36,0x37,0x38
+    };
+    cmdSecurity.provisionKey(masterKey, sizeof(masterKey), 1);
     GwNodeRegistry reg;
+    reg.begin();
     // Register Pole 3 and Pole 4
     uint8_t mac3[6] = {0x00, 0x11, 0x22, 0x33, 0x44, 0x03};
     uint8_t mac4[6] = {0x00, 0x11, 0x22, 0x33, 0x44, 0x04};
 
     PktRegisterRequestPayload req3;
+    memset(&req3, 0, sizeof(req3));
     memcpy(req3.macAddress, mac3, 6);
+    req3.nodeType = 1;
+    req3.candidateParent1 = MSCB_GATEWAY_NODE_ID;
+    req3.sessionToken = 0x33000003UL;
+    req3.nonce = 1;
+    cmdSecurity.computeRegisterRequestAuth(req3, req3.authTag);
     PktRegisterResponsePayload resp3;
     reg.handleJoinRequest(req3, -70, 8, resp3);
     uint16_t id3 = 0;
-    reg.approvePending(mac3, id3);
+    reg.approvePending(mac3, id3, "Pole 3", "Bay 3", "Admin");
+    reg.confirmPoleHandshake(id3);
 
     PktRegisterRequestPayload req4;
+    memset(&req4, 0, sizeof(req4));
     memcpy(req4.macAddress, mac4, 6);
+    req4.nodeType = 1;
+    req4.candidateParent1 = MSCB_GATEWAY_NODE_ID;
+    req4.sessionToken = 0x33000004UL;
+    req4.nonce = 2;
+    cmdSecurity.computeRegisterRequestAuth(req4, req4.authTag);
     PktRegisterResponsePayload resp4;
     reg.handleJoinRequest(req4, -75, 7, resp4);
     uint16_t id4 = 0;
-    reg.approvePending(mac4, id4);
+    reg.approvePending(mac4, id4, "Pole 4", "Bay 4", "Admin");
+    reg.confirmPoleHandshake(id4);
 
     // Make Pole 4 use Pole 3 as parent
     RegisteredPole* p4 = reg.findPoleById(id4);
@@ -237,8 +272,9 @@ int main() {
     // Delete Pole 3
     reg.deleteAndRevokePole(id3, "ADMIN_TEST", "TEST_DELETION");
 
-    // Child (Pole 4) must have been migrated back to Gateway (0x0001)
-    TEST_REPORT(p4->primaryParent == MSCB_GATEWAY_NODE_ID && p4->rank == 1, "INTEGRATION_PASS",
+    // Re-lookup Pole 4 after active slot compaction
+    p4 = reg.findPoleById(id4);
+    TEST_REPORT(p4 != NULL && p4->primaryParent == MSCB_GATEWAY_NODE_ID && p4->rank == 1, "INTEGRATION_PASS",
                 "Child route migration: Child of deleted parent automatically migrated to Gateway");
   }
 

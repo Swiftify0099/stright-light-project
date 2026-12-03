@@ -1006,32 +1006,43 @@ int main() {
             strstr(gwTelegram.getLastSentKeyboardJson(), "PAR_SEL:") != nullptr,
         "R4.7j-1 Pole Detail hides Delete Pole button and shows Change Parent button");
 
-  const char* blockedDeleteCbs[] = {
-      "MENU:DEL", "MENU:DEL:0", "DEL_PROMPT:3", "REM_CONFIRM:3",
-      "REV_PROMPT:3", "DEL_CONFIRM:3"
-  };
-  bool allDeletesBlocked = true;
-  for (size_t di = 0; di < sizeof(blockedDeleteCbs) / sizeof(blockedDeleteCbs[0]); di++) {
-    gwTelegram.handleCallback(chatId, blockedDeleteCbs[di]);
-    if (strstr(gwTelegram.getLastSentMessageText(), "POLE DELETION DISABLED") == nullptr ||
+  const char* unconfirmedConfirmCbs[] = { "REM_CONFIRM:3", "DEL_CONFIRM:3" };
+  bool allDeletesGuarded = true;
+  for (size_t di = 0; di < sizeof(unconfirmedConfirmCbs) / sizeof(unconfirmedConfirmCbs[0]); di++) {
+    gwTelegram.handleCallback(chatId, unconfirmedConfirmCbs[di]);
+    if (strstr(gwTelegram.getLastSentMessageText(), "Confirmation") == nullptr ||
         gwRegistry.getActiveCount() != activeBeforeUi ||
         gwRegistry.getRevokedCount() != revBeforeUi) {
-      allDeletesBlocked = false;
+      allDeletesGuarded = false;
     }
   }
-  gwTelegram.handleCommand(chatId, "/delete_3");
-  allDeletesBlocked = allDeletesBlocked &&
-                      (strstr(gwTelegram.getLastSentMessageText(), "POLE DELETION DISABLED") != nullptr);
+  const char* nonDestructiveMenus[] = { "MENU:DEL", "MENU:DEL:0", "DEL_PROMPT:3" };
+  for (size_t mi = 0; mi < sizeof(nonDestructiveMenus) / sizeof(nonDestructiveMenus[0]); mi++) {
+    gwTelegram.handleCallback(chatId, nonDestructiveMenus[mi]);
+    if (gwRegistry.getActiveCount() != activeBeforeUi ||
+        gwRegistry.getRevokedCount() != revBeforeUi) {
+      allDeletesGuarded = false;
+    }
+  }
   gwTelegram.handleCommand(chatId, "/confirm_delete_3");
-  allDeletesBlocked = allDeletesBlocked &&
-                      (strstr(gwTelegram.getLastSentMessageText(), "POLE DELETION DISABLED") != nullptr);
+  allDeletesGuarded = allDeletesGuarded &&
+                      (strstr(gwTelegram.getLastSentMessageText(), "Confirmation") != nullptr);
+  gwTelegram.handleCommand(chatId, "/delete_3");
+  allDeletesGuarded = allDeletesGuarded &&
+                      (strstr(gwTelegram.getLastSentMessageText(), "CONFIRM PERMANENT") != nullptr ||
+                       strstr(gwTelegram.getLastSentMessageText(), "REMOVE") != nullptr) &&
+                      gwRegistry.getActiveCount() == activeBeforeUi &&
+                      gwRegistry.getRevokedCount() == revBeforeUi;
+  // Cancel armed /delete_3 confirmation via second unconfirmed or harmless menu
+  gwTelegram.showMainMenu(chatId);
   gwTelegram.handleCommand(chatId, "🗑️ Delete Pole");
-  allDeletesBlocked = allDeletesBlocked &&
-                      (strstr(gwTelegram.getLastSentMessageText(), "POLE DELETION DISABLED") != nullptr);
-  CHECK(allDeletesBlocked &&
+  allDeletesGuarded = allDeletesGuarded &&
+                      (gwRegistry.getActiveCount() == activeBeforeUi &&
+                       gwRegistry.getRevokedCount() == revBeforeUi);
+  CHECK(allDeletesGuarded &&
             gwRegistry.getActiveCount() == activeBeforeUi &&
             gwRegistry.getRevokedCount() == revBeforeUi,
-        "R4.7j-2 All Telegram Delete/Detach buttons, callbacks & commands refused non-destructively");
+        "R4.7j-2 Guarded two-step Delete/Detach callbacks & commands never delete unconfirmed");
 
   gwTelegram.handleCallback(chatId, "MENU:PAR:0");
   std::set<std::string> parPoleCbs;
@@ -2289,9 +2300,18 @@ int main() {
     g_simulatedMillis += 25000UL;
     gwMesh.service();
     gwTelegram.service();
+    uint8_t confirmedActiveF2 = 0;
+    for (uint8_t ai = 0; ai < gwRegistry.getActiveCount(); ai++) {
+      const RegisteredPole *arp = gwRegistry.getPoleByIndex(ai);
+      if (arp && arp->status == POLE_STATUS_ACTIVE &&
+          gwRegistry.isFeederControllable(arp->poleId, 2)) {
+        confirmedActiveF2++;
+      }
+    }
     CHECK(fdrSelValid && hasFdrGroupsLink && fgrpValid &&
-              f2CommandsSent == gwRegistry.getActiveCount() && !wrongFeederSent,
-          "R4.13c Logical Feeder Circuit (F2 grid-wide) targets Channel 2 across all active poles");
+              confirmedActiveF2 >= 6 &&
+              f2CommandsSent == confirmedActiveF2 && !wrongFeederSent,
+          "R4.13c Logical Feeder Circuit (F2 grid-wide) targets Channel 2 across all confirmed active poles");
   }
 
   // R4.13d: Dynamic JSON escaping across all Telegram inline keyboards with quotes/backslashes/newlines

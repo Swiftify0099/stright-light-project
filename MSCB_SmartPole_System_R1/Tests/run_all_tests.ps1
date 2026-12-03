@@ -14,6 +14,13 @@ $SHARED_SOURCES = @(
     "Gateway_ESP32S3/GwScheduleManager.cpp",
     "Gateway_ESP32S3/GwFirmwareManager.cpp",
     "Gateway_ESP32S3/GwNetworkQueue.cpp",
+    "Gateway_ESP32S3/GwAuditLog.cpp",
+    "Gateway_ESP32S3/GwCommandTargetResolver.cpp",
+    "Gateway_ESP32S3/GwCommandEngine.cpp",
+    "Gateway_ESP32S3/GwTgParser.cpp",
+    "Gateway_ESP32S3/GwTgMenuBuilder.cpp",
+    "Gateway_ESP32S3/GwTgOutbox.cpp",
+    "Gateway_ESP32S3/GwTgScreens.cpp",
     "FieldPole_ESP32/PoleRegistrationClient.cpp",
     "FieldPole_ESP32/PoleActuators.cpp",
     "FieldPole_ESP32/PoleMeshRouter.cpp",
@@ -59,6 +66,9 @@ try {
         if ($LASTEXITCODE -eq 0) {
             $sharedObjs += $obj
             if ($s -eq "MSCBShared/ReplayProtection.cpp") { $replayObj = $obj }
+        } else {
+            Write-Host "SHARED BUILD FAILED: $s" -ForegroundColor Red
+            $fail++
         }
     }
     & g++ -std=c++14 -w -c @INCLUDES $tempMockWithSerial -o $mockWithSerialObj 2>$null
@@ -71,6 +81,7 @@ try {
 
         $usesShared  = ($raw -match 'Gw[A-Z]\w+\.h|Pole[A-Z]\w+\.h')
         $usesReplay  = ($raw -match 'ReplayProtection\.h')
+        $usesMock    = ($raw -match 'ArduinoMock\.h|<Arduino\.h>')
         $hasMockImpl = ($raw -match 'define\s+ARDUINO_MOCK_IMPLEMENTATION')
         $hasSerial   = ($raw -match 'MockSerial\s+Serial\s*;')
 
@@ -85,6 +96,8 @@ try {
             if (-not $hasMockImpl) {
                 $extraObjs += $(if ($hasSerial) { $mockNoSerialObj } else { $mockWithSerialObj })
             }
+        } elseif ($usesMock -and -not $hasMockImpl) {
+            $extraObjs += $(if ($hasSerial) { $mockNoSerialObj } else { $mockWithSerialObj })
         }
 
         # Build (all temporary .o/.exe outputs isolated in $env:TEMP)
@@ -121,3 +134,4 @@ Write-Host " ALL TESTS SUMMARY"
 Write-Host "============================================================"
 $results | Format-Table -AutoSize
 Write-Host "TOTAL: $pass PASS, $fail FAIL out of $($tests.Count) test files"
+if ($fail -gt 0) { exit 1 } else { exit 0 }

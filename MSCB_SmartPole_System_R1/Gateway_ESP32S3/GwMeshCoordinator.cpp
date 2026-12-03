@@ -9,6 +9,7 @@
 #include "GwHeartbeatMonitor.h"
 #include "GwNetworkQueue.h"
 #include "GwScheduleManager.h"
+#include "GwAuditLog.h"
 #include <cmath>
 #include <string.h>
 
@@ -1212,6 +1213,10 @@ bool GwMeshCoordinator::processIncomingWireFrame(const MeshWireFrame &frame,
                                            ev.busVoltageV, ev.totalCurrentA, ev.timestamp);
         }
         pushElectricalFaultAlert(ev);
+        gwAuditLog.recordf(GW_AUD_ERROR, GW_CAT_FAULT, p->poleId, "ELEC_FLT",
+                           "code=%u m=0x%02X V=%.1f I=%.2f",
+                           (unsigned)ev.alertCode, (unsigned)ev.feederMask,
+                           ev.busVoltageV, ev.totalCurrentA);
       }
       Serial.printf("[ALERT] Electrical fault pkt=0x%02X code=%u pole=0x%04X V=%.1f I=%.2f (len=%u)\n",
                     frame.header.type, (unsigned)ev.alertCode, frame.header.srcAddress,
@@ -1283,6 +1288,39 @@ bool GwMeshCoordinator::processIncomingWireFrame(const MeshWireFrame &frame,
       Serial.printf("[DIAG] PONG from Pole 0x%04X (GW RX RSSI=%d SNR=%d, Pole RX RSSI=%d SNR=%d)\n",
                     frame.header.srcAddress, (int)rssi, (int)snr,
                     (int)poleRxRssi, (int)poleRxSnr);
+      break;
+    }
+
+    case PKT_CMD_TIME_SYNC_ACK: {
+      if (frame.header.payloadLen >= sizeof(PktTimeSyncAckPayload)) {
+        if (!cmdSecurity.isKeyProvisioned()) {
+          hmacFailureCount++;
+          return false;
+        }
+        PktTimeSyncAckPayload tsAck;
+        memcpy(&tsAck, frame.payload, sizeof(PktTimeSyncAckPayload));
+        if (!mscbIsValidAssignedPoleId(tsAck.poleId) ||
+            tsAck.poleId != frame.header.srcAddress) {
+          invalidPacketsCount++;
+          return false;
+        }
+        if (!cmdSecurity.verifyTimeSyncAckAuth(tsAck)) {
+          hmacFailureCount++;
+          Serial.printf("[SECURITY] ❌ TIME_SYNC_ACK HMAC failed from Pole 0x%04X\n",
+                        tsAck.poleId);
+          return false;
+        }
+        RegisteredPole *p = gwRegistry.findPoleById(tsAck.poleId);
+        if (p) {
+          p->lastSeenTimestamp = millis() / 1000;
+          p->lastRssi = rssi;
+          p->lastSnr = snr;
+        }
+        gwSchedule.onTimeSyncAck(tsAck);
+        Serial.printf("[TIME] ✅ TIME_SYNC_ACK from Pole 0x%04X seq=%lu ep=%lu status=%u\n",
+                      tsAck.poleId, (unsigned long)tsAck.sequenceNumber,
+                      (unsigned long)tsAck.syncedEpochSec, (unsigned)tsAck.status);
+      }
       break;
     }
 

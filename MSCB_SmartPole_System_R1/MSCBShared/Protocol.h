@@ -84,6 +84,7 @@ enum PacketType : uint8_t {
   PKT_CMD_RESTORE_COMPLETE     = 0x2A, // Gateway confirms recovery authorization complete
   PKT_CMD_SET_PARENT           = 0x2B, // Gateway directs Field Pole to adopt authorized uplink parent
   PKT_CMD_SET_PARENT_ACK       = 0x2C, // Field Pole confirms or rejects parent reassignment
+  PKT_CMD_TIME_SYNC_ACK        = 0x2D, // Field Pole acknowledges authenticated Mesh Time Sync
 
   // Diagnostic & Maintenance
   PKT_DIAG_PING                = 0x30, // Link-budget round-trip measurement
@@ -94,6 +95,21 @@ enum PacketType : uint8_t {
 // Use in PktFeederCmdPayload::feederId to target all feeders or a grouped subset.
 #define MSCB_FEEDER_ID_ALL          0x00U  // Target all 6 feeders (staggered execution)
 #define MSCB_FEEDER_ID_GROUP_MASK   0xF0U  // Target group via groupMask bitfield
+#define MSCB_FEEDER_MASK_ALL        0x3FU  // 6-bit mask for Feeders F1..F6
+
+inline uint8_t mscbFeederMaskForId(uint8_t feederId1Based) {
+  return (feederId1Based >= 1 && feederId1Based <= MSCB_FEEDERS_PER_POLE)
+             ? (uint8_t)(1U << (feederId1Based - 1U))
+             : 0U;
+}
+
+inline uint8_t mscbCountMaskBits(uint8_t mask) {
+  uint8_t cnt = 0;
+  for (uint8_t b = 0; b < MSCB_FEEDERS_PER_POLE; b++) {
+    if (mask & (1U << b)) cnt++;
+  }
+  return cnt;
+}
 
 enum FeederCommandAction : uint8_t {
   MSCB_FEEDER_ACT_OFF        = 0,
@@ -331,6 +347,21 @@ struct PktTimeSyncPayload {
   uint32_t sequenceNumber;  // Monotonic sequence number
   uint32_t keyEpoch;        // Active key epoch
   uint8_t  hmacTag[32];     // 256-bit HMAC tag computed over the 16 bytes above
+};
+
+enum TimeSyncAckStatus : uint8_t {
+  TIME_SYNC_ACK_OK             = 0,
+  TIME_SYNC_ACK_REJECTED_AUTH  = 1,
+  TIME_SYNC_ACK_REJECTED_EPOCH = 2,
+  TIME_SYNC_ACK_REJECTED_STALE = 3
+};
+
+struct PktTimeSyncAckPayload {
+  uint16_t poleId;
+  uint32_t sequenceNumber;  // Mirrors PktTimeSyncPayload::sequenceNumber
+  uint32_t syncedEpochSec;  // Verified UTC epoch anchored on Field Pole
+  uint8_t  status;          // TimeSyncAckStatus
+  uint8_t  authTag[16];     // 128-bit truncated HMAC-SHA256 tag
 };
 
 struct PktFeederCmdPayload {

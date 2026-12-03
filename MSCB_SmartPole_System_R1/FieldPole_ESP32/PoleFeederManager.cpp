@@ -241,6 +241,12 @@ FeederCommandAckState PoleFeederManager::executeFeederSwitch(uint8_t feederId1Ba
     return FEEDER_ACK_REJECTED_LOCKED;
   }
 
+  // 4b. Emergency shutdown latch: reject ON distinctly before generic driver-ready check
+  if (poleActuators.isEmergencyActive() ||
+      poleActuators.getDriverState() == ACTUATOR_STATE_EMERGENCY_STOP) {
+    return FEEDER_ACK_REJECTED_FAULT;
+  }
+
   // 5. Actuator Driver Diagnostic Fault: reject ON
   if (!poleActuators.isDiagnosticPassed() || poleActuators.getDriverState() != ACTUATOR_STATE_READY) {
     return FEEDER_ACK_HARDWARE_FAULT;

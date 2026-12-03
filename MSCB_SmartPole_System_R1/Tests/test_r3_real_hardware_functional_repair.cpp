@@ -367,6 +367,7 @@ int main() {
 
   // Approve with mandatory name & location
   bool appOk = gwRegistry.approvePending(mockMac1, outId1, "North Gate Pole", "Ring Road Km 12", "ADMIN_1");
+  if (appOk) gwRegistry.confirmPoleHandshake(outId1);
   TEST_ASSERT(appOk, "F.3 Approval with mandatory name & location succeeds");
   TEST_ASSERT(outId1 == 0x0002, "F.4 Assigned Pole ID == 0x0002");
 

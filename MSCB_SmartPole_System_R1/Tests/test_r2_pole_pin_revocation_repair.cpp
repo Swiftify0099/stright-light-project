@@ -19,6 +19,7 @@
 #include "../FieldPole_ESP32/PoleMeshRouter.h"
 #include "../Gateway_ESP32S3/GwNodeRegistry.h"
 #include "../Gateway_ESP32S3/GwMeshCoordinator.h"
+#include "../MSCBShared/CommandSecurity.h"
 
 #include <iostream>
 #include <cassert>
@@ -99,6 +100,13 @@ int main() {
   // -------------------------------------------------------------------------
   std::cout << "\n--- SECTION 2: GATEWAY REGISTRATION & TRANSACTIONAL DELETION ---" << std::endl;
 
+  const uint8_t masterKey[MSCB_KEY_LEN_BYTES] = {
+    0x01,0x02,0x03,0x04,0x05,0x06,0x07,0x08,
+    0x11,0x12,0x13,0x14,0x15,0x16,0x17,0x18,
+    0x21,0x22,0x23,0x24,0x25,0x26,0x27,0x28,
+    0x31,0x32,0x33,0x34,0x35,0x36,0x37,0x38
+  };
+  cmdSecurity.provisionKey(masterKey, sizeof(masterKey), 1);
   gwRegistry.begin();
 
   // 2.1 Capacity constant check
@@ -109,11 +117,17 @@ int main() {
   PktRegisterRequestPayload reqA;
   memset(&reqA, 0, sizeof(reqA));
   memcpy(reqA.macAddress, macA, 6);
+  reqA.nodeType = 1;
   reqA.firmwareVersion = 0x0200;
+  reqA.candidateParent1 = MSCB_GATEWAY_NODE_ID;
+  reqA.sessionToken = 0x220000AAUL;
+  reqA.nonce = 1;
+  cmdSecurity.computeRegisterRequestAuth(reqA, reqA.authTag);
   PktRegisterResponsePayload respA;
   gwRegistry.handleJoinRequest(reqA, -60, 10, respA);
   uint16_t poleIdA = 0;
-  bool approvedA = gwRegistry.approvePending(macA, poleIdA);
+  bool approvedA = gwRegistry.approvePending(macA, poleIdA, "Pole A", "Zone A", "Admin");
+  if (approvedA) gwRegistry.confirmPoleHandshake(poleIdA);
   TEST_ASSERT(approvedA && poleIdA == 0x0002, "Node A registered as POLE-0002");
 
   // Register a child pole (POLE-0003) pointing to POLE-0002 as primaryParent
@@ -121,11 +135,16 @@ int main() {
   PktRegisterRequestPayload reqB;
   memset(&reqB, 0, sizeof(reqB));
   memcpy(reqB.macAddress, macB, 6);
+  reqB.nodeType = 1;
   reqB.candidateParent1 = poleIdA;
+  reqB.sessionToken = 0x220000BBUL;
+  reqB.nonce = 2;
+  cmdSecurity.computeRegisterRequestAuth(reqB, reqB.authTag);
   PktRegisterResponsePayload respB;
   gwRegistry.handleJoinRequest(reqB, -65, 8, respB);
   uint16_t poleIdB = 0;
-  bool approvedB = gwRegistry.approvePending(macB, poleIdB);
+  bool approvedB = gwRegistry.approvePending(macB, poleIdB, "Pole B", "Zone B", "Admin");
+  if (approvedB) gwRegistry.confirmPoleHandshake(poleIdB);
   TEST_ASSERT(approvedB && poleIdB == 0x0003, "Node B registered as POLE-0003");
   RegisteredPole* childPole = gwRegistry.findPoleById(poleIdB);
   TEST_ASSERT(childPole && childPole->primaryParent == poleIdA, "Node B has Node A as primary parent");
@@ -145,6 +164,11 @@ int main() {
   PktRegisterRequestPayload rejoinReq;
   memset(&rejoinReq, 0, sizeof(rejoinReq));
   memcpy(rejoinReq.macAddress, macA, 6);
+  rejoinReq.nodeType = 1;
+  rejoinReq.candidateParent1 = MSCB_GATEWAY_NODE_ID;
+  rejoinReq.sessionToken = 0x220000CCUL;
+  rejoinReq.nonce = 3;
+  cmdSecurity.computeRegisterRequestAuth(rejoinReq, rejoinReq.authTag);
   PktRegisterResponsePayload rejoinResp;
   uint8_t st = gwRegistry.handleJoinRequest(rejoinReq, -60, 10, rejoinResp);
   TEST_ASSERT(st == REG_RESP_REJECTED_REVOKED, "Join request from revoked MAC strictly rejected");
@@ -158,11 +182,19 @@ int main() {
     // Register temporary pole
     uint8_t dummyMac[6] = {0xE0, 0x00, 0x00, 0x00, 0x00, i};
     PktRegisterRequestPayload dReq;
+    memset(&dReq, 0, sizeof(dReq));
     memcpy(dReq.macAddress, dummyMac, 6);
+    dReq.nodeType = 1;
+    dReq.candidateParent1 = MSCB_GATEWAY_NODE_ID;
+    dReq.sessionToken = 0x22001000UL + i;
+    dReq.nonce = 10U + i;
+    cmdSecurity.computeRegisterRequestAuth(dReq, dReq.authTag);
     PktRegisterResponsePayload dResp;
     gwRegistry.handleJoinRequest(dReq, -70, 8, dResp);
     uint16_t dummyId = 0;
-    gwRegistry.approvePending(dummyMac, dummyId);
+    char dName[24];
+    snprintf(dName, sizeof(dName), "Dummy %u", (unsigned)i);
+    gwRegistry.approvePending(dummyMac, dummyId, dName, "Zone D", "Admin");
     PoleDeleteResult r = gwRegistry.deleteAndRevokePoleEx(dummyId, "ADMIN_FILL", "CAPACITY_TEST");
     assert(r == DELETE_SUCCESS);
   }

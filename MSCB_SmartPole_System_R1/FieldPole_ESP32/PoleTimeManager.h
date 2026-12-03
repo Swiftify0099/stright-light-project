@@ -40,20 +40,24 @@ public:
 
   void begin();
 
-  // Process authenticated time sync packet received from Gateway
-  bool processTimeSyncPayload(const PktTimeSyncPayload &pkt);
+  // Process authenticated time sync packet received from Gateway (optionally populates ACK payload)
+  bool processTimeSyncPayload(const PktTimeSyncPayload &pkt,
+                              PktTimeSyncAckPayload *outAck = nullptr);
 
   // Status and epoch access
   bool isTimeSynced() const;
   uint32_t getCurrentEpoch() const;
   uint32_t getLastSyncLocalMs() const { return localAnchorMs; }
+  uint32_t getLastSequenceNumber() const { return lastSequenceNumber; }
+  TimeSyncNodeState getSyncState() const;
   void invalidateSync();
 
 private:
-  uint32_t epochAnchorSec;
-  uint32_t localAnchorMs;
-  uint32_t lastSequenceNumber;
-  bool     synced;
+  uint32_t          epochAnchorSec;
+  uint32_t          localAnchorMs;
+  uint32_t          lastSequenceNumber;
+  TimeSyncNodeState lastSyncState;
+  bool              synced;
 };
 
 extern PoleTimeManager poleTimeMgr;
