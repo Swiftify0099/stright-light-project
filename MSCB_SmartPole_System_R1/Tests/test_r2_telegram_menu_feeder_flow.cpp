@@ -95,15 +95,22 @@ int main() {
   replayProtector.registerNewSession(GW_POLE_ID_START, 0, 1, 0);
 
   // Initialize Core Managers
+  gwWifi.begin();
+  gwWifi.setConnected(true);
+  gwRadio.begin();
+  gwRadio.setRadioDetected(true);
   gwRegistry.begin();
   gwMesh.begin();
   gwSchedule.begin();
   gwTelegram.begin();
+  poleRadio.begin();
+  poleRadio.setRadioDetected(true);
   poleStorage.begin();
   poleFeederMgr.begin();
 
   const int64_t adminChatId = 5505296197LL;
   const int64_t unauthorizedChatId = 9999999999LL;
+  gwTelegram.setTestAllowlistOverride(&adminChatId, 1);
 
   // -------------------------------------------------------------
   // TEST 1 & 2: Telegram getMe & Online State
@@ -117,78 +124,128 @@ int main() {
   // TEST 3, 4, 5: Menu Generation & Keyboards
   // -------------------------------------------------------------
   std::cout << "\n[TEST 3, 4, 5: MAIN MENU, INLINE & REPLY KEYBOARDS]" << std::endl;
+  gwTelegram.clearLastSent();
   gwTelegram.showMainMenu(adminChatId);
-  TEST_ASSERT(true, "UNIT_PASS", "Main Menu generated and dispatched");
+  String cleanKb, kbErr;
+  TEST_ASSERT(strstr(gwTelegram.getLastSentMessageText(), "MSCB SMART POLE SYSTEM") != nullptr &&
+              strstr(gwTelegram.getLastSentKeyboardJson(), "MENU:POLES:0") != nullptr &&
+              strstr(gwTelegram.getLastSentKeyboardJson(), "MENU:CONFIG") != nullptr &&
+              GwTelegramBot::validateKeyboardJson(gwTelegram.getLastSentKeyboardJson(), true, cleanKb, kbErr),
+              "UNIT_PASS", "Main Menu generated with valid 6-button inline keyboard");
+  gwTelegram.clearLastSent();
   gwTelegram.sendReplyKeyboard(adminChatId, "Action Keyboard Active");
-  TEST_ASSERT(true, "UNIT_PASS", "Persistent Action ReplyKeyboard dispatched");
+  TEST_ASSERT(strstr(gwTelegram.getLastSentMessageText(), "Action Keyboard Active") != nullptr &&
+              strstr(gwTelegram.getLastSentKeyboardJson(), "Mesh Topology") != nullptr &&
+              GwTelegramBot::validateKeyboardJson(gwTelegram.getLastSentKeyboardJson(), false, cleanKb, kbErr),
+              "UNIT_PASS", "Persistent Action ReplyKeyboard generated with valid JSON markup");
 
   // -------------------------------------------------------------
   // TEST 6: Slash Commands (/start, /menu, /help)
   // -------------------------------------------------------------
   std::cout << "\n[TEST 6: SLASH COMMAND REOPENING]" << std::endl;
+  gwTelegram.clearLastSent();
   gwTelegram.handleCommand(adminChatId, "/start");
+  bool startOk = strstr(gwTelegram.getLastSentKeyboardJson(), "MENU:POLES:0") != nullptr;
+  gwTelegram.clearLastSent();
   gwTelegram.handleCommand(adminChatId, "/menu");
+  bool menuOk = strstr(gwTelegram.getLastSentKeyboardJson(), "MENU:REG:0") != nullptr;
+  gwTelegram.clearLastSent();
   gwTelegram.handleCommand(adminChatId, "/help");
-  TEST_ASSERT(true, "UNIT_PASS", "/start, /menu, and /help reopen main menu");
+  bool helpOk = strlen(gwTelegram.getLastSentMessageText()) > 0;
+  TEST_ASSERT(startOk && menuOk && helpOk, "UNIT_PASS", "/start, /menu, and /help produce real responses");
 
   // -------------------------------------------------------------
   // TEST 7 & 8: Numeric Fallback (3 = Voltage, 4 = Feeder)
   // -------------------------------------------------------------
   std::cout << "\n[TEST 7 & 8: NUMERIC FALLBACK EXECUTION]" << std::endl;
+  gwTelegram.clearLastSent();
   gwTelegram.handleCommand(adminChatId, "3"); // 3-Phase Voltage
-  TEST_ASSERT(true, "INTEGRATION_PASS", "Typing '3' routes to 3-Phase Voltage dashboard");
+  TEST_ASSERT(strstr(gwTelegram.getLastSentMessageText(), "3-PHASE VOLTAGE") != nullptr,
+              "INTEGRATION_PASS", "Typing '3' routes to 3-Phase Voltage dashboard");
+  gwTelegram.clearLastSent();
   gwTelegram.handleCommand(adminChatId, "4"); // Feeder Control
-  TEST_ASSERT(true, "INTEGRATION_PASS", "Typing '4' routes to Feeder Control dashboard");
+  TEST_ASSERT(strstr(gwTelegram.getLastSentMessageText(), "FEEDER") != nullptr,
+              "INTEGRATION_PASS", "Typing '4' routes to Feeder Control dashboard");
 
-  // Verify other numbers
+  // Verify all numeric shortcuts 1..14
+  bool allNumsOk = true;
   for (int num = 1; num <= 14; num++) {
     char nStr[4];
     snprintf(nStr, sizeof(nStr), "%d", num);
+    gwTelegram.clearLastSent();
     gwTelegram.handleCommand(adminChatId, nStr);
+    const char* txt = gwTelegram.getLastSentMessageText();
+    if (!txt || strlen(txt) == 0 || strstr(txt, "Unknown command") != nullptr) {
+      allNumsOk = false;
+    }
   }
-  TEST_ASSERT(true, "UNIT_PASS", "All numeric inputs 1..14 execute valid respective actions");
+  TEST_ASSERT(allNumsOk, "UNIT_PASS", "All numeric inputs 1..14 execute valid respective actions");
 
   // -------------------------------------------------------------
-  // TEST 9 & 10: All Main Menu Buttons & Callback Spinner
+  // TEST 9 & 10: All Main Menu Buttons & Callback Dispatch
   // -------------------------------------------------------------
-  std::cout << "\n[TEST 9 & 10: CALLBACK DISPATCH & SPINNER DISMISSAL]" << std::endl;
+  std::cout << "\n[TEST 9 & 10: CALLBACK DISPATCH & VALID MARKUP]" << std::endl;
   const char* callbacks[] = {
     "MENU:MAIN", "MENU:DASH", "MENU:POLES:0", "MENU:VOLT:0",
     "MENU:FDR:0", "ALL:CONFIRM:1", "ALL:CONFIRM:0", "MENU:REG:0",
     "MENU:DEL:0", "MENU:SCHED:0", "MENU:TIMESYNC", "MENU:WIFI",
     "MENU:OTA", "MENU:ALARMS", "MENU:CONFIG", "TIMESYNC:EXEC"
   };
+  bool allCbsOk = true;
   for (size_t c = 0; c < sizeof(callbacks)/sizeof(callbacks[0]); c++) {
-    gwTelegram.handleCallback(adminChatId, callbacks[c]);
+    gwTelegram.clearLastSent();
+    gwTelegram.handleCallback(adminChatId, callbacks[c], adminChatId, false);
+    const char* respTxt = gwTelegram.getLastSentMessageText();
+    const char* respKb = gwTelegram.getLastSentKeyboardJson();
+    if (!respTxt || strlen(respTxt) == 0 || strstr(respTxt, "Unrecognized") != nullptr) {
+      allCbsOk = false;
+    }
+    if (respKb && strlen(respKb) > 0 &&
+        !GwTelegramBot::validateKeyboardJson(respKb, true, cleanKb, kbErr)) {
+      allCbsOk = false;
+    }
   }
-  TEST_ASSERT(true, "INTEGRATION_PASS", "Every menu callback button has a working handler");
+  TEST_ASSERT(allCbsOk, "INTEGRATION_PASS", "Every menu callback button routes to a real handler with valid JSON");
 
   // -------------------------------------------------------------
   // TEST 11: Unauthorized Sender Rejection
   // -------------------------------------------------------------
   std::cout << "\n[TEST 11: SENDER IDENTITY AUTHORIZATION]" << std::endl;
+  gwTelegram.clearLastSent();
   gwTelegram.handleCommand(unauthorizedChatId, "/start");
-  gwTelegram.handleCallback(unauthorizedChatId, "MENU:DASH");
-  TEST_ASSERT(true, "UNIT_PASS", "Unauthorized user commands strictly denied");
+  bool cmdDenied = (strstr(gwTelegram.getLastSentMessageText(), "Access Denied") != nullptr &&
+                    strstr(gwTelegram.getLastSentKeyboardJson(), "MENU:POLES:0") == nullptr);
+  gwTelegram.clearLastSent();
+  uint32_t unauthBefore = gwTelegram.getDiagnostics().unauthorizedCallbackCount;
+  gwTelegram.handleCallback(unauthorizedChatId, "MENU:DASH", unauthorizedChatId, false);
+  bool cbDenied = (strstr(gwTelegram.getLastSentMessageText(), "Access Denied") != nullptr &&
+                   gwTelegram.getDiagnostics().unauthorizedCallbackCount == unauthBefore + 1);
+  TEST_ASSERT(cmdDenied && cbDenied, "UNIT_PASS", "Unauthorized user commands and callbacks strictly denied");
 
   // -------------------------------------------------------------
   // TEST 12 & 13: Unknown Input Guidance
   // -------------------------------------------------------------
   std::cout << "\n[TEST 12 & 13: UNKNOWN INPUT GUIDANCE]" << std::endl;
+  gwTelegram.clearLastSent();
   gwTelegram.handleCommand(adminChatId, "random_garbage_string_xyz");
-  TEST_ASSERT(true, "UNIT_PASS", "Unknown text gives short help response and main menu");
+  TEST_ASSERT(strstr(gwTelegram.getLastSentMessageText(), "Unknown") != nullptr,
+              "UNIT_PASS", "Unknown text gives short help response without executing actions");
 
   // -------------------------------------------------------------
   // TEST 14: Dynamic Registration Queue & Metadata
   // -------------------------------------------------------------
   std::cout << "\n[TEST 14: DYNAMIC POLE DISCOVERY]" << std::endl;
   uint8_t poleMac[6] = {0x00, 0x1A, 0x2B, 0x3C, 0x4D, 0x02};
+  uint32_t joinNonce = 100U;
   PktRegisterRequestPayload regReq;
+  memset(&regReq, 0, sizeof(regReq));
   memcpy(regReq.macAddress, poleMac, 6);
   regReq.nodeType = 1;
   regReq.firmwareVersion = 10;
   regReq.sessionToken = 0x55AA1234;
+  regReq.nonce = ++joinNonce;
   regReq.candidateParent1 = MSCB_GATEWAY_NODE_ID;
+  cmdSecurity.computeRegisterRequestAuth(regReq, regReq.authTag);
   PktRegisterResponsePayload regResp;
 
   uint8_t regStatus = gwRegistry.handleJoinRequest(regReq, -72, 9, regResp);
@@ -202,7 +259,7 @@ int main() {
   // -------------------------------------------------------------
   std::cout << "\n[TEST 15: REGISTRATION APPROVAL & HANDSHAKE]" << std::endl;
   uint16_t assignedId = 0;
-  bool approved = gwRegistry.approvePending(poleMac, assignedId);
+  bool approved = gwRegistry.approvePending(poleMac, assignedId, "Pole 2", "Bay 2", "Admin");
   TEST_ASSERT(approved && assignedId == GW_POLE_ID_START, "INTEGRATION_PASS", "Approved pending node assigned Pole ID 0x0002");
   TEST_ASSERT(gwRegistry.getActiveCount() == 1, "UNIT_PASS", "Active pole count updated to 1");
   TEST_ASSERT(gwRegistry.getPendingCount() == 0, "UNIT_PASS", "Pending queue decremented upon approval");
@@ -211,12 +268,18 @@ int main() {
   PoleRegistrationClient regClient;
   regClient.begin();
   regClient.setMacAddress(poleMac);
+  regClient.triggerRegistrationRequest();
   PktRegisterResponsePayload appResp;
+  memset(&appResp, 0, sizeof(appResp));
   memcpy(appResp.macAddress, poleMac, 6);
   appResp.status = REG_RESP_APPROVED;
   appResp.assignedPoleId = assignedId;
   appResp.assignedParent = MSCB_GATEWAY_NODE_ID;
   appResp.heartbeatIntervalSec = 30;
+  appResp.keyEpoch = cmdSecurity.getActiveKeyEpoch();
+  appResp.sessionToken = regClient.getSessionToken();
+  appResp.nonce = regClient.getLastRequestNonce();
+  cmdSecurity.computeRegisterResponseAuth(appResp, appResp.authTag);
   bool clientHandled = regClient.handleRegisterResponse(appResp);
   TEST_ASSERT(clientHandled && regClient.isRegistered(), "INTEGRATION_PASS", "Field Pole transitions to REGISTERED state");
   TEST_ASSERT(poleStorage.getAssignedPoleId() == assignedId, "UNIT_PASS", "Assigned Pole ID successfully saved in storage");
@@ -227,6 +290,9 @@ int main() {
   std::cout << "\n[TEST 16: REGISTRATION REJECTION]" << std::endl;
   uint8_t rejMac[6] = {0x00, 0x1A, 0x2B, 0x3C, 0x4D, 0x99};
   memcpy(regReq.macAddress, rejMac, 6);
+  regReq.sessionToken = 0x55AA1235;
+  regReq.nonce = ++joinNonce;
+  cmdSecurity.computeRegisterRequestAuth(regReq, regReq.authTag);
   gwRegistry.handleJoinRequest(regReq, -85, 4, regResp);
   TEST_ASSERT(gwRegistry.getPendingCount() == 1, "UNIT_PASS", "Rejected node first enqueued in pending queue");
   bool rejected = gwRegistry.rejectPending(rejMac);
@@ -239,6 +305,9 @@ int main() {
   std::cout << "\n[TEST 17: PENDING QUEUE STORAGE PERSISTENCE]" << std::endl;
   uint8_t pMacA[6] = {0x11, 0x22, 0x33, 0x44, 0x55, 0x01};
   memcpy(regReq.macAddress, pMacA, 6);
+  regReq.sessionToken = 0x55AA1236;
+  regReq.nonce = ++joinNonce;
+  cmdSecurity.computeRegisterRequestAuth(regReq, regReq.authTag);
   gwRegistry.handleJoinRequest(regReq, -70, 8, regResp);
   TEST_ASSERT(gwRegistry.getPendingCount() == 1, "UNIT_PASS", "Node added to pending before reboot");
   gwRegistry.saveRegistry();
@@ -254,9 +323,14 @@ int main() {
   for (uint16_t p = gwRegistry.getActiveCount() + 1; p <= GW_MAX_MANAGED_POLES; p++) {
     uint8_t m[6] = {0xAA, 0x50, 0x00, 0x00, (uint8_t)(p >> 8), (uint8_t)(p & 0xFF)};
     memcpy(regReq.macAddress, m, 6);
+    regReq.sessionToken = 0x55BB0000UL + p;
+    regReq.nonce = ++joinNonce;
+    cmdSecurity.computeRegisterRequestAuth(regReq, regReq.authTag);
     gwRegistry.handleJoinRequest(regReq, -65, 10, regResp);
     uint16_t allocId = 0;
-    gwRegistry.approvePending(m, allocId);
+    char pName[24];
+    snprintf(pName, sizeof(pName), "Pole %u", (unsigned)p);
+    gwRegistry.approvePending(m, allocId, pName, "Road A", "Admin");
   }
   TEST_ASSERT(gwRegistry.getActiveCount() == 50, "INTEGRATION_PASS", "All 50 Pole slots active in registry");
 
@@ -293,9 +367,14 @@ int main() {
   ackFrame.header.type = PKT_CMD_FEEDER_ACK;
   ackFrame.header.dstAddress = MSCB_GATEWAY_NODE_ID;
   ackFrame.header.srcAddress = GW_POLE_ID_START;
+  ackFrame.header.nextHop = MSCB_GATEWAY_NODE_ID;
+  ackFrame.header.previousHopAddress = GW_POLE_ID_START;
+  ackFrame.header.maxHops = 1;
+  ackFrame.header.seqNumber = 100;
   ackFrame.header.payloadLen = sizeof(PktFeederAckPayload);
 
   PktFeederAckPayload ackPayload;
+  memset(&ackPayload, 0, sizeof(ackPayload));
   ackPayload.poleId = GW_POLE_ID_START;
   ackPayload.feederId = 1;
   ackPayload.sequenceNumber = cmdSeq;
@@ -303,7 +382,10 @@ int main() {
   ackPayload.currentRelayMask = 0x01;
   ackPayload.currentAuxMask = 0x01;
   ackPayload.currentMcbMask = 0x00;
+  ackPayload.auxFeedbackValid = 1;
+  ackPayload.mcbStatusValid = 1;
   memcpy(ackFrame.payload, &ackPayload, sizeof(ackPayload));
+  ackFrame.header.hopAuthToken = cmdSecurity.computeFrameHopAuthToken(ackFrame);
 
   gwMesh.processIncomingWireFrame(ackFrame, -70, 8);
   TEST_ASSERT(gwMesh.getLastAckState() == FEEDER_ACK_AUXILIARY_FEEDBACK_VERIFIED,
@@ -326,8 +408,12 @@ int main() {
   // TEST 22: Network-wide ALL Feeders Control
   // -------------------------------------------------------------
   std::cout << "\n[TEST 22: NETWORK-WIDE ALL FEEDERS DISPATCH]" << std::endl;
+  uint32_t txBeforeNet = gwRadio.getPacketsTx();
+  gwTelegram.clearLastSent();
   gwTelegram.executeAllPolesNetworkWide(adminChatId, 0); // All OFF
-  TEST_ASSERT(true, "INTEGRATION_PASS", "Network-wide command iterates and dispatches per-pole authenticated commands");
+  TEST_ASSERT(gwRadio.getPacketsTx() > txBeforeNet &&
+              strstr(gwTelegram.getLastSentMessageText(), "NETWORK-WIDE ALL FEEDERS OFF STARTED") != nullptr,
+              "INTEGRATION_PASS", "Network-wide command iterates and dispatches per-pole authenticated commands");
 
   // -------------------------------------------------------------
   // TEST 23: Feeder Timer, Scheduling & Time Sync
@@ -344,8 +430,9 @@ int main() {
   gwSchedule.getIstTimeStr(istTimeBuf, sizeof(istTimeBuf));
   TEST_ASSERT(strstr(istTimeBuf, "IST") != nullptr, "UNIT_PASS", "Formatted time displays India Standard Time");
 
+  uint32_t txBeforeSync = gwRadio.getPacketsTx();
   gwSchedule.broadcastMeshTimeSync();
-  TEST_ASSERT(true, "INTEGRATION_PASS", "Mesh Time Sync broadcast packet transmitted");
+  TEST_ASSERT(gwRadio.getPacketsTx() > txBeforeSync, "INTEGRATION_PASS", "Mesh Time Sync broadcast packet transmitted");
 
   // -------------------------------------------------------------
   // TEST 24 & 25: Pole Deletion, Permanent Revocation & Capacity
@@ -354,17 +441,27 @@ int main() {
   uint16_t victimPoleId = GW_POLE_ID_START + 10;
   RegisteredPole* victimPole = gwRegistry.findPoleById(victimPoleId);
   TEST_ASSERT(victimPole != NULL, "UNIT_PASS", "Target pole located for deletion");
-  uint8_t victimMac[6];
-  memcpy(victimMac, victimPole->mac, 6);
+  uint8_t victimMac[6] = {0};
+  if (victimPole) {
+    memcpy(victimMac, victimPole->mac, 6);
+  }
 
-  bool deleted = gwRegistry.deleteAndRevokePole(victimPoleId, "TEST_ADMIN", "TEST_DELETION");
+  bool deleted = (victimPole != NULL) &&
+                 gwRegistry.deleteAndRevokePole(victimPoleId, "TEST_ADMIN", "TEST_DELETION");
   TEST_ASSERT(deleted, "INTEGRATION_PASS", "Two-step deletion executed with revocation audit record");
   TEST_ASSERT(gwRegistry.isMacRevoked(victimMac), "INTEGRATION_PASS", "Hardware MAC recorded in permanent revocation blacklist");
   TEST_ASSERT(gwRegistry.findPoleById(victimPoleId) == NULL, "UNIT_PASS", "Deleted pole removed from active registry");
 
   // Re-registration of revoked MAC strictly rejected
   PktRegisterRequestPayload revokedRejoinReq;
+  memset(&revokedRejoinReq, 0, sizeof(revokedRejoinReq));
   memcpy(revokedRejoinReq.macAddress, victimMac, 6);
+  revokedRejoinReq.nodeType = 1;
+  revokedRejoinReq.firmwareVersion = 10;
+  revokedRejoinReq.sessionToken = 0x55CC0001UL;
+  revokedRejoinReq.nonce = ++joinNonce;
+  revokedRejoinReq.candidateParent1 = MSCB_GATEWAY_NODE_ID;
+  cmdSecurity.computeRegisterRequestAuth(revokedRejoinReq, revokedRejoinReq.authTag);
   PktRegisterResponsePayload revokedRejoinResp;
   uint8_t rejStatus = gwRegistry.handleJoinRequest(revokedRejoinReq, -60, 10, revokedRejoinResp);
   TEST_ASSERT(rejStatus == REG_RESP_REJECTED_REVOKED, "INTEGRATION_PASS",
@@ -374,8 +471,12 @@ int main() {
   // TEST 26: Real Metrology Only (Zero Synthetic Values)
   // -------------------------------------------------------------
   std::cout << "\n[TEST 26: REAL METROLOGY ONLY]" << std::endl;
+  gwTelegram.clearLastSent();
   gwTelegram.showVoltageDashboard(adminChatId, GW_POLE_ID_START);
-  TEST_ASSERT(true, "INTEGRATION_PASS", "Voltage dashboard displays real data / explicit unavailable status without fake numbers");
+  TEST_ASSERT(strstr(gwTelegram.getLastSentMessageText(), "3-PHASE VOLTAGE") != nullptr &&
+              strstr(gwTelegram.getLastSentMessageText(), "UNAVAILABLE") != nullptr,
+              "INTEGRATION_PASS", "Voltage dashboard displays real data / explicit unavailable status without fake numbers");
+  gwTelegram.clearTestAllowlistOverride();
 
   std::cout << "\n========================================================" << std::endl;
   std::cout << "  TOTAL PASS: " << g_passCount << " / " << (g_passCount + g_failCount) << std::endl;

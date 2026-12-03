@@ -314,6 +314,30 @@ void loop() {
                     gwRegistry.getRevokedCount(),
                     gwRegistry.getPendingRestoreCount(),
                     gwRegistry.getDetachedCount());
+      const TgDiagCounters &tg = gwTelegram.getDiagnostics();
+      Serial.printf("[TG_DIAG] Online=%s Workers=%lu | Upd(rx=%lld acc=%lld proc=%lld) | Q(rx=%u/%u tx=%u/%u) | Cb(ans=%lu/%lu unauth=%lu unk=%lu) | TxKb(ok=%lu fail=%lu inv=%lu) | Err(api=%lu b400=%lu c409=%lu r429=%lu rxOv=%lu txOv=%lu)\n",
+                    gwTelegram.isWorkerOnline() ? "YES" : "NO",
+                    (unsigned long)tg.activePollingWorkers,
+                    (long long)gwTelegram.getLastReceivedUpdateId(),
+                    (long long)gwTelegram.getLastAcceptedUpdateId(),
+                    (long long)gwTelegram.getLastProcessedUpdateId(),
+                    (unsigned)gwTelegram.getRxQueuePendingCount(),
+                    (unsigned)gwTelegram.getRxStagingPendingCount(),
+                    (unsigned)gwTelegram.getTxQueuePendingCount(),
+                    (unsigned)gwTelegram.getTxStagingPendingCount(),
+                    (unsigned long)tg.callbackAnswerOkCount,
+                    (unsigned long)tg.callbackAnswerFailCount,
+                    (unsigned long)tg.unauthorizedCallbackCount,
+                    (unsigned long)tg.unknownCallbackCount,
+                    (unsigned long)tg.successfulKeyboardSends,
+                    (unsigned long)tg.failedKeyboardSends,
+                    (unsigned long)tg.invalidMarkupCount,
+                    (unsigned long)tg.apiErrorCount,
+                    (unsigned long)tg.badRequest400Count,
+                    (unsigned long)tg.conflict409Count,
+                    (unsigned long)tg.rateLimit429Count,
+                    (unsigned long)tg.rxQueueOverflowCount,
+                    (unsigned long)tg.txQueueOverflowCount);
     }
   }
 

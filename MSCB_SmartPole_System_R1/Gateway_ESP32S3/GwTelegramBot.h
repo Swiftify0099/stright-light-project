@@ -53,13 +53,22 @@
 #define GW_TG_NET_BATCH_ALL_SETTLE_MS 6500UL
 #define GW_TG_NET_BATCH_MAX_POLES    50
 #define GW_TG_SINGLE_SEND_PACE_MS    120UL
-#define GW_TG_SINGLE_MAX_RETRIES     3
-#define GW_TG_TX_QUEUE_CAP           48
-#define GW_TG_RX_QUEUE_CAP           48
-#define GW_TG_CB_DEDUP_SIZE          12
-#define GW_TG_CB_DEBOUNCE_MS         2000UL
-#define GW_TG_CONFIRM_EXPIRY_MS      120000UL
-#define GW_TG_CONFIRM_SLOTS          8
+#define GW_TG_SINGLE_MAX_RETRIES      3
+#define GW_TG_TX_QUEUE_CAP            48
+#define GW_TG_RX_QUEUE_CAP            48
+#define GW_TG_RX_STAGING_CAP          16
+#define GW_TG_TX_STAGING_CAP          16
+#define GW_TG_TX_RESULT_CAP           16
+#define GW_TG_UPDATE_DEDUP_CAP        32
+#define GW_TG_RX_ENQUEUE_RETRIES      3
+#define GW_TG_TX_ENQUEUE_RETRIES      3
+#define GW_TG_CALLBACK_DATA_MAX_BYTES 64
+#define GW_TG_CONFLICT_BACKOFF_MS     5000UL
+#define GW_TG_POLL_STALL_BACKOFF_MS   25UL
+#define GW_TG_CB_DEDUP_SIZE           12
+#define GW_TG_CB_DEBOUNCE_MS          2000UL
+#define GW_TG_CONFIRM_EXPIRY_MS       120000UL
+#define GW_TG_CONFIRM_SLOTS           8
 
 struct TgRecentCallback {
   bool     used;
@@ -113,8 +122,70 @@ enum TgTransportOutcome : uint8_t {
   TG_TX_RATE_LIMITED      = 2,
   TG_TX_TRANSIENT_FAILURE = 3,
   TG_TX_AMBIGUOUS_TIMEOUT = 4,
-  TG_TX_PERMANENT_ERROR   = 5
+  TG_TX_PERMANENT_ERROR   = 5,
+  TG_TX_CONFLICT          = 6
 };
+
+struct TgDiagCounters {
+  uint32_t updatesReceivedCount;
+  uint32_t inlineCallbacksReceivedCount;
+  uint32_t replyMessagesReceivedCount;
+  uint32_t updatesAcceptedCount;
+  uint32_t updatesStagedCount;
+  uint32_t updatesProcessedCount;
+  uint32_t duplicateUpdateCount;
+  uint32_t callbackAnswerOkCount;
+  uint32_t callbackAnswerFailCount;
+  uint32_t rxQueueOverflowCount;
+  uint32_t rxStagingOverflowCount;
+  uint32_t txQueueOverflowCount;
+  uint32_t txQueueDropCount;
+  uint32_t txStagingRetryOkCount;
+  uint32_t successfulKeyboardSends;
+  uint32_t failedKeyboardSends;
+  uint32_t invalidMarkupCount;
+  uint32_t unknownCallbackCount;
+  uint32_t unauthorizedCallbackCount;
+  uint32_t apiErrorCount;
+  uint32_t badRequest400Count;
+  uint32_t unauthorized401Count;
+  uint32_t forbidden403Count;
+  uint32_t conflict409Count;
+  uint32_t rateLimit429Count;
+  uint32_t server5xxCount;
+  uint32_t activePollingWorkers;
+};
+
+struct TgWorkerIncomingEvent {
+  bool     isCallback;
+  bool     callbackAnswered;
+  bool     isGroupChat;
+  int64_t  chatId;
+  int64_t  fromUserId;
+  int64_t  updateId;
+  char     callbackQueryId[64];
+  char     text[256];
+};
+
+struct TgPendingUpdateSlot {
+  bool                  occupied;
+  uint8_t               enqueueAttempts;
+  uint32_t              stagedAtMs;
+  TgWorkerIncomingEvent ev;
+};
+
+struct TgWorkerJob;
+
+struct TgTxStagingSlot {
+  bool         occupied;
+  uint8_t      attempts;
+  uint32_t     lastAttemptMs;
+  TgWorkerJob* job;
+};
+
+typedef bool (*TgMockApiFn)(const char* method, const char* jsonBody,
+                            int& outHttpStatus, String& outRespBody,
+                            uint32_t& outRetryAfterSec);
 
 struct TgNotifyQueueItem {
   bool              active;
@@ -166,7 +237,19 @@ public:
   bool sendMessage(int64_t chatId, const char* text);
   TgTransportOutcome sendMessageWithOutcome(int64_t chatId, const char* text, uint32_t &outRetryAfterSec);
   static TgTransportOutcome parseTelegramApiResponse(const char* jsonResp, uint32_t &outRetryAfterSec);
+  static TgTransportOutcome parseTelegramApiResponseEx(const char* jsonResp,
+                                                       uint32_t &outRetryAfterSec,
+                                                       int httpStatusCode = 0,
+                                                       bool* outInvalidMarkup = nullptr,
+                                                       bool* outParseEntityError = nullptr,
+                                                       int* outTgErrorCode = nullptr);
+  static size_t utf8ByteLength(const char* str);
+  static bool isValidUtf8String(const char* str);
+  static void truncateUtf8Safe(char* buf, size_t maxBytes);
+  static bool validateKeyboardJson(const char* rawKb, bool isInline,
+                                   String& outCleanMarkup, String& outErr);
   void sendMessageWithKeyboard(int64_t chatId, const char* text, const char* keyboardJson);
+  bool sendMessageWithKeyboardChecked(int64_t chatId, const char* text, const char* keyboardJson);
   void sendReplyKeyboard(int64_t chatId, const char* text);
   bool broadcastAdminAlert(const char* alertText);
   bool broadcastAdminAlertDetailed(const char* alertText, TgBroadcastSummary &outSummary,
@@ -359,8 +442,34 @@ public:
   const ActiveRegistrationWizard& getActiveWizard() const { return activeWizard; }
   void resetActiveWizard() { memset(&activeWizard, 0, sizeof(activeWizard)); }
   int64_t getLastUpdateId() const { return lastUpdateId; }
+  int64_t getLastReceivedUpdateId() const { return lastReceivedUpdateId; }
+  int64_t getLastAcceptedUpdateId() const { return lastAcceptedUpdateId; }
+  int64_t getLastProcessedUpdateId() const { return lastProcessedUpdateId; }
   void savePersistentUpdateId();
   bool recordUpdateProcessed(int64_t updId);
+
+  const TgDiagCounters& getDiagnostics() const { return diag; }
+  void resetDiagnostics();
+  uint16_t getRxQueuePendingCount() const;
+  uint16_t getRxStagingPendingCount() const;
+  uint16_t getTxQueuePendingCount() const;
+  uint16_t getTxStagingPendingCount() const;
+  bool isPollingPausedForBackpressure() const;
+  bool isWorkerOnline() const { return workerOnlineActive; }
+  bool isStartupWebhookChecked() const { return startupWebhookChecked; }
+
+#if !defined(ARDUINO)
+  void setMockApiTransport(TgMockApiFn fn);
+  void clearMockApiTransport();
+  void setMockQueueCapacities(uint16_t rxCap, uint16_t txCap);
+  void setMockWifiConnected(bool connected);
+  bool stepMockWorkerOnlineCheck();
+  bool stepMockPollAndDrain(uint32_t nowMs);
+  void stepMockWorkerTx(uint32_t maxJobs = 16);
+  void drainWorkerQueuesNow(uint32_t nowMs);
+  bool injectRawGetUpdatesJson(const char* rawJson, int httpStatusCode = 200);
+  bool flushPendingStagedUpdates(uint32_t nowMs);
+#endif
 
   const char* getLastSentKeyboardJson() const { return lastSentKeyboardJson; }
   const char* getLastSentMessageText() const { return lastSentMessageText; }
@@ -393,12 +502,20 @@ private:
   bool respondIfAlreadyRegisteredOrRevoked(int64_t chatId, const uint8_t mac[6], bool allowRetryButton = true);
   void executePendingApproval(int64_t chatId, const uint8_t mac[6]);
 
-#if defined(ARDUINO)
-  WiFiClientSecure client;
-  TaskHandle_t     workerTaskHandle;
-  QueueHandle_t    txQueue;
-  QueueHandle_t    rxQueue;
-  QueueHandle_t    txResultQueue;
+private:
+  int64_t          lastReceivedUpdateId;
+  int64_t          lastAcceptedUpdateId;
+  int64_t          lastProcessedUpdateId;
+  int64_t          processedUpdateRing[GW_TG_UPDATE_DEDUP_CAP];
+  uint8_t          processedUpdateRingIdx;
+  TgDiagCounters   diag;
+  TgPendingUpdateSlot rxStaging[GW_TG_RX_STAGING_CAP];
+  TgTxStagingSlot  txStaging[GW_TG_TX_STAGING_CAP];
+  uint32_t         lastTxStagingRetryMs;
+  uint32_t         lastRxStagingRetryMs;
+  uint32_t         pollConflictBackoffUntilMs;
+  bool             startupWebhookChecked;
+
   volatile bool    workerOnlineActive;
   volatile bool    workerWifiConnected;
   volatile uint32_t workerRateLimitUntilMs;
@@ -407,12 +524,62 @@ private:
   bool             alertBatchInFlight;
   uint8_t          inflightSlots[GW_TG_GROUP_BATCH_MAX];
   uint8_t          inflightSlotCount;
+
+  bool             isDuplicateUpdateIdLocked(int64_t uid) const;
+  void             rememberProcessedUpdateIdLocked(int64_t uid);
+  bool             sendRxToQueueRaw(const TgWorkerIncomingEvent& ev, uint32_t waitMs);
+  bool             enqueueRxEvent(const TgWorkerIncomingEvent& ev, bool allowStaging,
+                                  bool* outStaged = nullptr);
+  bool             stageRxEvent(const TgWorkerIncomingEvent& ev);
+  bool             flushRxStagingToQueue();
+  bool             enqueueTxJobRaw(TgWorkerJob* job, uint32_t waitMs);
+  bool             enqueueTxJob(TgWorkerJob* job, bool allowStaging);
+  bool             stageTxJob(TgWorkerJob* job);
+  void             flushTxStagingToQueue(uint32_t nowMs);
+  bool             answerCallbackQueryImmediate(const char* callbackQueryId);
+  bool             verifyOnlineAndCleanWebhook();
+  bool             processGetUpdatesResponse(const char* updBody, int httpStatusCode,
+                                             bool allowEnqueue);
+  bool             processSingleTxJob(TgWorkerJob* job, uint32_t nowMs, bool& outRequeue);
+  void             drainWorkerQueues(uint32_t nowMs);
+  TgTransportOutcome sendHttpTelegram(const char* method, const char* jsonBody,
+                                      String* outRespBody, uint32_t readTimeoutMs,
+                                      int* outHttpStatus = nullptr,
+                                      uint32_t* outRetryAfter = nullptr);
+
+#if defined(ARDUINO)
+  WiFiClientSecure client;
+  TaskHandle_t     workerTaskHandle;
+  QueueHandle_t    txQueue;
+  QueueHandle_t    rxQueue;
+  QueueHandle_t    txResultQueue;
   static void      telegramWorkerTaskTrampoline(void* param);
   void             runTelegramWorkerLoop();
   void             startWorkerIfNeeded();
-  void             drainWorkerQueues(uint32_t nowMs);
-  TgTransportOutcome sendHttpTelegram(const char* method, const char* jsonBody,
-                                      String* outRespBody, uint32_t readTimeoutMs);
+#else
+  struct HostTxResult {
+    uint8_t            kind;
+    uint8_t            slotIdx;
+    TgTransportOutcome outcome;
+    uint32_t           retryAfterSec;
+    bool               activeOk;
+  };
+  TgMockApiFn      mockApiFn;
+  bool             mockWifiConnected;
+  uint16_t         mockRxQueueCap;
+  uint16_t         mockTxQueueCap;
+  TgWorkerIncomingEvent hostRxQueue[GW_TG_RX_QUEUE_CAP];
+  uint16_t         hostRxHead;
+  uint16_t         hostRxTail;
+  uint16_t         hostRxCount;
+  TgWorkerJob*     hostTxQueue[GW_TG_TX_QUEUE_CAP];
+  uint16_t         hostTxHead;
+  uint16_t         hostTxTail;
+  uint16_t         hostTxCount;
+  HostTxResult     hostTxResultQueue[GW_TG_TX_RESULT_CAP];
+  uint16_t         hostTxResHead;
+  uint16_t         hostTxResTail;
+  uint16_t         hostTxResCount;
 #endif
 };
 
