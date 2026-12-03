@@ -21,6 +21,41 @@ struct RegistrySlotScratch {
 
 GwNodeRegistry gwRegistry;
 
+static void macToHex12(const uint8_t mac[6], char out[13]) {
+  static const char kHexDigits[] = "0123456789ABCDEF";
+  for (uint8_t i = 0; i < 6; i++) {
+    out[i * 2] = kHexDigits[(mac[i] >> 4) & 0x0F];
+    out[i * 2 + 1] = kHexDigits[mac[i] & 0x0F];
+  }
+  out[12] = '\0';
+}
+
+static void removePoleAndMigrateChildren(RegisteredPole poles[],
+                                         uint8_t &activeCount,
+                                         uint8_t targetIdx, uint16_t poleId,
+                                         uint16_t removedPrimaryParent) {
+  for (uint8_t i = 0; i < activeCount; i++) {
+    if (i == targetIdx)
+      continue;
+    if (poles[i].primaryParent == poleId) {
+      poles[i].primaryParent =
+          (removedPrimaryParent != 0 && removedPrimaryParent != poleId)
+              ? removedPrimaryParent
+              : MSCB_GATEWAY_NODE_ID;
+      poles[i].rank =
+          (poles[i].primaryParent == MSCB_GATEWAY_NODE_ID) ? 1 : poles[i].rank;
+    }
+    if (poles[i].backupParent == poleId) {
+      poles[i].backupParent = MSCB_GATEWAY_NODE_ID;
+    }
+  }
+  for (uint8_t i = targetIdx; i + 1 < activeCount; i++) {
+    poles[i] = poles[i + 1];
+  }
+  activeCount--;
+  memset(&poles[activeCount], 0, sizeof(RegisteredPole));
+}
+
 static inline uint32_t
 calculateRegistryCrc(uint8_t activeCnt, const RegisteredPole *pPoles,
                      uint8_t revokedCnt,
@@ -148,8 +183,7 @@ bool GwNodeRegistry::isMacRevoked(const uint8_t mac[6]) const {
   if (!mac)
     return false;
   char macHex[13];
-  snprintf(macHex, sizeof(macHex), "%02X%02X%02X%02X%02X%02X", mac[0], mac[1],
-           mac[2], mac[3], mac[4], mac[5]);
+  macToHex12(mac, macHex);
 
   for (uint8_t i = 0; i < revokedCount; i++) {
     if (strncmp(revoked[i].hwId, macHex, 12) == 0) {
@@ -166,8 +200,7 @@ GwNodeRegistry::findRevokedByMac(const uint8_t mac[6]) const {
   if (!mac)
     return NULL;
   char macHex[13];
-  snprintf(macHex, sizeof(macHex), "%02X%02X%02X%02X%02X%02X", mac[0], mac[1],
-           mac[2], mac[3], mac[4], mac[5]);
+  macToHex12(mac, macHex);
 
   for (uint8_t i = 0; i < revokedCount; i++) {
     if (strncmp(revoked[i].hwId, macHex, 12) == 0 &&
@@ -569,8 +602,7 @@ bool GwNodeRegistry::isRestoreIdPolicyReuse(const uint8_t mac[6], uint16_t &outF
   outFormerId = 0;
   if (!mac) return false;
   char macHex[13];
-  snprintf(macHex, sizeof(macHex), "%02X%02X%02X%02X%02X%02X",
-           mac[0], mac[1], mac[2], mac[3], mac[4], mac[5]);
+  macToHex12(mac, macHex);
   for (int i = (int)revokedCount - 1; i >= 0; i--) {
     if (strncmp(revoked[i].hwId, macHex, 12) == 0 &&
         revoked[i].deliveryStatus == REVOKE_STATUS_UNREVOKED &&
@@ -1881,24 +1913,8 @@ PoleDeleteResult GwNodeRegistry::removePoleTemporarily(uint16_t poleId, const ch
   uint8_t activeCountBackup = activeCount;
   memcpy(polesBackup.get(), poles, sizeof(poles));
 
-  for (uint8_t i = 0; i < activeCount; i++) {
-    if (i == (uint8_t)targetIdx) continue;
-    if (poles[i].primaryParent == poleId) {
-      poles[i].primaryParent = (removedCopy.primaryParent != 0 && removedCopy.primaryParent != poleId)
-                                   ? removedCopy.primaryParent
-                                   : MSCB_GATEWAY_NODE_ID;
-      poles[i].rank = (poles[i].primaryParent == MSCB_GATEWAY_NODE_ID) ? 1 : poles[i].rank;
-    }
-    if (poles[i].backupParent == poleId) {
-      poles[i].backupParent = MSCB_GATEWAY_NODE_ID;
-    }
-  }
-
-  for (uint8_t i = (uint8_t)targetIdx; i + 1 < activeCount; i++) {
-    poles[i] = poles[i + 1];
-  }
-  activeCount--;
-  memset(&poles[activeCount], 0, sizeof(RegisteredPole));
+  removePoleAndMigrateChildren(poles, activeCount, (uint8_t)targetIdx, poleId,
+                               removedCopy.primaryParent);
 
   if (!saveRegistry()) {
     memcpy(poles, polesBackup.get(), sizeof(poles));
@@ -1965,10 +1981,7 @@ PoleDeleteResult GwNodeRegistry::deleteAndRevokePoleEx(uint16_t poleId,
   PermanentRevocationRecord &r = revoked[revokedCount++];
   memset(&r, 0, sizeof(PermanentRevocationRecord));
   char macHex[13];
-  snprintf(macHex, sizeof(macHex), "%02X%02X%02X%02X%02X%02X",
-           revokedSnapshot.mac[0], revokedSnapshot.mac[1],
-           revokedSnapshot.mac[2], revokedSnapshot.mac[3],
-           revokedSnapshot.mac[4], revokedSnapshot.mac[5]);
+  macToHex12(revokedSnapshot.mac, macHex);
   strncpy(r.hwId, macHex, sizeof(r.hwId) - 1);
   r.hwId[sizeof(r.hwId) - 1] = '\0';
   strncpy(r.logicalId, revokedSnapshot.stringId, sizeof(r.logicalId) - 1);
@@ -1992,27 +2005,9 @@ PoleDeleteResult GwNodeRegistry::deleteAndRevokePoleEx(uint16_t poleId,
   r.revokeRetries = 0;
   r.crc32 = calculateRevocationCrc(r);
 
-  // Migrate any multi-hop children off the deleted pole BEFORE removing it
-  for (uint8_t i = 0; i < activeCount; i++) {
-    if (i == (uint8_t)targetIdx) continue;
-    if (poles[i].primaryParent == poleId) {
-      poles[i].primaryParent =
-          (revokedSnapshot.primaryParent != 0 && revokedSnapshot.primaryParent != poleId)
-              ? revokedSnapshot.primaryParent
-              : MSCB_GATEWAY_NODE_ID;
-      poles[i].rank = (poles[i].primaryParent == MSCB_GATEWAY_NODE_ID) ? 1 : poles[i].rank;
-    }
-    if (poles[i].backupParent == poleId) {
-      poles[i].backupParent = MSCB_GATEWAY_NODE_ID;
-    }
-  }
-
-  // Immediately remove revoked pole from active poles[] so activeCount and UI stay accurate
-  for (uint8_t i = (uint8_t)targetIdx; i + 1 < activeCount; i++) {
-    poles[i] = poles[i + 1];
-  }
-  activeCount--;
-  memset(&poles[activeCount], 0, sizeof(RegisteredPole));
+  // Migrate any multi-hop children and immediately remove revoked pole from active poles[]
+  removePoleAndMigrateChildren(poles, activeCount, (uint8_t)targetIdx, poleId,
+                               revokedSnapshot.primaryParent);
 
   if (!saveRegistry()) {
     Serial.println(F("[REGISTRY] ❌ saveRegistry() failed! Rolling back delete "
@@ -2036,7 +2031,7 @@ PoleDeleteResult GwNodeRegistry::deleteAndRevokePoleEx(uint16_t poleId,
 
 void GwNodeRegistry::markRevokeSent(const uint8_t mac[6], uint16_t poleId) {
   char macHex[13] = {0};
-  if (mac) snprintf(macHex, sizeof(macHex), "%02X%02X%02X%02X%02X%02X", mac[0], mac[1], mac[2], mac[3], mac[4], mac[5]);
+  if (mac) macToHex12(mac, macHex);
   for (uint8_t i = 0; i < revokedCount; i++) {
     bool match = (mac && strncmp(revoked[i].hwId, macHex, 12) == 0) ||
                  (poleId != 0 && revoked[i].formerPoleId == poleId);
@@ -2053,7 +2048,7 @@ void GwNodeRegistry::markRevokeSent(const uint8_t mac[6], uint16_t poleId) {
 
 void GwNodeRegistry::markRevokeUnreachable(const uint8_t mac[6], uint16_t poleId) {
   char macHex[13] = {0};
-  if (mac) snprintf(macHex, sizeof(macHex), "%02X%02X%02X%02X%02X%02X", mac[0], mac[1], mac[2], mac[3], mac[4], mac[5]);
+  if (mac) macToHex12(mac, macHex);
   clearPendingRevokeRoute(mac, poleId);
   bool modifiedPoles = false;
   for (int i = (int)activeCount - 1; i >= 0; i--) {
@@ -2104,8 +2099,7 @@ bool GwNodeRegistry::initiatePoleRestore(const uint8_t mac[6], const char *admin
                                          uint32_t nowEpochOverride) {
   if (!mac) return false;
   char macHex[13];
-  snprintf(macHex, sizeof(macHex), "%02X%02X%02X%02X%02X%02X",
-           mac[0], mac[1], mac[2], mac[3], mac[4], mac[5]);
+  macToHex12(mac, macHex);
 
   int targetIdx = -1;
   for (uint8_t i = 0; i < revokedCount; i++) {
@@ -2141,8 +2135,7 @@ bool GwNodeRegistry::initiatePoleRestore(const uint8_t mac[6], const char *admin
 bool GwNodeRegistry::setRestoreIdentityPolicy(const uint8_t mac[6], GwRestoreIdentityPolicy policy) {
   if (!mac) return false;
   char macHex[13];
-  snprintf(macHex, sizeof(macHex), "%02X%02X%02X%02X%02X%02X",
-           mac[0], mac[1], mac[2], mac[3], mac[4], mac[5]);
+  macToHex12(mac, macHex);
   for (uint8_t i = 0; i < revokedCount; i++) {
     if (strncmp(revoked[i].hwId, macHex, 12) == 0 &&
         revoked[i].deliveryStatus == REVOKE_RESTORE_PENDING) {
@@ -2157,8 +2150,7 @@ bool GwNodeRegistry::setRestoreIdentityPolicy(const uint8_t mac[6], GwRestoreIde
 bool GwNodeRegistry::markRestoreChallengeSent(const uint8_t mac[6], uint32_t nowEpoch) {
   if (!mac) return false;
   char macHex[13];
-  snprintf(macHex, sizeof(macHex), "%02X%02X%02X%02X%02X%02X",
-           mac[0], mac[1], mac[2], mac[3], mac[4], mac[5]);
+  macToHex12(mac, macHex);
   for (uint8_t i = 0; i < revokedCount; i++) {
     if (strncmp(revoked[i].hwId, macHex, 12) == 0 &&
         revoked[i].deliveryStatus == REVOKE_RESTORE_PENDING) {
@@ -2182,8 +2174,7 @@ bool GwNodeRegistry::completePoleRestore(const uint8_t mac[6], uint32_t sessTok,
                                          uint16_t &outFormerId) {
   if (!mac || sessTok == 0 || challengeNonce == 0) return false;
   char macHex[13];
-  snprintf(macHex, sizeof(macHex), "%02X%02X%02X%02X%02X%02X",
-           mac[0], mac[1], mac[2], mac[3], mac[4], mac[5]);
+  macToHex12(mac, macHex);
 
   for (uint8_t i = 0; i < revokedCount; i++) {
     if (strncmp(revoked[i].hwId, macHex, 12) == 0 &&
@@ -2240,8 +2231,7 @@ bool GwNodeRegistry::unrevokePole(const uint8_t mac[6], const char *adminId,
   if (!mac)
     return false;
   char macHex[13];
-  snprintf(macHex, sizeof(macHex), "%02X%02X%02X%02X%02X%02X", mac[0], mac[1],
-           mac[2], mac[3], mac[4], mac[5]);
+  macToHex12(mac, macHex);
 
   int targetIdx = -1;
   for (uint8_t i = 0; i < revokedCount; i++) {
@@ -2300,8 +2290,7 @@ void GwNodeRegistry::confirmPoleHandshake(uint16_t poleId) {
 void GwNodeRegistry::confirmRevokeDelivery(const uint8_t mac[6], uint16_t poleId) {
   char macHex[13] = {0};
   if (mac) {
-    snprintf(macHex, sizeof(macHex), "%02X%02X%02X%02X%02X%02X",
-             mac[0], mac[1], mac[2], mac[3], mac[4], mac[5]);
+    macToHex12(mac, macHex);
   }
 
   char polePrefix[16] = {0};

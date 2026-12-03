@@ -21,7 +21,6 @@
 #if defined(ARDUINO)
   #include <Arduino.h>
   #include <WiFiClientSecure.h>
-  #include <ArduinoJson.h>
   #include <freertos/FreeRTOS.h>
   #include <freertos/task.h>
   #include <freertos/queue.h>
@@ -471,6 +470,7 @@ public:
   bool flushPendingStagedUpdates(uint32_t nowMs);
 #endif
 
+#if !defined(ARDUINO)
   const char* getLastSentKeyboardJson() const { return lastSentKeyboardJson; }
   const char* getLastSentMessageText() const { return lastSentMessageText; }
   void clearLastSent() {
@@ -481,6 +481,11 @@ public:
 private:
   char lastSentKeyboardJson[1536];
   char lastSentMessageText[2048];
+#else
+  const char* getLastSentKeyboardJson() const { return ""; }
+  const char* getLastSentMessageText() const { return ""; }
+  void clearLastSent() {}
+#endif
 
 private:
   void applyBroadcastOutcomeToSlot(uint8_t slot, uint32_t nowMs, const TgBroadcastSummary &summary);
@@ -501,6 +506,11 @@ private:
   void cancelActionConfirms(int64_t chatId, const char* prefix = nullptr);
   bool respondIfAlreadyRegisteredOrRevoked(int64_t chatId, const uint8_t mac[6], bool allowRetryButton = true);
   void executePendingApproval(int64_t chatId, const uint8_t mac[6]);
+  void reportUnknownCallback(int64_t chatId, const char* msg);
+  bool enqueueWorkerTextJob(int64_t chatId, const char* text, const char* markupKey,
+                            const char* markupArrayJson, bool isReplyKeyboard, bool hasKeyboard);
+  void sendActionConfirmCard(int64_t chatId, const char* execCb, const char* bodyText,
+                             const char* yesBtnText, const char* cancelCb);
 
 private:
   int64_t          lastReceivedUpdateId;
